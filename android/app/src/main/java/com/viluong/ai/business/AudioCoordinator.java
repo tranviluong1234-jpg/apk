@@ -1,0 +1,1782 @@
+package com.viluong.ai.business;
+
+import android.Manifest;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.speech.RecognitionListener;
+import android.speech.RecognitionService;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
+import android.util.Log;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Unified thread-safe Audio & Voice Coordinator for VĨ LƯƠNG Ai BUSINESS.
+ *
+ * Responsibilities:
+ * 1. Own a single SpeechRecognizer instance across the entire app (no parallel SpeechRecognizer collisions).
+ * 2. Coordinate Microphone (Wake Word & Active Command) and NotificationListenerService in parallel:
+ *    - Incoming notifications NEVER stop an active microphone or restart SpeechRecognizer.
+ *    - Notification speech waits safely in FIFO queue while assistant mic or assistant TTS is busy.
+ * 3. Reuse a single shared TextToSpeech engine with AudioFocus + UtteranceProgressListener + watchdog.
+ * 4. Prevent self-echo (pauses wake noise-gate / wake recognition while native or JS TTS is speaking),
+ *    then cleanly restores wake listening state once TTS finishes.
+ */
+public final class AudioCoordinator implements TextToSpeech.OnInitListener {
+    private static final String TAG = "AudioCoordinator";
+    private static final long POST_TTS_ECHO_COOLDOWN_MS = 400L;
+    private static final long JS_TTS_WATCHDOG_MS = 28000L;
+
+    public enum MicMode {
+        IDLE,
+        WAKE_LISTENING,
+        COMMAND_LISTENING
+    }
+
+    public enum TtsChannel {
+        ASSISTANT,
+        NOTIFICATION
+    }
+
+    public enum AssistantAudioState {
+        IDLE,
+        LISTENING,
+        PROCESSING,
+        SPEAKING,
+        READING_NOTIFICATION,
+        PLAYING_MEDIA,
+        ERROR
+    }
+
+    public interface CommandSpeechCallback {
+        void onReady();
+        default void onBeginningOfSpeech() {}
+        default void onRmsChanged(float rmsdB) {}
+        void onPartial(String text);
+        void onResult(String text);
+        void onError(int errorCode);
+        void onEnded();
+    }
+
+    public interface WakeWordCallback {
+        void onWakeConfirmed(String transcript, String remainder);
+        void onFinishedWithoutWake();
+    }
+
+    private static final class SpeechItem {
+        final TtsChannel channel;
+        final String text;
+        final String groupToken;
+        final boolean isGroupStart;
+        final boolean isGroupEnd;
+        final Runnable onFinished;
+        int retryCount = 0;
+
+        SpeechItem(TtsChannel channel, String text) {
+            this(channel, text, null, true, true, null);
+        }
+
+        SpeechItem(TtsChannel channel, String text, String groupToken, boolean isGroupStart, boolean isGroupEnd, Runnable onFinished) {
+            this.channel = channel;
+            this.text = text;
+            this.groupToken = groupToken;
+            this.isGroupStart = isGroupStart;
+            this.isGroupEnd = isGroupEnd;
+            this.onFinished = onFinished;
+        }
+    }
+
+    private static volatile AudioCoordinator instance;
+
+    private final Context appContext;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Queue<SpeechItem> assistantQueue = new ConcurrentLinkedQueue<>();
+    private final Queue<SpeechItem> notificationQueue = new ConcurrentLinkedQueue<>();
+    private final AtomicLong utteranceCounter = new AtomicLong(0L);
+    private final AtomicLong commandSessionCounter = new AtomicLong(0L);
+    private final AtomicLong wakeSessionCounter = new AtomicLong(0L);
+
+    private volatile MicMode micMode = MicMode.IDLE;
+    private volatile boolean commandMicBusy = false;
+    private volatile boolean commandOwnedByBackgroundBubble = false;
+    private volatile boolean wakeListenerPaused = false;
+    private volatile boolean appInForeground = false;
+    private volatile boolean wakeAudioRecordActive = false;
+    private volatile boolean wakeReleasePendingForSpeech = false;
+    private volatile long wakeReleaseRequestedAtMs = 0L;
+
+    private volatile boolean ttsPrefsLoaded = false;
+    private volatile boolean cachedTtsEnabled = true;
+    private volatile int cachedTtsVolumePercent = 90;
+    private volatile String cachedTtsPersona = "gentle_girl";
+    private volatile float cachedSpeechRate = 1.0f;
+    private volatile boolean cachedShareRateWithNotifications = true;
+
+    private SpeechRecognizer activeRecognizer;
+    private Runnable activeWakeTimeoutRunnable;
+
+    private TextToSpeech sharedTts;
+    private volatile boolean ttsReady = false;
+    private volatile boolean ttsInitializing = false;
+    private volatile boolean ttsListenerRegistered = false;
+    private volatile boolean ttsPausedByUser = false;
+    private volatile boolean nativeTtsSpeaking = false;
+    private volatile boolean jsTtsSpeaking = false;
+    private volatile TtsChannel activeTtsChannel = null;
+    private volatile String activeUtteranceId = null;
+    private volatile String activeUtteranceGroupToken = null;
+    private volatile boolean activeUtteranceIsGroupEnd = true;
+    private volatile Runnable activeUtteranceOnFinished = null;
+    private volatile boolean isReplayBatchActive = false;
+    private volatile long lastTtsEndedAtMs = 0L;
+    private volatile long lastWakeNoMatchAtMs = 0L;
+    private volatile int consecutiveWakeNoMatchCount = 0;
+
+    private Runnable activeTtsWatchdogRunnable;
+    private Runnable jsTtsWatchdogRunnable;
+    private Runnable ttsInitWatchdogRunnable;
+    private AudioFocusRequest activeAudioFocusRequest;
+    private final AudioManager.OnAudioFocusChangeListener audioFocusChangeListener = focusChange -> {};
+    private PowerManager.WakeLock speechWakeLock;
+    private volatile boolean processingBusy = false;
+    private volatile boolean mediaPlayingBusy = false;
+    private volatile String lastTtsError = "";
+    private volatile int ttsInitRetryCount = 0;
+
+    private AudioCoordinator(Context context) {
+        this.appContext = context.getApplicationContext();
+        refreshTtsConfigFromPrefs();
+    }
+
+    public static AudioCoordinator getInstance(Context context) {
+        if (instance == null) {
+            synchronized (AudioCoordinator.class) {
+                if (instance == null) {
+                    instance = new AudioCoordinator(context);
+                }
+            }
+        }
+        return instance;
+    }
+
+    // -------------------------------------------------------------------------
+    // State Accessors & Lifecycle Hooks
+    // -------------------------------------------------------------------------
+
+    public MicMode getMicMode() {
+        return micMode;
+    }
+
+    public AssistantAudioState getAudioState() {
+        if (!lastTtsError.isEmpty() && !ttsReady && !ttsInitializing) {
+            return AssistantAudioState.ERROR;
+        }
+        if (commandMicBusy || micMode == MicMode.COMMAND_LISTENING) {
+            return AssistantAudioState.LISTENING;
+        }
+        if (nativeTtsSpeaking) {
+            return activeTtsChannel == TtsChannel.NOTIFICATION
+                ? AssistantAudioState.READING_NOTIFICATION
+                : AssistantAudioState.SPEAKING;
+        }
+        if (jsTtsSpeaking) {
+            return AssistantAudioState.SPEAKING;
+        }
+        if (processingBusy) {
+            return AssistantAudioState.PROCESSING;
+        }
+        if (mediaPlayingBusy) {
+            return AssistantAudioState.PLAYING_MEDIA;
+        }
+        return AssistantAudioState.IDLE;
+    }
+
+    public void setProcessingState(boolean processing) {
+        this.processingBusy = processing;
+    }
+
+    public void setMediaPlayingState(boolean playing) {
+        this.mediaPlayingBusy = playing;
+    }
+
+    public boolean isTtsReady() {
+        return ttsReady;
+    }
+
+    public String getLastTtsError() {
+        return lastTtsError != null ? lastTtsError : "";
+    }
+
+    public boolean isCommandMicBusy() {
+        return commandMicBusy || micMode == MicMode.COMMAND_LISTENING;
+    }
+
+    public boolean isNativeTtsSpeaking() {
+        return nativeTtsSpeaking;
+    }
+
+    public boolean isJsTtsSpeaking() {
+        return jsTtsSpeaking;
+    }
+
+    public boolean isAnyTtsSpeaking() {
+        return nativeTtsSpeaking || jsTtsSpeaking;
+    }
+
+    public boolean isWakeListenerPaused() {
+        return wakeListenerPaused;
+    }
+
+    public void setWakeListenerPaused(boolean paused) {
+        this.wakeListenerPaused = paused;
+        if (paused) {
+            mainHandler.post(() -> {
+                if (micMode == MicMode.WAKE_LISTENING) {
+                    cancelWakeTimeoutOnMain();
+                    destroyActiveRecognizerOnMain();
+                    micMode = MicMode.IDLE;
+                    scheduleDrainSpeechQueue();
+                }
+            });
+        }
+    }
+
+    public boolean isAppInForeground() {
+        return appInForeground;
+    }
+
+    public void setAppInForeground(boolean foreground) {
+        this.appInForeground = foreground;
+        if (!foreground) {
+            // Stop foreground WebView command mic cleanly when backgrounded,
+            // but NEVER interrupt an active FloatingBubbleService background command session or NotificationReaderService.
+            if (!commandOwnedByBackgroundBubble) {
+                stopCommandRecognition();
+            }
+            setJsTtsSpeaking(false);
+        }
+    }
+
+    public boolean isBackgroundBubbleMicOwned() {
+        return commandOwnedByBackgroundBubble && commandMicBusy;
+    }
+
+    public int getNotificationQueueSize() {
+        return notificationQueue.size();
+    }
+
+    public int getAssistantQueueSize() {
+        return assistantQueue.size();
+    }
+
+    public boolean isReplayBatchActive() {
+        return isReplayBatchActive;
+    }
+
+    /**
+     * Called by AiForegroundService noise-gate thread when AudioRecord starts/stops capture.
+     * Ensures background AudioRecord is cleanly released before native TTS starts speaking on OEM HALs.
+     */
+    public void setWakeAudioRecordActive(boolean active) {
+        this.wakeAudioRecordActive = active;
+        if (!active && wakeReleasePendingForSpeech) {
+            wakeReleasePendingForSpeech = false;
+            if (!assistantQueue.isEmpty() || !notificationQueue.isEmpty()) {
+                scheduleDrainSpeechQueue();
+            }
+        }
+    }
+
+    /**
+     * Used by AiForegroundService's ambient noise-gate AudioRecord loop.
+     * Suppresses wake mic while active command mic or ANY TTS (native/JS) is speaking
+     * plus a short echo-cooldown window to prevent self-echo loops.
+     */
+    public boolean shouldSuppressWakeAudio() {
+        if (wakeListenerPaused
+            || !AiForegroundService.isWakeWordListeningActive()
+            || commandMicBusy
+            || micMode != MicMode.IDLE
+            || wakeReleasePendingForSpeech) {
+            return true;
+        }
+        if (isAnyTtsSpeaking()) {
+            return true;
+        }
+        long now = System.currentTimeMillis();
+        long elapsedSinceTts = now - lastTtsEndedAtMs;
+        if (lastTtsEndedAtMs > 0L && elapsedSinceTts < POST_TTS_ECHO_COOLDOWN_MS) {
+            return true;
+        }
+        return getWakeCooldownRemainingMs(now) > 0L;
+    }
+
+    public long getWakeCooldownRemainingMs() {
+        return getWakeCooldownRemainingMs(System.currentTimeMillis());
+    }
+
+    private long getWakeCooldownRemainingMs(long nowMs) {
+        if (lastWakeNoMatchAtMs <= 0L || consecutiveWakeNoMatchCount <= 0) {
+            return 0L;
+        }
+        long cooldownMs;
+        if (consecutiveWakeNoMatchCount >= 4) {
+            cooldownMs = 35000L;
+        } else if (consecutiveWakeNoMatchCount >= 2) {
+            cooldownMs = 20000L;
+        } else {
+            cooldownMs = 12000L;
+        }
+        long elapsed = nowMs - lastWakeNoMatchAtMs;
+        return Math.max(0L, cooldownMs - elapsed);
+    }
+
+    public boolean isNotificationTtsPaused() {
+        return ttsPausedByUser;
+    }
+
+    public void pauseNotificationTts() {
+        mainHandler.post(() -> {
+            ttsPausedByUser = true;
+            if (nativeTtsSpeaking && activeTtsChannel == TtsChannel.NOTIFICATION) {
+                stopCurrentUtteranceOnlyOnMain();
+                if (assistantQueue.isEmpty()) {
+                    abandonAudioFocus();
+                    releaseSpeechWakeLock();
+                } else {
+                    scheduleDrainSpeechQueue();
+                }
+            }
+        });
+    }
+
+    public void resumeNotificationTts() {
+        mainHandler.post(() -> {
+            ttsPausedByUser = false;
+            scheduleDrainSpeechQueue();
+        });
+    }
+
+    /**
+     * Synchronizes WebView SpeechSynthesis / HTMLAudio speaking state with native AudioCoordinator
+     * so notification TTS waits politely until assistant WebView TTS finishes and wake mic won't echo.
+     */
+    public void setJsTtsSpeaking(boolean speaking) {
+        mainHandler.post(() -> {
+            if (jsTtsWatchdogRunnable != null) {
+                mainHandler.removeCallbacks(jsTtsWatchdogRunnable);
+                jsTtsWatchdogRunnable = null;
+            }
+            boolean changed = jsTtsSpeaking != speaking;
+            jsTtsSpeaking = speaking;
+            if (speaking) {
+                if (nativeTtsSpeaking && activeTtsChannel == TtsChannel.NOTIFICATION) {
+                    // Let active assistant voice take priority cleanly; keep remaining queued notifications intact
+                    stopCurrentUtteranceOnlyOnMain();
+                }
+                jsTtsWatchdogRunnable = () -> {
+                    if (jsTtsSpeaking) {
+                        jsTtsSpeaking = false;
+                        lastTtsEndedAtMs = System.currentTimeMillis();
+                        scheduleDrainSpeechQueue();
+                    }
+                };
+                mainHandler.postDelayed(jsTtsWatchdogRunnable, JS_TTS_WATCHDOG_MS);
+            } else {
+                lastTtsEndedAtMs = System.currentTimeMillis();
+                if (changed) {
+                    scheduleDrainSpeechQueue();
+                }
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Unified TextToSpeech Engine & Priority/Notification Queue
+    // -------------------------------------------------------------------------
+
+    private void clearTtsInitWatchdogOnMain() {
+        if (ttsInitWatchdogRunnable != null) {
+            mainHandler.removeCallbacks(ttsInitWatchdogRunnable);
+            ttsInitWatchdogRunnable = null;
+        }
+    }
+
+    private void ensureTtsInitializedOnMain() {
+        if (sharedTts != null && ttsReady) {
+            return;
+        }
+        if (ttsInitializing) {
+            return;
+        }
+        initTtsInternalOnMain(null);
+    }
+
+    private void initTtsInternalOnMain(String preferredEnginePackage) {
+        clearTtsInitWatchdogOnMain();
+        ttsInitializing = true;
+        ttsReady = false;
+        ttsListenerRegistered = false;
+        try {
+            if (sharedTts != null) {
+                try {
+                    sharedTts.stop();
+                    sharedTts.shutdown();
+                } catch (Exception ignored) {
+                }
+                sharedTts = null;
+            }
+            if (preferredEnginePackage != null && !preferredEnginePackage.trim().isEmpty()) {
+                sharedTts = new TextToSpeech(appContext, this, preferredEnginePackage.trim());
+            } else {
+                sharedTts = new TextToSpeech(appContext, this);
+            }
+            ttsInitWatchdogRunnable = () -> {
+                if (!ttsInitializing || ttsReady) return;
+                ttsInitializing = false;
+                if (ttsInitRetryCount < 1) {
+                    ttsInitRetryCount++;
+                    Log.w(TAG, "TTS init timeout, retrying with com.google.android.tts engine");
+                    initTtsInternalOnMain("com.google.android.tts");
+                } else {
+                    lastTtsError = "Bộ đọc giọng nói Android không phản hồi đúng hạn.";
+                    Log.e(TAG, "TTS init watchdog expired permanently");
+                    flushCallbacksForClearedQueue(assistantQueue, TtsChannel.ASSISTANT);
+                    flushCallbacksForClearedQueue(notificationQueue, TtsChannel.NOTIFICATION);
+                    abandonAudioFocus();
+                    releaseSpeechWakeLock();
+                }
+            };
+            mainHandler.postDelayed(ttsInitWatchdogRunnable, 4500L);
+        } catch (Exception e) {
+            clearTtsInitWatchdogOnMain();
+            ttsInitializing = false;
+            ttsReady = false;
+            lastTtsError = "Không khởi tạo được TextToSpeech trên thiết bị.";
+            Log.e(TAG, "Failed to create TextToSpeech", e);
+            flushCallbacksForClearedQueue(assistantQueue, TtsChannel.ASSISTANT);
+            flushCallbacksForClearedQueue(notificationQueue, TtsChannel.NOTIFICATION);
+        }
+    }
+
+    @Override
+    public void onInit(int status) {
+        mainHandler.post(() -> {
+            clearTtsInitWatchdogOnMain();
+            ttsInitializing = false;
+            if (status == TextToSpeech.SUCCESS && sharedTts != null) {
+                int res = sharedTts.setLanguage(new Locale("vi", "VN"));
+                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    res = sharedTts.setLanguage(new Locale("vi"));
+                }
+                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    // Try Google TTS explicitly once if OEM default TTS lacks Vietnamese support
+                    if (ttsInitRetryCount < 1) {
+                        String curEngine = "";
+                        try {
+                            curEngine = sharedTts.getDefaultEngine();
+                        } catch (Exception ignored) {
+                        }
+                        if (!"com.google.android.tts".equals(curEngine)) {
+                            ttsInitRetryCount++;
+                            initTtsInternalOnMain("com.google.android.tts");
+                            return;
+                        }
+                    }
+                    sharedTts.setLanguage(Locale.getDefault());
+                }
+                ttsReady = true;
+                ttsInitRetryCount = 0;
+                lastTtsError = "";
+                registerTtsListenerOnceOnMain(sharedTts);
+                configureTtsEngineOnMain(sharedTts, TtsChannel.ASSISTANT);
+                scheduleDrainSpeechQueue();
+            } else {
+                if (ttsInitRetryCount < 1) {
+                    ttsInitRetryCount++;
+                    initTtsInternalOnMain("com.google.android.tts");
+                    return;
+                }
+                ttsReady = false;
+                lastTtsError = "Thiết bị chưa bật hoặc thiếu gói giọng nói Text-to-Speech (mã " + status + ").";
+                flushCallbacksForClearedQueue(assistantQueue, TtsChannel.ASSISTANT);
+                flushCallbacksForClearedQueue(notificationQueue, TtsChannel.NOTIFICATION);
+                abandonAudioFocus();
+                releaseSpeechWakeLock();
+            }
+        });
+    }
+
+    public synchronized void refreshTtsConfigFromPrefs() {
+        try {
+            SharedPreferences prefs = appContext.getSharedPreferences(NotificationReaderService.PREFS_NAME, Context.MODE_PRIVATE);
+            cachedTtsEnabled = prefs.getBoolean(NotificationReaderService.KEY_TTS_ENABLED, true);
+            int rawVol = prefs.getInt(NotificationReaderService.KEY_TTS_VOLUME, 90);
+            cachedTtsVolumePercent = Math.max(0, Math.min(100, rawVol));
+            String savedPersona = prefs.getString(NotificationReaderService.KEY_TTS_PERSONA, "gentle_girl");
+            cachedTtsPersona = (savedPersona != null && !savedPersona.trim().isEmpty()) ? savedPersona.trim() : "gentle_girl";
+            float rawRate = prefs.getFloat(NotificationReaderService.KEY_TTS_SPEECH_RATE, 1.0f);
+            cachedSpeechRate = Math.max(0.6f, Math.min(1.6f, rawRate));
+            cachedShareRateWithNotifications = prefs.getBoolean(NotificationReaderService.KEY_TTS_SHARE_RATE_NOTIF, true);
+            ttsPrefsLoaded = true;
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void ensureTtsConfigLoaded() {
+        if (!ttsPrefsLoaded) {
+            refreshTtsConfigFromPrefs();
+        }
+    }
+
+    public int getConfiguredVolumePercent() {
+        ensureTtsConfigLoaded();
+        return cachedTtsVolumePercent;
+    }
+
+    public void updateLiveTtsConfig(
+        boolean enabled,
+        int volumePercent,
+        String persona,
+        float speechRate,
+        boolean shareRateWithNotifications
+    ) {
+        int clampedVol = Math.max(0, Math.min(100, volumePercent));
+        float clampedRate = Math.max(0.6f, Math.min(1.6f, speechRate));
+        String safePersona = (persona != null && !persona.trim().isEmpty()) ? persona.trim() : "gentle_girl";
+
+        cachedTtsEnabled = enabled;
+        cachedTtsVolumePercent = clampedVol;
+        cachedTtsPersona = safePersona;
+        cachedSpeechRate = clampedRate;
+        cachedShareRateWithNotifications = shareRateWithNotifications;
+        ttsPrefsLoaded = true;
+
+        mainHandler.post(() -> {
+            if (clampedVol <= 0) {
+                if (nativeTtsSpeaking) {
+                    stopCurrentUtteranceOnlyOnMain();
+                }
+                if (assistantQueue.isEmpty() && notificationQueue.isEmpty()) {
+                    abandonAudioFocus();
+                    releaseSpeechWakeLock();
+                } else {
+                    scheduleDrainSpeechQueue();
+                }
+            } else if (sharedTts != null && ttsReady && activeTtsChannel != null) {
+                configureTtsEngineOnMain(sharedTts, activeTtsChannel);
+            }
+        });
+    }
+
+    private float readEffectiveSpeechRate(TtsChannel channel) {
+        ensureTtsConfigLoaded();
+        String persona = cachedTtsPersona;
+        float personaMultiplier = 1.0f;
+        if ("northern_standard".equals(persona)) {
+            personaMultiplier = 1.02f;
+        } else if ("deep_male".equals(persona)) {
+            personaMultiplier = 0.96f;
+        } else if ("stephen_chow".equals(persona)) {
+            personaMultiplier = 1.12f;
+        } else if ("kid_cheerful".equals(persona)) {
+            personaMultiplier = 1.06f;
+        }
+        float userRate = Math.max(0.6f, Math.min(1.6f, cachedSpeechRate));
+        float baseRate = (channel == TtsChannel.NOTIFICATION && !cachedShareRateWithNotifications) ? 1.0f : userRate;
+        return Math.max(0.6f, Math.min(1.8f, baseRate * personaMultiplier));
+    }
+
+    private static List<String> splitSpeechChunks(String rawText) {
+        List<String> chunks = new ArrayList<>();
+        if (rawText == null) return chunks;
+        String normalized = rawText.replace("\r\n", "\n").replaceAll("[ \\t]+", " ").trim();
+        if (normalized.isEmpty()) return chunks;
+
+        int engineMax = 3900;
+        try {
+            int sysMax = TextToSpeech.getMaxSpeechInputLength();
+            if (sysMax > 400) {
+                engineMax = sysMax - 80;
+            }
+        } catch (Exception ignored) {
+        }
+        // Keep chunks compact (~320 chars) so TTS starts fast, breathes naturally, and never stalls on long messages.
+        final int maxLen = Math.min(320, engineMax);
+        if (normalized.length() <= maxLen) {
+            chunks.add(normalized);
+            return chunks;
+        }
+
+        int cursor = 0;
+        final int total = normalized.length();
+        while (cursor < total) {
+            while (cursor < total && Character.isWhitespace(normalized.charAt(cursor))) {
+                cursor++;
+            }
+            if (cursor >= total) break;
+
+            int remaining = total - cursor;
+            if (remaining <= maxLen) {
+                String tail = normalized.substring(cursor).trim();
+                if (!tail.isEmpty()) chunks.add(tail);
+                break;
+            }
+
+            int end = cursor + maxLen;
+            int splitAt = -1;
+            int minPreferred = cursor + (maxLen / 3);
+
+            // 1. Prefer newline or sentence boundary (. ! ? … ;)
+            for (int i = end; i >= minPreferred; i--) {
+                char c = normalized.charAt(i - 1);
+                if (c == '\n' || c == '.' || c == '!' || c == '?' || c == '…' || c == ';') {
+                    splitAt = i;
+                    break;
+                }
+            }
+            // 2. Fallback to clause boundary (, :)
+            if (splitAt == -1) {
+                for (int i = end; i >= minPreferred; i--) {
+                    char c = normalized.charAt(i - 1);
+                    if (c == ',' || c == ':') {
+                        splitAt = i;
+                        break;
+                    }
+                }
+            }
+            // 3. Fallback to word whitespace so no word is chopped in half
+            if (splitAt == -1) {
+                for (int i = end; i > cursor; i--) {
+                    if (Character.isWhitespace(normalized.charAt(i - 1))) {
+                        splitAt = i;
+                        break;
+                    }
+                }
+            }
+            // 4. Hard cap only for a single unbroken token > maxLen (e.g. URL/hash)
+            if (splitAt == -1 || splitAt <= cursor) {
+                splitAt = end;
+            }
+
+            String piece = normalized.substring(cursor, splitAt).trim();
+            if (!piece.isEmpty()) {
+                chunks.add(piece);
+            }
+            cursor = splitAt;
+        }
+        return chunks;
+    }
+
+    private boolean isPhoneCallInProgress() {
+        try {
+            AudioManager am = (AudioManager) appContext.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return false;
+            int mode = am.getMode();
+            return mode == AudioManager.MODE_RINGTONE
+                || mode == AudioManager.MODE_IN_CALL
+                || mode == AudioManager.MODE_IN_COMMUNICATION;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void registerTtsListenerOnceOnMain(TextToSpeech engine) {
+        if (engine == null || ttsListenerRegistered) return;
+        ttsListenerRegistered = true;
+        engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            @Override
+            public void onStart(String utteranceId) {
+                if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
+                    nativeTtsSpeaking = true;
+                }
+            }
+
+            @Override
+            public void onDone(String utteranceId) {
+                mainHandler.post(() -> {
+                    if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
+                        finishActiveUtteranceOnMain();
+                    }
+                });
+            }
+
+            @Override
+            @Deprecated
+            public void onError(String utteranceId) {
+                onError(utteranceId, TextToSpeech.ERROR);
+            }
+
+            @Override
+            public void onError(String utteranceId, int errorCode) {
+                mainHandler.post(() -> {
+                    if (utteranceId == null || utteranceId.equals(activeUtteranceId)) {
+                        Log.w(TAG, "TTS onError code=" + errorCode + " utt=" + utteranceId);
+                        finishActiveUtteranceOnMain();
+                    }
+                });
+            }
+
+            @Override
+            public void onStop(String utteranceId, boolean interrupted) {
+                // Handled explicitly when stopping intentionally
+            }
+        });
+    }
+
+    private void configureTtsEngineOnMain(TextToSpeech engine, TtsChannel channel) {
+        if (engine == null) return;
+        try {
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build();
+            engine.setAudioAttributes(attrs);
+        } catch (Exception ignored) {
+        }
+
+        ensureTtsConfigLoaded();
+        String persona = cachedTtsPersona;
+        float pitch = 1.12f;
+        if ("northern_standard".equals(persona)) {
+            pitch = 1.02f;
+        } else if ("deep_male".equals(persona)) {
+            pitch = 0.78f;
+        } else if ("stephen_chow".equals(persona)) {
+            pitch = 1.24f;
+        } else if ("kid_cheerful".equals(persona)) {
+            pitch = 1.48f;
+        }
+        float effectiveRate = readEffectiveSpeechRate(channel);
+        try {
+            engine.setPitch(pitch);
+            engine.setSpeechRate(effectiveRate);
+        } catch (Exception ignored) {
+        }
+        registerTtsListenerOnceOnMain(engine);
+    }
+
+    private boolean hasMoreQueuedChunksWithToken(TtsChannel channel, String token) {
+        if (channel == null || token == null || token.isEmpty()) return false;
+        Queue<SpeechItem> q = channel == TtsChannel.ASSISTANT ? assistantQueue : notificationQueue;
+        for (SpeechItem item : q) {
+            if (item != null && token.equals(item.groupToken)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void finishActiveUtteranceOnMain() {
+        clearTtsWatchdogOnMain();
+        TtsChannel endedChannel = activeTtsChannel;
+        String endedToken = activeUtteranceGroupToken;
+        boolean endedIsGroupEnd = activeUtteranceIsGroupEnd;
+        Runnable doneCb = activeUtteranceOnFinished;
+        activeUtteranceId = null;
+        activeUtteranceGroupToken = null;
+        activeUtteranceIsGroupEnd = true;
+        activeUtteranceOnFinished = null;
+        nativeTtsSpeaking = false;
+        activeTtsChannel = null;
+        lastTtsEndedAtMs = System.currentTimeMillis();
+
+        if (doneCb != null) {
+            try {
+                doneCb.run();
+            } catch (Exception ignored) {
+            }
+        }
+        if (endedChannel != null && (endedIsGroupEnd || !hasMoreQueuedChunksWithToken(endedChannel, endedToken))) {
+            ViLuongBridgePlugin.emitNativeTtsState(
+                false,
+                endedChannel.name().toLowerCase(Locale.ROOT),
+                endedToken,
+                ""
+            );
+        }
+        if (endedChannel == TtsChannel.ASSISTANT) {
+            FloatingBubbleService.onNativeAssistantTtsStateChanged(false, "");
+        }
+
+        if (assistantQueue.isEmpty() && notificationQueue.isEmpty()) {
+            isReplayBatchActive = false;
+            abandonAudioFocus();
+            releaseSpeechWakeLock();
+        } else {
+            scheduleDrainSpeechQueue();
+        }
+    }
+
+    private void stopCurrentUtteranceOnlyOnMain() {
+        clearTtsWatchdogOnMain();
+        TtsChannel stoppedChannel = activeTtsChannel;
+        String stoppedToken = activeUtteranceGroupToken;
+        Runnable doneCb = activeUtteranceOnFinished;
+        activeUtteranceId = null;
+        activeUtteranceGroupToken = null;
+        activeUtteranceIsGroupEnd = true;
+        activeUtteranceOnFinished = null;
+        nativeTtsSpeaking = false;
+        activeTtsChannel = null;
+        if (sharedTts != null) {
+            try {
+                sharedTts.stop();
+            } catch (Exception ignored) {
+            }
+        }
+        if (doneCb != null) {
+            try {
+                doneCb.run();
+            } catch (Exception ignored) {
+            }
+        }
+        if (stoppedChannel != null) {
+            ViLuongBridgePlugin.emitNativeTtsState(
+                false,
+                stoppedChannel.name().toLowerCase(Locale.ROOT),
+                stoppedToken,
+                ""
+            );
+            if (stoppedChannel == TtsChannel.ASSISTANT) {
+                FloatingBubbleService.onNativeAssistantTtsStateChanged(false, "");
+            }
+        }
+        lastTtsEndedAtMs = System.currentTimeMillis();
+    }
+
+    private void flushCallbacksForClearedQueue(Queue<SpeechItem> queue, TtsChannel channel) {
+        SpeechItem item;
+        while ((item = queue.poll()) != null) {
+            if (item.onFinished != null) {
+                try {
+                    item.onFinished.run();
+                } catch (Exception ignored) {
+                }
+            }
+            if (item.isGroupEnd && item.groupToken != null && channel != null) {
+                ViLuongBridgePlugin.emitNativeTtsState(
+                    false,
+                    channel.name().toLowerCase(Locale.ROOT),
+                    item.groupToken,
+                    ""
+                );
+            }
+        }
+    }
+
+    public void stopAllTts() {
+        mainHandler.post(() -> {
+            flushCallbacksForClearedQueue(assistantQueue, TtsChannel.ASSISTANT);
+            flushCallbacksForClearedQueue(notificationQueue, TtsChannel.NOTIFICATION);
+            isReplayBatchActive = false;
+            wakeReleasePendingForSpeech = false;
+            stopCurrentUtteranceOnlyOnMain();
+            abandonAudioFocus();
+            releaseSpeechWakeLock();
+        });
+    }
+
+    public void stopNotificationTtsOnly() {
+        mainHandler.post(() -> {
+            flushCallbacksForClearedQueue(notificationQueue, TtsChannel.NOTIFICATION);
+            isReplayBatchActive = false;
+            if (nativeTtsSpeaking && activeTtsChannel == TtsChannel.NOTIFICATION) {
+                stopCurrentUtteranceOnlyOnMain();
+                if (assistantQueue.isEmpty()) {
+                    abandonAudioFocus();
+                    releaseSpeechWakeLock();
+                } else {
+                    scheduleDrainSpeechQueue();
+                }
+            }
+        });
+    }
+
+    public void stopAssistantTtsOnly() {
+        mainHandler.post(() -> {
+            flushCallbacksForClearedQueue(assistantQueue, TtsChannel.ASSISTANT);
+            if (nativeTtsSpeaking && activeTtsChannel == TtsChannel.ASSISTANT) {
+                stopCurrentUtteranceOnlyOnMain();
+                if (notificationQueue.isEmpty() || ttsPausedByUser) {
+                    abandonAudioFocus();
+                    releaseSpeechWakeLock();
+                } else {
+                    scheduleDrainSpeechQueue();
+                }
+            }
+        });
+    }
+
+    public void enqueueAssistantSpeech(String text, boolean interruptCurrent) {
+        enqueueAssistantSpeech(text, interruptCurrent, null, null);
+    }
+
+    public void enqueueAssistantSpeech(String text, boolean interruptCurrent, Runnable onFinished) {
+        enqueueAssistantSpeech(text, interruptCurrent, null, onFinished);
+    }
+
+    public void enqueueAssistantSpeech(String text, boolean interruptCurrent, String groupToken, Runnable onFinished) {
+        if (text == null || text.trim().isEmpty()) {
+            if (groupToken != null && !groupToken.isEmpty()) {
+                ViLuongBridgePlugin.emitNativeTtsState(false, "assistant", groupToken, "");
+            }
+            if (onFinished != null) mainHandler.post(onFinished);
+            return;
+        }
+        final String cleanText = text.trim();
+        final String effectiveToken = (groupToken != null && !groupToken.trim().isEmpty())
+            ? groupToken.trim()
+            : ("ntts_ai_" + utteranceCounter.incrementAndGet());
+        mainHandler.post(() -> {
+            if (interruptCurrent) {
+                flushCallbacksForClearedQueue(assistantQueue, TtsChannel.ASSISTANT);
+                if (nativeTtsSpeaking) {
+                    stopCurrentUtteranceOnlyOnMain();
+                }
+            }
+            List<String> chunks = splitSpeechChunks(cleanText);
+            if (chunks.isEmpty()) {
+                ViLuongBridgePlugin.emitNativeTtsState(false, "assistant", effectiveToken, "");
+                if (onFinished != null) onFinished.run();
+                return;
+            }
+            for (int i = 0; i < chunks.size(); i++) {
+                boolean isStart = (i == 0);
+                boolean isEnd = (i == chunks.size() - 1);
+                Runnable cb = isEnd ? onFinished : null;
+                assistantQueue.offer(new SpeechItem(TtsChannel.ASSISTANT, chunks.get(i), effectiveToken, isStart, isEnd, cb));
+            }
+            scheduleDrainSpeechQueue();
+        });
+    }
+
+    public void enqueueNotificationSpeech(String text, boolean interruptReplayBatch) {
+        if (text == null || text.trim().isEmpty()) return;
+        final String cleanText = text.trim();
+        final String effectiveToken = "ntts_notif_" + utteranceCounter.incrementAndGet();
+        mainHandler.post(() -> {
+            if (interruptReplayBatch && isReplayBatchActive) {
+                flushCallbacksForClearedQueue(notificationQueue, TtsChannel.NOTIFICATION);
+                isReplayBatchActive = false;
+                if (nativeTtsSpeaking && activeTtsChannel == TtsChannel.NOTIFICATION) {
+                    stopCurrentUtteranceOnlyOnMain();
+                }
+            }
+            List<String> chunks = splitSpeechChunks(cleanText);
+            for (int i = 0; i < chunks.size(); i++) {
+                boolean isStart = (i == 0);
+                boolean isEnd = (i == chunks.size() - 1);
+                notificationQueue.offer(new SpeechItem(TtsChannel.NOTIFICATION, chunks.get(i), effectiveToken, isStart, isEnd, null));
+            }
+            // Do NOT stop command MicMode or SpeechRecognizer when notification arrives!
+            // If mic is currently busy, chunks wait sequentially in notificationQueue and speak completely when mic ends.
+            scheduleDrainSpeechQueue();
+        });
+    }
+
+    public void replayNotificationBatchTenTimes(String text) {
+        if (text == null || text.trim().isEmpty()) return;
+        final String cleanText = text.trim();
+        final String effectiveToken = "ntts_replay_" + utteranceCounter.incrementAndGet();
+        mainHandler.post(() -> {
+            flushCallbacksForClearedQueue(notificationQueue, TtsChannel.NOTIFICATION);
+            isReplayBatchActive = true;
+            if (nativeTtsSpeaking && activeTtsChannel == TtsChannel.NOTIFICATION) {
+                stopCurrentUtteranceOnlyOnMain();
+            }
+            List<String> chunks = splitSpeechChunks(cleanText);
+            int totalItems = 10 * chunks.size();
+            int idx = 0;
+            for (int i = 0; i < 10; i++) {
+                for (String chunk : chunks) {
+                    boolean isStart = (idx == 0);
+                    boolean isEnd = (idx == totalItems - 1);
+                    notificationQueue.offer(new SpeechItem(TtsChannel.NOTIFICATION, chunk, effectiveToken, isStart, isEnd, null));
+                    idx++;
+                }
+            }
+            scheduleDrainSpeechQueue();
+        });
+    }
+
+    public void scheduleDrainSpeechQueue() {
+        mainHandler.post(this::drainSpeechQueueOnMain);
+    }
+
+    private void drainSpeechQueueOnMain() {
+        if (nativeTtsSpeaking || jsTtsSpeaking) {
+            return;
+        }
+        // Do not start TTS output while user command mic is actively recording/listening
+        if (commandMicBusy || micMode == MicMode.COMMAND_LISTENING) {
+            return;
+        }
+        // Do not talk over an active ringtone or phone call; retry briefly until call ends.
+        if (isPhoneCallInProgress()) {
+            if (!assistantQueue.isEmpty() || !notificationQueue.isEmpty()) {
+                mainHandler.postDelayed(this::scheduleDrainSpeechQueue, 1500L);
+            }
+            return;
+        }
+
+        SpeechItem next = assistantQueue.poll();
+        if (next == null) {
+            // Wait if wake recognizer window (brief ~5s window) is actively listening or notification TTS is paused by user
+            if (ttsPausedByUser || micMode == MicMode.WAKE_LISTENING) {
+                return;
+            }
+            next = notificationQueue.poll();
+        }
+
+        if (next == null) {
+            wakeReleasePendingForSpeech = false;
+            isReplayBatchActive = false;
+            abandonAudioFocus();
+            releaseSpeechWakeLock();
+            return;
+        }
+
+        // Release active background AudioRecord cleanly (poll up to 480ms) before playback starts so OEM HAL does not attenuate TTS.
+        if (wakeAudioRecordActive) {
+            long now = System.currentTimeMillis();
+            if (!wakeReleasePendingForSpeech) {
+                wakeReleasePendingForSpeech = true;
+                wakeReleaseRequestedAtMs = now;
+                requeueFront(next);
+                mainHandler.postDelayed(this::scheduleDrainSpeechQueue, 80L);
+                return;
+            } else if ((now - wakeReleaseRequestedAtMs) < 480L) {
+                requeueFront(next);
+                mainHandler.postDelayed(this::scheduleDrainSpeechQueue, 80L);
+                return;
+            }
+            wakeReleasePendingForSpeech = false;
+        } else {
+            wakeReleasePendingForSpeech = false;
+        }
+
+        if (sharedTts == null || !ttsReady) {
+            requeueFront(next);
+            ensureTtsInitializedOnMain();
+            return;
+        }
+
+        speakItemOnMain(next);
+    }
+
+    private void requeueFront(SpeechItem item) {
+        Queue<SpeechItem> target = item.channel == TtsChannel.ASSISTANT ? assistantQueue : notificationQueue;
+        Queue<SpeechItem> temp = new ConcurrentLinkedQueue<>();
+        temp.offer(item);
+        temp.addAll(target);
+        target.clear();
+        target.addAll(temp);
+    }
+
+    private void speakItemOnMain(SpeechItem item) {
+        clearTtsWatchdogOnMain();
+
+        // Always read LIVE volume at playback time (never stale enqueue-time snapshot!)
+        float liveVol01 = readConfiguredVolume01();
+        if (liveVol01 <= 0.0f) {
+            if (item.onFinished != null) {
+                try {
+                    item.onFinished.run();
+                } catch (Exception ignored) {
+                }
+            }
+            if (item.isGroupEnd && item.groupToken != null) {
+                ViLuongBridgePlugin.emitNativeTtsState(
+                    false,
+                    item.channel.name().toLowerCase(Locale.ROOT),
+                    item.groupToken,
+                    ""
+                );
+            }
+            scheduleDrainSpeechQueue();
+            return;
+        }
+
+        requestSpeechAudioFocus();
+        configureTtsEngineOnMain(sharedTts, item.channel);
+        acquireSpeechWakeLock();
+
+        String uttId = (item.channel == TtsChannel.ASSISTANT ? "vl_ai_" : "vl_notif_")
+            + utteranceCounter.incrementAndGet()
+            + "_"
+            + System.currentTimeMillis();
+        activeUtteranceId = uttId;
+        activeUtteranceGroupToken = item.groupToken;
+        activeUtteranceIsGroupEnd = item.isGroupEnd;
+        activeUtteranceOnFinished = item.onFinished;
+        activeTtsChannel = item.channel;
+        nativeTtsSpeaking = true;
+
+        if (item.isGroupStart && item.groupToken != null) {
+            ViLuongBridgePlugin.emitNativeTtsState(
+                true,
+                item.channel.name().toLowerCase(Locale.ROOT),
+                item.groupToken,
+                item.text
+            );
+        }
+        if (item.channel == TtsChannel.ASSISTANT) {
+            FloatingBubbleService.onNativeAssistantTtsStateChanged(true, item.text);
+        }
+
+        Bundle params = new Bundle();
+        params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, liveVol01);
+        params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
+        params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, uttId);
+
+        int result = TextToSpeech.ERROR;
+        try {
+            result = sharedTts.speak(item.text, TextToSpeech.QUEUE_FLUSH, params, uttId);
+        } catch (Exception e) {
+            Log.e(TAG, "sharedTts.speak exception", e);
+        }
+
+        if (result != TextToSpeech.SUCCESS) {
+            activeUtteranceId = null;
+            activeUtteranceGroupToken = null;
+            activeUtteranceIsGroupEnd = true;
+            activeUtteranceOnFinished = null;
+            nativeTtsSpeaking = false;
+            activeTtsChannel = null;
+            ttsReady = false;
+            ttsInitializing = false;
+            ttsListenerRegistered = false;
+            if (item.retryCount < 2) {
+                item.retryCount++;
+                ensureTtsInitializedOnMain();
+                requeueFront(item);
+                mainHandler.postDelayed(this::scheduleDrainSpeechQueue, 450L);
+            } else {
+                if (item.onFinished != null) {
+                    try {
+                        item.onFinished.run();
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (item.isGroupEnd && item.groupToken != null) {
+                    ViLuongBridgePlugin.emitNativeTtsState(
+                        false,
+                        item.channel.name().toLowerCase(Locale.ROOT),
+                        item.groupToken,
+                        ""
+                    );
+                }
+                if (item.channel == TtsChannel.ASSISTANT) {
+                    FloatingBubbleService.onNativeAssistantTtsStateChanged(false, "");
+                }
+                scheduleDrainSpeechQueue();
+            }
+            return;
+        }
+
+        float effectiveRate = readEffectiveSpeechRate(item.channel);
+        long estimatedMs = (long) ((item.text.length() * 165.0) / Math.max(0.6f, effectiveRate)) + 7000L;
+        long timeoutMs = Math.max(15000L, Math.min(90000L, estimatedMs));
+        activeTtsWatchdogRunnable = () -> {
+            if (uttId.equals(activeUtteranceId) && nativeTtsSpeaking) {
+                Log.w(TAG, "TTS utterance watchdog triggered for " + uttId);
+                try {
+                    if (sharedTts != null) sharedTts.stop();
+                } catch (Exception ignored) {
+                }
+                finishActiveUtteranceOnMain();
+            }
+        };
+        mainHandler.postDelayed(activeTtsWatchdogRunnable, timeoutMs);
+    }
+
+    private float readConfiguredVolume01() {
+        ensureTtsConfigLoaded();
+        if (cachedTtsVolumePercent <= 0) {
+            return 0.0f;
+        }
+        return Math.max(0.0f, Math.min(1.0f, cachedTtsVolumePercent / 100f));
+    }
+
+    private void clearTtsWatchdogOnMain() {
+        if (activeTtsWatchdogRunnable != null) {
+            mainHandler.removeCallbacks(activeTtsWatchdogRunnable);
+            activeTtsWatchdogRunnable = null;
+        }
+    }
+
+    private void requestSpeechAudioFocus() {
+        try {
+            AudioManager am = (AudioManager) appContext.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (activeAudioFocusRequest == null) {
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                    activeAudioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                        .setAudioAttributes(attrs)
+                        .setOnAudioFocusChangeListener(audioFocusChangeListener, mainHandler)
+                        .setAcceptsDelayedFocusGain(false)
+                        .setWillPauseWhenDucked(false)
+                        .build();
+                }
+                am.requestAudioFocus(activeAudioFocusRequest);
+            } else {
+                am.requestAudioFocus(audioFocusChangeListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void abandonAudioFocus() {
+        try {
+            AudioManager am = (AudioManager) appContext.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activeAudioFocusRequest != null) {
+                am.abandonAudioFocusRequest(activeAudioFocusRequest);
+            } else {
+                am.abandonAudioFocus(audioFocusChangeListener);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void acquireSpeechWakeLock() {
+        try {
+            if (speechWakeLock == null) {
+                PowerManager pm = (PowerManager) appContext.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    speechWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ViLuongAI::CoordinatorTtsLock");
+                }
+            }
+            if (speechWakeLock != null) {
+                speechWakeLock.acquire(20000L);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void releaseSpeechWakeLock() {
+        if (speechWakeLock != null) {
+            try {
+                if (speechWakeLock.isHeld()) {
+                    speechWakeLock.release();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Unified Single-Instance SpeechRecognizer (Wake Word & Active Command)
+    // -------------------------------------------------------------------------
+
+    public void startCommandRecognition(CommandSpeechCallback callback) {
+        startCommandRecognitionInternal(callback, false);
+    }
+
+    public void startBackgroundCommandRecognition(CommandSpeechCallback callback) {
+        startCommandRecognitionInternal(callback, true);
+    }
+
+    private void startCommandRecognitionInternal(CommandSpeechCallback callback, boolean ownedByBackgroundBubble) {
+        mainHandler.post(() -> {
+            if (appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                if (callback != null) callback.onError(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS);
+                return;
+            }
+            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                if (callback != null) callback.onError(SpeechRecognizer.ERROR_CLIENT);
+                return;
+            }
+
+            // User actively pressed Mic or triggered wake session:
+            // Stop wake recognizer cleanly and pause notification TTS (barge-in), preserving unread queue.
+            cancelWakeTimeoutOnMain();
+            wakeSessionCounter.incrementAndGet();
+            if (nativeTtsSpeaking) {
+                stopCurrentUtteranceOnlyOnMain();
+            }
+
+            // Duck background music/video in other apps while assistant listens
+            requestSpeechAudioFocus();
+
+            commandMicBusy = true;
+            commandOwnedByBackgroundBubble = ownedByBackgroundBubble;
+            micMode = MicMode.COMMAND_LISTENING;
+            final long sessionId = commandSessionCounter.incrementAndGet();
+
+            destroyActiveRecognizerOnMain();
+
+            try {
+                activeRecognizer = createPlatformSpeechRecognizerOnMain();
+                activeRecognizer.setRecognitionListener(new RecognitionListener() {
+                    private boolean terminated = false;
+
+                    private boolean isStale() {
+                        return terminated || commandSessionCounter.get() != sessionId;
+                    }
+
+                    @Override
+                    public void onReadyForSpeech(Bundle params) {
+                        if (!isStale() && callback != null) {
+                            callback.onReady();
+                        }
+                    }
+
+                    @Override
+                    public void onBeginningOfSpeech() {
+                        if (!isStale() && callback != null) {
+                            callback.onBeginningOfSpeech();
+                        }
+                    }
+
+                    @Override
+                    public void onRmsChanged(float rmsdB) {
+                        if (!isStale() && callback != null) {
+                            callback.onRmsChanged(rmsdB);
+                        }
+                    }
+
+                    @Override
+                    public void onBufferReceived(byte[] buffer) {}
+
+                    @Override
+                    public void onEndOfSpeech() {}
+
+                    @Override
+                    public void onError(int error) {
+                        if (isStale()) return;
+                        terminated = true;
+                        destroyActiveRecognizerOnMain();
+                        commandMicBusy = false;
+                        commandOwnedByBackgroundBubble = false;
+                        micMode = MicMode.IDLE;
+                        if (callback != null) {
+                            callback.onError(error);
+                        }
+                        if (!nativeTtsSpeaking && assistantQueue.isEmpty() && notificationQueue.isEmpty()) {
+                            abandonAudioFocus();
+                        }
+                        scheduleDrainSpeechQueue();
+                    }
+
+                    @Override
+                    public void onResults(Bundle results) {
+                        if (isStale()) return;
+                        terminated = true;
+                        destroyActiveRecognizerOnMain();
+                        commandMicBusy = false;
+                        commandOwnedByBackgroundBubble = false;
+                        micMode = MicMode.IDLE;
+                        ArrayList<String> matches = results != null
+                            ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            : null;
+                        String text = (matches != null && !matches.isEmpty()) ? matches.get(0) : "";
+                        if (callback != null) {
+                            callback.onResult(text);
+                            callback.onEnded();
+                        }
+                        if (!nativeTtsSpeaking && assistantQueue.isEmpty() && notificationQueue.isEmpty()) {
+                            abandonAudioFocus();
+                        }
+                        scheduleDrainSpeechQueue();
+                    }
+
+                    @Override
+                    public void onPartialResults(Bundle partialResults) {
+                        if (isStale() || callback == null) return;
+                        ArrayList<String> matches = partialResults != null
+                            ? partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            : null;
+                        if (matches != null && !matches.isEmpty()) {
+                            callback.onPartial(matches.get(0));
+                        }
+                    }
+
+                    @Override
+                    public void onEvent(int eventType, Bundle params) {}
+                });
+
+                Intent recIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                recIntent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.getPackageName());
+                recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "vi-VN");
+                recIntent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+                recIntent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+                recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3200L);
+                recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2600L);
+                activeRecognizer.startListening(recIntent);
+            } catch (Exception e) {
+                destroyActiveRecognizerOnMain();
+                commandMicBusy = false;
+                commandOwnedByBackgroundBubble = false;
+                micMode = MicMode.IDLE;
+                abandonAudioFocus();
+                if (callback != null) {
+                    callback.onError(SpeechRecognizer.ERROR_CLIENT);
+                }
+                scheduleDrainSpeechQueue();
+            }
+        });
+    }
+
+    public void stopCommandRecognition() {
+        stopCommandRecognitionInternal(false);
+    }
+
+    public void stopBackgroundCommandRecognition() {
+        stopCommandRecognitionInternal(true);
+    }
+
+    private void stopCommandRecognitionInternal(boolean onlyIfBackgroundBubble) {
+        mainHandler.post(() -> {
+            if (onlyIfBackgroundBubble && !commandOwnedByBackgroundBubble) {
+                return;
+            }
+            commandSessionCounter.incrementAndGet();
+            boolean wasCommand = commandMicBusy || micMode == MicMode.COMMAND_LISTENING;
+            commandMicBusy = false;
+            commandOwnedByBackgroundBubble = false;
+            if (micMode == MicMode.COMMAND_LISTENING) {
+                destroyActiveRecognizerOnMain();
+                micMode = MicMode.IDLE;
+            }
+            if (wasCommand) {
+                if (!nativeTtsSpeaking && assistantQueue.isEmpty() && notificationQueue.isEmpty()) {
+                    abandonAudioFocus();
+                }
+                scheduleDrainSpeechQueue();
+            }
+        });
+    }
+
+    public void startWakeRecognitionWindow(long timeoutMs, WakeWordCallback callback) {
+        mainHandler.post(() -> {
+            if (shouldSuppressWakeAudio()
+                || !AiForegroundService.isWakeWordListeningActive()
+                || appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                || !SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                if (callback != null) callback.onFinishedWithoutWake();
+                return;
+            }
+
+            micMode = MicMode.WAKE_LISTENING;
+            final long wakeId = wakeSessionCounter.incrementAndGet();
+            final boolean[] finished = new boolean[]{false};
+
+            cancelWakeTimeoutOnMain();
+            activeWakeTimeoutRunnable = () -> {
+                if (!finished[0] && wakeSessionCounter.get() == wakeId) {
+                    finished[0] = true;
+                    lastWakeNoMatchAtMs = System.currentTimeMillis();
+                    consecutiveWakeNoMatchCount = Math.min(8, consecutiveWakeNoMatchCount + 1);
+                    destroyActiveRecognizerOnMain();
+                    micMode = MicMode.IDLE;
+                    if (callback != null) callback.onFinishedWithoutWake();
+                    scheduleDrainSpeechQueue();
+                }
+            };
+
+            destroyActiveRecognizerOnMain();
+
+            try {
+                activeRecognizer = createPlatformSpeechRecognizerOnMain();
+                activeRecognizer.setRecognitionListener(new RecognitionListener() {
+                    private void checkCandidate(String text, boolean isFinal) {
+                        if (finished[0] || wakeSessionCounter.get() != wakeId || text == null || text.trim().isEmpty()) {
+                            return;
+                        }
+                        if (AiForegroundService.isExactWakeWord(text)) {
+                            String remainder = AiForegroundService.extractAfterWakeWord(text);
+                            if (AiForegroundService.isEndConversationCommand(remainder)) {
+                                return;
+                            }
+                            finished[0] = true;
+                            lastWakeNoMatchAtMs = 0L;
+                            consecutiveWakeNoMatchCount = 0;
+                            cancelWakeTimeoutOnMain();
+                            destroyActiveRecognizerOnMain();
+                            micMode = MicMode.IDLE;
+                            if (callback != null) callback.onWakeConfirmed(text, remainder);
+                        } else if (isFinal) {
+                            finished[0] = true;
+                            lastWakeNoMatchAtMs = System.currentTimeMillis();
+                            consecutiveWakeNoMatchCount = Math.min(8, consecutiveWakeNoMatchCount + 1);
+                            cancelWakeTimeoutOnMain();
+                            destroyActiveRecognizerOnMain();
+                            micMode = MicMode.IDLE;
+                            if (callback != null) callback.onFinishedWithoutWake();
+                            scheduleDrainSpeechQueue();
+                        }
+                    }
+
+                    @Override
+                    public void onReadyForSpeech(Bundle params) {}
+
+                    @Override
+                    public void onBeginningOfSpeech() {}
+
+                    @Override
+                    public void onRmsChanged(float rmsdB) {}
+
+                    @Override
+                    public void onBufferReceived(byte[] buffer) {}
+
+                    @Override
+                    public void onEndOfSpeech() {}
+
+                    @Override
+                    public void onError(int error) {
+                        if (!finished[0] && wakeSessionCounter.get() == wakeId) {
+                            finished[0] = true;
+                            lastWakeNoMatchAtMs = System.currentTimeMillis();
+                            consecutiveWakeNoMatchCount = Math.min(8, consecutiveWakeNoMatchCount + 1);
+                            cancelWakeTimeoutOnMain();
+                            destroyActiveRecognizerOnMain();
+                            micMode = MicMode.IDLE;
+                            if (callback != null) callback.onFinishedWithoutWake();
+                            scheduleDrainSpeechQueue();
+                        }
+                    }
+
+                    @Override
+                    public void onResults(Bundle results) {
+                        ArrayList<String> matches = results != null
+                            ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            : null;
+                        String text = (matches != null && !matches.isEmpty()) ? matches.get(0) : "";
+                        checkCandidate(text, true);
+                    }
+
+                    @Override
+                    public void onPartialResults(Bundle partialResults) {
+                        ArrayList<String> matches = partialResults != null
+                            ? partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            : null;
+                        if (matches != null && !matches.isEmpty()) {
+                            checkCandidate(matches.get(0), false);
+                        }
+                    }
+
+                    @Override
+                    public void onEvent(int eventType, Bundle params) {}
+                });
+
+                Intent recIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                recIntent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.getPackageName());
+                recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "vi-VN");
+                recIntent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+                recIntent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+                activeRecognizer.startListening(recIntent);
+                mainHandler.postDelayed(activeWakeTimeoutRunnable, timeoutMs);
+            } catch (Exception e) {
+                finished[0] = true;
+                lastWakeNoMatchAtMs = System.currentTimeMillis();
+                consecutiveWakeNoMatchCount = Math.min(8, consecutiveWakeNoMatchCount + 1);
+                cancelWakeTimeoutOnMain();
+                destroyActiveRecognizerOnMain();
+                micMode = MicMode.IDLE;
+                if (callback != null) callback.onFinishedWithoutWake();
+                scheduleDrainSpeechQueue();
+            }
+        });
+    }
+
+    public void startSystemRecognitionBridge(Intent recognizerIntent, RecognitionListener delegateListener) {
+        mainHandler.post(() -> {
+            if (appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                if (delegateListener != null) delegateListener.onError(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS);
+                return;
+            }
+            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                if (delegateListener != null) delegateListener.onError(SpeechRecognizer.ERROR_CLIENT);
+                return;
+            }
+
+            cancelWakeTimeoutOnMain();
+            if (nativeTtsSpeaking) {
+                stopCurrentUtteranceOnlyOnMain();
+            }
+
+            commandMicBusy = true;
+            micMode = MicMode.COMMAND_LISTENING;
+            final long sessionId = commandSessionCounter.incrementAndGet();
+            destroyActiveRecognizerOnMain();
+
+            try {
+                activeRecognizer = createPlatformSpeechRecognizerOnMain();
+                activeRecognizer.setRecognitionListener(new RecognitionListener() {
+                    private boolean terminated = false;
+
+                    private boolean isStale() {
+                        return terminated || commandSessionCounter.get() != sessionId;
+                    }
+
+                    @Override
+                    public void onReadyForSpeech(Bundle params) {
+                        if (!isStale() && delegateListener != null) delegateListener.onReadyForSpeech(params);
+                    }
+
+                    @Override
+                    public void onBeginningOfSpeech() {
+                        if (!isStale() && delegateListener != null) delegateListener.onBeginningOfSpeech();
+                    }
+
+                    @Override
+                    public void onRmsChanged(float rmsdB) {
+                        if (!isStale() && delegateListener != null) delegateListener.onRmsChanged(rmsdB);
+                    }
+
+                    @Override
+                    public void onBufferReceived(byte[] buffer) {
+                        if (!isStale() && delegateListener != null) delegateListener.onBufferReceived(buffer);
+                    }
+
+                    @Override
+                    public void onEndOfSpeech() {
+                        if (!isStale() && delegateListener != null) delegateListener.onEndOfSpeech();
+                    }
+
+                    @Override
+                    public void onError(int error) {
+                        if (isStale()) return;
+                        terminated = true;
+                        destroyActiveRecognizerOnMain();
+                        commandMicBusy = false;
+                        micMode = MicMode.IDLE;
+                        if (delegateListener != null) delegateListener.onError(error);
+                        scheduleDrainSpeechQueue();
+                    }
+
+                    @Override
+                    public void onResults(Bundle results) {
+                        if (isStale()) return;
+                        terminated = true;
+                        destroyActiveRecognizerOnMain();
+                        commandMicBusy = false;
+                        micMode = MicMode.IDLE;
+                        if (delegateListener != null) delegateListener.onResults(results);
+                        scheduleDrainSpeechQueue();
+                    }
+
+                    @Override
+                    public void onPartialResults(Bundle partialResults) {
+                        if (!isStale() && delegateListener != null) delegateListener.onPartialResults(partialResults);
+                    }
+
+                    @Override
+                    public void onEvent(int eventType, Bundle params) {
+                        if (!isStale() && delegateListener != null) delegateListener.onEvent(eventType, params);
+                    }
+                });
+
+                Intent recIntent = recognizerIntent != null
+                    ? new Intent(recognizerIntent)
+                    : new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                if (!recIntent.hasExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL)) {
+                    recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                }
+                if (!recIntent.hasExtra(RecognizerIntent.EXTRA_LANGUAGE)) {
+                    recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "vi-VN");
+                }
+                activeRecognizer.startListening(recIntent);
+            } catch (Exception e) {
+                destroyActiveRecognizerOnMain();
+                commandMicBusy = false;
+                micMode = MicMode.IDLE;
+                if (delegateListener != null) delegateListener.onError(SpeechRecognizer.ERROR_CLIENT);
+                scheduleDrainSpeechQueue();
+            }
+        });
+    }
+
+    /**
+     * Resolves an external system RecognitionService component so this app NEVER binds
+     * to its own ViLuongRecognitionService when selected as the Android Default Assistant.
+     */
+    private SpeechRecognizer createPlatformSpeechRecognizerOnMain() {
+        try {
+            PackageManager pm = appContext.getPackageManager();
+            List<ResolveInfo> services = pm.queryIntentServices(
+                new Intent(RecognitionService.SERVICE_INTERFACE),
+                0
+            );
+            String myPkg = appContext.getPackageName();
+            ComponentName googleFallback = null;
+            ComponentName firstExternal = null;
+
+            if (services != null) {
+                for (ResolveInfo info : services) {
+                    if (info == null || info.serviceInfo == null) continue;
+                    String pkg = info.serviceInfo.packageName;
+                    String name = info.serviceInfo.name;
+                    if (pkg == null || name == null || pkg.equals(myPkg)) {
+                        continue;
+                    }
+                    ComponentName candidate = new ComponentName(pkg, name);
+                    if (firstExternal == null) {
+                        firstExternal = candidate;
+                    }
+                    if ("com.google.android.tts".equals(pkg)
+                        || "com.google.android.googlequicksearchbox".equals(pkg)
+                        || "com.google.android.as".equals(pkg)) {
+                        googleFallback = candidate;
+                        break;
+                    }
+                }
+            }
+            ComponentName chosen = googleFallback != null ? googleFallback : firstExternal;
+            if (chosen != null) {
+                return SpeechRecognizer.createSpeechRecognizer(appContext, chosen);
+            }
+        } catch (Exception ignored) {
+        }
+        return SpeechRecognizer.createSpeechRecognizer(appContext);
+    }
+
+    private void cancelWakeTimeoutOnMain() {
+        if (activeWakeTimeoutRunnable != null) {
+            mainHandler.removeCallbacks(activeWakeTimeoutRunnable);
+            activeWakeTimeoutRunnable = null;
+        }
+    }
+
+    private void destroyActiveRecognizerOnMain() {
+        if (activeRecognizer != null) {
+            try {
+                activeRecognizer.cancel();
+            } catch (Exception ignored) {
+            }
+            try {
+                activeRecognizer.destroy();
+            } catch (Exception ignored) {
+            }
+            activeRecognizer = null;
+        }
+    }
+}

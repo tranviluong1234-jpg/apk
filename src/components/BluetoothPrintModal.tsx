@@ -1,0 +1,871 @@
+import React, { useEffect, useState } from 'react';
+import { Order } from '../types/app';
+import {
+  checkBluetoothAvailability,
+  clearSavedBluetoothPrinter,
+  connectToBluetoothPrinter,
+  getSavedBluetoothPrinter,
+  isWebBluetoothSupported,
+  openSystemBluetoothSettings,
+  printOrderViaBluetooth,
+  PrintOptionsConfig,
+  PrintPaperSize,
+  requestEnableSystemBluetooth,
+  SavedBluetoothPrinter,
+  scanNearbyPrinters,
+  SUPPORTED_THERMAL_BRANDS,
+} from '../utils/bluetoothPrinter';
+import { Icon3D } from './Icon3D';
+import { LiquidToggle } from './LiquidControls';
+import { audioTaskManager } from '../services/audioTaskManager';
+
+interface BluetoothPrintModalProps {
+  isOpen: boolean;
+  order: Order;
+  ownerName: string;
+  printOptions: PrintOptionsConfig;
+  speakPrompts?: boolean;
+  onChangePrintOptions: (next: PrintOptionsConfig) => void;
+  onSavePdf: () => void;
+  onSaveJpg: () => void;
+  onClose: () => void;
+  onSpeakAction: (text: string) => void;
+}
+
+type PrintStep = 1 | 2 | 3;
+
+const PAPER_CHOICES: Array<{
+  id: PrintPaperSize;
+  title: string;
+  desc: string;
+  aspectClass: string;
+}> = [
+  {
+    id: '58mm',
+    title: 'Khổ 58mm',
+    desc: 'In bill nhỏ, in nhanh, không in hình ảnh to',
+    aspectClass: 'w-7 h-10',
+  },
+  {
+    id: '80mm',
+    title: 'Khổ 80mm',
+    desc: 'In bill vừa, in hình ảnh nhỏ',
+    aspectClass: 'w-9 h-11',
+  },
+  {
+    id: 'A4',
+    title: 'Khổ A4',
+    desc: 'In đầy đủ như hình mẫu, có hình ảnh JPG, có chữ ký, có logo',
+    aspectClass: 'w-10 h-12',
+  },
+  {
+    id: 'A5',
+    title: 'Khổ A5',
+    desc: 'In nửa tờ A4, gọn',
+    aspectClass: 'w-9 h-10',
+  },
+  {
+    id: '100x150mm',
+    title: 'Khổ 100x150mm',
+    desc: 'In tem dán máy',
+    aspectClass: 'w-8 h-11',
+  },
+  {
+    id: 'custom',
+    title: 'Khổ tùy chọn',
+    desc: 'Cho nhập chiều rộng mm',
+    aspectClass: 'w-10 h-10',
+  },
+];
+
+export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
+  isOpen,
+  order,
+  ownerName,
+  printOptions,
+  speakPrompts = true,
+  onChangePrintOptions,
+  onSavePdf,
+  onSaveJpg,
+  onClose,
+  onSpeakAction,
+}) => {
+  const [step, setStep] = useState<PrintStep>(1);
+  const [btEnabled, setBtEnabled] = useState(false);
+  const [btSupported, setBtSupported] = useState(true);
+  const [scanning, setScanning] = useState(false);
+  const [devices, setDevices] = useState<SavedBluetoothPrinter[]>([]);
+  const [connectedPrinter, setConnectedPrinter] = useState<SavedBluetoothPrinter | null>(null);
+  const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [printing, setPrinting] = useState(false);
+  const [listeningBtAnswer, setListeningBtAnswer] = useState(false);
+
+  const btRecRef = React.useRef<{ stop: () => void } | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      try {
+        btRecRef.current?.stop();
+      } catch {
+        // Ignore
+      }
+      setListeningBtAnswer(false);
+      return;
+    }
+    setErrorMsg('');
+    setStatusMsg('');
+
+    let autoListenTimer: number | null = null;
+    const saved = getSavedBluetoothPrinter();
+    checkBluetoothAvailability().then((info) => {
+      setBtSupported(info.supported);
+      setBtEnabled(info.enabled);
+      if (saved && info.enabled) {
+        setConnectedPrinter(saved);
+        setDevices([saved]);
+        setStatusMsg(`Đã kết nối với ${saved.name} ✓`);
+        setStep(3);
+      } else if (info.enabled) {
+        setConnectedPrinter(null);
+        setDevices(saved ? [saved] : []);
+        setStatusMsg('Bluetooth đang bật. Bấm quét để tìm máy in.');
+        setStep(2);
+      } else {
+        setConnectedPrinter(null);
+        setDevices([]);
+        setStep(1);
+        setStatusMsg(
+          info.requiresConnectPermission
+            ? 'Ứng dụng cần quyền Thiết bị ở gần (Bluetooth) để kiểm tra và bật Bluetooth.'
+            : 'Bluetooth đang tắt.'
+        );
+        if (speakPrompts !== false) {
+          onSpeakAction('Anh chưa bật Bluetooth. Anh có muốn bật Bluetooth không?');
+          // Wait briefly for the prompt to finish before opening single-shot Vietnamese voice confirmation
+          autoListenTimer = window.setTimeout(() => {
+            handleListenBtYesNo();
+          }, 2600);
+        }
+      }
+    });
+    return () => {
+      if (autoListenTimer !== null) {
+        window.clearTimeout(autoListenTimer);
+      }
+    };
+  }, [isOpen]);
+
+  if (!isOpen) return null;
+
+  const runScan = async () => {
+    setScanning(true);
+    setErrorMsg('');
+    setStatusMsg('Đang quét tìm máy in...');
+    const res = await scanNearbyPrinters();
+    setScanning(false);
+
+    if (res.devices.length > 0) {
+      setDevices((prev) => {
+        const merged = [...res.devices];
+        for (const p of prev) {
+          if (!merged.some((m) => m.address === p.address)) merged.push(p);
+        }
+        return merged;
+      });
+      setStatusMsg(`Tìm thấy ${res.devices.length} thiết bị máy in Bluetooth.`);
+      if (speakPrompts) {
+        onSpeakAction(
+          `Đã tìm thấy máy in ${res.devices[0].name}, vui lòng bấm vào để kết nối`
+        );
+      }
+    } else {
+      setStatusMsg('');
+      const msg =
+        res.error ||
+        'Em không tìm thấy máy in, anh kiểm tra máy in đã bật chưa?';
+      setErrorMsg(msg);
+      onSpeakAction('Em không tìm thấy máy in, anh kiểm tra máy in đã bật chưa?');
+    }
+  };
+
+  const handleToggleBluetooth = async () => {
+    setErrorMsg('');
+    if (!btEnabled) {
+      setStatusMsg('Đang gửi yêu cầu bật Bluetooth hệ thống...');
+      const res = await requestEnableSystemBluetooth();
+      if (res.enabled) {
+        setBtEnabled(true);
+        setStep(2);
+        setStatusMsg('Bluetooth đã bật. Đang quét máy in...');
+        if (speakPrompts !== false) {
+          onSpeakAction('Bluetooth đã bật, đang quét tìm máy in.');
+        }
+        await runScan();
+      } else {
+        setBtEnabled(false);
+        const reason = res.cancelled
+          ? 'Anh đã hủy yêu cầu bật Bluetooth. Bluetooth hiện vẫn đang tắt.'
+          : res.error || 'Chưa thể bật Bluetooth. Vui lòng bật trong Cài đặt Android.';
+        setStatusMsg('');
+        setErrorMsg(reason);
+        if (speakPrompts !== false) {
+          onSpeakAction(reason);
+        }
+      }
+    } else {
+      // Android 13+ prohibits silently disabling Bluetooth from apps — direct user honestly to system settings
+      openSystemBluetoothSettings();
+      setStatusMsg('Android yêu cầu tắt Bluetooth thủ công trong bảng Cài đặt hệ thống.');
+    }
+  };
+
+  const handleDeclineBluetooth = () => {
+    if (speakPrompts) {
+      onSpeakAction('Vậy anh lưu PDF hoặc lưu JPG nhé');
+    }
+    setStep(3);
+  };
+
+  const handleListenBtYesNo = () => {
+    const SpeechRec =
+      (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown })
+        .SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
+    if (!SpeechRec) return;
+    try {
+      const rec = new SpeechRec() as {
+        lang: string;
+        interimResults: boolean;
+        onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
+        onerror: () => void;
+        onend: () => void;
+        start: () => void;
+        stop: () => void;
+      };
+      rec.lang = 'vi-VN';
+      rec.interimResults = false;
+      btRecRef.current = rec;
+      setListeningBtAnswer(true);
+      audioTaskManager.beginListening(true);
+      rec.onresult = (e) => {
+        const txt = (e.results?.[0]?.[0]?.transcript || '').toLowerCase();
+        setListeningBtAnswer(false);
+        audioTaskManager.endListening();
+        if (
+          txt.includes('không') ||
+          txt.includes('thôi') ||
+          txt.includes('hủy') ||
+          txt.includes('khỏi') ||
+          txt.includes('để sau')
+        ) {
+          handleDeclineBluetooth();
+        } else if (
+          txt.includes('có') ||
+          txt.includes('đồng ý') ||
+          txt.includes('bật bluetooth') ||
+          txt.includes('bật lên') ||
+          txt.includes('bật') ||
+          txt.includes('ok')
+        ) {
+          if (!btEnabled) void handleToggleBluetooth();
+          else {
+            setStep(2);
+            runScan();
+          }
+        }
+      };
+      rec.onerror = () => {
+        setListeningBtAnswer(false);
+        audioTaskManager.endListening();
+      };
+      rec.onend = () => {
+        setListeningBtAnswer(false);
+        audioTaskManager.endListening();
+      };
+      rec.start();
+    } catch {
+      setListeningBtAnswer(false);
+      audioTaskManager.endListening();
+    }
+  };
+
+  const handleConnectPrinter = async (printer: SavedBluetoothPrinter) => {
+    setErrorMsg('');
+    const res = await connectToBluetoothPrinter(printer);
+    if (!res.connected) {
+      setErrorMsg(res.error || 'Không kết nối được với máy in.');
+      return;
+    }
+    setConnectedPrinter(printer);
+    setStatusMsg(`Đã kết nối với ${printer.name} ✓`);
+    if (speakPrompts) {
+      onSpeakAction(`Đã kết nối với máy in ${printer.name} rồi anh`);
+    }
+    setStep(3);
+  };
+
+  const handlePrintNow = async () => {
+    if (!btEnabled) {
+      setErrorMsg('Anh chưa bật Bluetooth, anh có muốn em bật giùm không?');
+      onSpeakAction('Anh chưa bật Bluetooth, anh có muốn em bật giùm không?');
+      setStep(1);
+      return;
+    }
+
+    if (!connectedPrinter) {
+      setErrorMsg('Em không tìm thấy máy in, anh kiểm tra máy in đã bật chưa?');
+      onSpeakAction('Em không tìm thấy máy in, anh kiểm tra máy in đã bật chưa?');
+      setStep(2);
+      return;
+    }
+
+    setPrinting(true);
+    setErrorMsg('');
+    const result = await printOrderViaBluetooth({
+      printer: connectedPrinter,
+      order,
+      ownerName,
+      options: printOptions,
+    });
+    setPrinting(false);
+
+    if (!result.ok) {
+      setErrorMsg(result.message || 'Em không tìm thấy máy in, anh kiểm tra máy in đã bật chưa?');
+      onSpeakAction('Em không tìm thấy máy in, anh kiểm tra máy in đã bật chưa?');
+      if (result.reason === 'NO_PRINTER') {
+        setConnectedPrinter(null);
+        setStep(2);
+      }
+      return;
+    }
+
+    setStatusMsg(`${result.message} ✓`);
+    if (speakPrompts) {
+      onSpeakAction('Đã in xong rồi anh');
+    }
+  };
+
+  return (
+    <div
+      className="no-print fixed inset-0 z-[60] bg-slate-900/55 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        className="app-card w-full sm:max-w-xl rounded-t-[28px] sm:rounded-[28px] p-5 sm:p-6 space-y-4 max-h-[90vh] flex flex-col shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header + 3 Step Progress */}
+        <div className="space-y-3 shrink-0">
+          <div className="w-12 h-1.5 rounded-full bg-white/70 mx-auto sm:hidden" />
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <Icon3D name="bluetooth" size={48} />
+              <div>
+                <h3 className="text-base font-extrabold">In phiếu qua Bluetooth</h3>
+                <p className="text-xs app-text-muted">
+                  {step === 1
+                    ? 'Bước IN 1 — Bật Bluetooth'
+                    : step === 2
+                      ? 'Bước IN 2 — Quét tìm máy in'
+                      : 'Bước IN 3 — Chọn khổ in & Tùy chọn'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="btn-glass-secondary min-h-[36px] px-3 text-xs font-bold cursor-pointer"
+            >
+              Đóng
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            {[
+              { n: 1 as PrintStep, label: '1. Bluetooth' },
+              { n: 2 as PrintStep, label: '2. Máy in' },
+              { n: 3 as PrintStep, label: '3. Khổ in' },
+            ].map((item) => (
+              <button
+                key={item.n}
+                type="button"
+                onClick={() => setStep(item.n)}
+                className={`py-2 px-2 rounded-xl text-xs font-extrabold border transition-all cursor-pointer ${
+                  step === item.n
+                    ? 'bg-gradient-to-r from-indigo-500/25 via-purple-500/25 to-pink-500/25 border-white shadow-sm'
+                    : 'app-card-muted opacity-70'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto space-y-4 pr-0.5">
+          {errorMsg && (
+            <div className="p-3 rounded-2xl bg-red-500/20 border border-red-400/65 text-xs font-extrabold text-red-700 dark:text-red-200 space-y-2">
+              <p>⚠️ {errorMsg}</p>
+              <div className="flex flex-wrap gap-1.5">
+                {!btEnabled && (
+                  <button
+                    type="button"
+                    onClick={handleToggleBluetooth}
+                    className="btn-glass-3d px-2.5 py-1 text-[11px] font-extrabold cursor-pointer"
+                  >
+                    Bật Bluetooth giùm
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStep(2);
+                    runScan();
+                  }}
+                  className="btn-glass-secondary px-2.5 py-1 text-[11px] font-bold cursor-pointer"
+                >
+                  Quét lại máy in
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onSaveJpg();
+                  }}
+                  className="btn-glass-secondary px-2.5 py-1 text-[11px] font-bold cursor-pointer"
+                >
+                  Lưu JPG
+                </button>
+              </div>
+            </div>
+          )}
+
+          {statusMsg && (
+            <div className="p-3 rounded-2xl bg-emerald-500/18 border border-emerald-400/55 text-xs font-extrabold text-emerald-800 dark:text-emerald-200">
+              {statusMsg}
+            </div>
+          )}
+
+          {/* STEP IN 1: ENABLE BLUETOOTH */}
+          {step === 1 && (
+            <div className="app-card-muted p-4 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <p className="text-sm font-extrabold">Cần bật Bluetooth để kết nối máy in</p>
+                  <p className="text-xs font-bold app-text-muted">
+                    Trạng thái:{' '}
+                    <span className={btEnabled ? 'text-emerald-600' : 'text-amber-600'}>
+                      {btEnabled ? 'Bluetooth đang bật' : 'Bluetooth đang tắt'}
+                    </span>
+                  </p>
+                </div>
+                <LiquidToggle
+                  checked={btEnabled}
+                  onChange={handleToggleBluetooth}
+                  ariaLabel="Bật hoặc tắt Bluetooth"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!btEnabled) {
+                      handleToggleBluetooth();
+                    } else {
+                      setStep(2);
+                      runScan();
+                    }
+                  }}
+                  className="btn-glass-3d flex-1 min-h-[46px] px-4 text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Icon3D name="bluetooth" size={28} />
+                  <span>{btEnabled ? 'Có — Quét máy in' : 'Có — Bật Bluetooth'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleDeclineBluetooth}
+                  className="btn-glass-secondary min-h-[46px] px-4 text-xs font-extrabold cursor-pointer"
+                >
+                  Không — Lưu PDF / JPG
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleListenBtYesNo}
+                  className="btn-glass-secondary min-h-[46px] px-3 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Icon3D name="mic" size={28} />
+                  <span>{listeningBtAnswer ? 'Đang nghe Có/Không...' : 'Nói Có / Không'}</span>
+                </button>
+
+                {(!btSupported || !isWebBluetoothSupported()) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      openSystemBluetoothSettings();
+                      setErrorMsg('Hãy bật Bluetooth trong Cài đặt thiết bị hoặc dùng nút Lưu PDF / Lưu đơn JPG nếu chưa có máy in.');
+                    }}
+                    className="btn-glass-secondary min-h-[46px] px-4 text-xs font-bold cursor-pointer"
+                  >
+                    Mở Cài đặt Bluetooth
+                  </button>
+                )}
+              </div>
+
+              <div className="pt-1 border-t border-white/40 flex flex-wrap gap-2 justify-between items-center">
+                <span className="text-[11px] app-text-muted">
+                  Hỗ trợ: {SUPPORTED_THERMAL_BRANDS.join(', ')}...
+                </span>
+                <button
+                  type="button"
+                  onClick={handleDeclineBluetooth}
+                  className="text-xs font-extrabold text-purple-700 dark:text-purple-300 underline cursor-pointer"
+                >
+                  Chưa có máy in? Chọn Lưu PDF / JPG →
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* STEP IN 2: SCAN & CONNECT PRINTERS */}
+          {step === 2 && (
+            <div className="space-y-3">
+              <div className="app-card-muted p-4 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div
+                    className={`w-9 h-9 rounded-full flex items-center justify-center bg-white/60 border border-white ${
+                      scanning ? 'animate-spin' : ''
+                    }`}
+                  >
+                    <Icon3D name="sync" size={28} />
+                  </div>
+                  <div>
+                    <p className="text-sm font-extrabold">
+                      {scanning ? 'Đang quét tìm máy in...' : 'Danh sách máy in Bluetooth'}
+                    </p>
+                    <p className="text-[11px] app-text-muted">
+                      ESC/POS: {SUPPORTED_THERMAL_BRANDS.slice(0, 5).join(', ')}...
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={runScan}
+                  disabled={scanning}
+                  className="btn-glass-3d min-h-[40px] px-3.5 text-xs font-bold cursor-pointer shrink-0 disabled:opacity-60"
+                >
+                  {scanning ? 'Đang quét...' : 'Quét lại'}
+                </button>
+              </div>
+
+              {devices.length === 0 && !scanning ? (
+                <div className="app-card-muted p-4 text-center space-y-2.5">
+                  <p className="text-xs font-bold app-text-muted">
+                    Chưa tìm thấy máy in nào. Bấm &quot;Quét lại&quot; để chọn máy in Bluetooth hoặc mở Cài đặt Bluetooth ghép đôi trước.
+                  </p>
+                  <div className="flex flex-wrap justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openSystemBluetoothSettings()}
+                      className="btn-glass-secondary min-h-[38px] px-3 text-xs font-bold cursor-pointer"
+                    >
+                      Mở Cài đặt Bluetooth
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStep(3)}
+                      className="btn-glass-secondary min-h-[38px] px-3 text-xs font-bold cursor-pointer"
+                    >
+                      Sang Bước 3 (Lưu PDF / JPG)
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  {devices.map((printer) => {
+                    const isConnected = connectedPrinter?.address === printer.address;
+                    return (
+                      <div
+                        key={printer.address}
+                        className="app-card-muted p-3 flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <Icon3D name="print" size={36} />
+                          <div className="min-w-0">
+                            <p className="text-sm font-extrabold truncate">{printer.name}</p>
+                            <p className="text-[11px] font-mono app-text-muted truncate">
+                              MAC: {printer.address} · Sóng {printer.signal || 90}%
+                            </p>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleConnectPrinter(printer)}
+                          className={`${
+                            isConnected ? 'btn-glass-secondary' : 'btn-glass-3d'
+                          } min-h-[38px] px-3.5 text-xs font-bold cursor-pointer shrink-0`}
+                        >
+                          {isConnected ? 'Đã kết nối ✓' : 'Kết nối'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* STEP IN 3: PAPER SIZE & PRINT OPTIONS */}
+          {step === 3 && (
+            <div className="space-y-4">
+              {/* Connected Printer Status Banner */}
+              <div className="app-card-muted p-3 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-extrabold truncate">
+                    {connectedPrinter
+                      ? `Đã kết nối với ${connectedPrinter.name} ✓`
+                      : 'Chưa kết nối máy in Bluetooth'}
+                  </p>
+                  {connectedPrinter && (
+                    <p className="text-[11px] font-mono app-text-muted truncate">
+                      {connectedPrinter.address} (tự lưu cho lần sau)
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {connectedPrinter && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearSavedBluetoothPrinter();
+                        setConnectedPrinter(null);
+                        setStatusMsg('');
+                        setStep(2);
+                      }}
+                      className="btn-glass-secondary min-h-[34px] px-2.5 text-[11px] font-bold cursor-pointer"
+                    >
+                      Đổi máy
+                    </button>
+                  )}
+                  {!connectedPrinter && (
+                    <button
+                      type="button"
+                      onClick={() => setStep(2)}
+                      className="btn-glass-secondary min-h-[34px] px-2.5 text-[11px] font-bold cursor-pointer"
+                    >
+                      Quét máy in
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* 6 Paper Size 3D Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {PAPER_CHOICES.map((paper) => {
+                  const active = printOptions.paperSize === paper.id;
+                  return (
+                    <button
+                      key={paper.id}
+                      type="button"
+                      onClick={() =>
+                        onChangePrintOptions({ ...printOptions, paperSize: paper.id })
+                      }
+                      className={`p-3 rounded-2xl border text-left flex items-center gap-3 cursor-pointer transition-all duration-300 ${
+                        active
+                          ? 'bg-gradient-to-r from-indigo-500/20 via-purple-500/20 to-pink-500/20 border-white ring-2 ring-purple-400/50 shadow-md'
+                          : 'app-card-muted'
+                      }`}
+                    >
+                      {/* Small paper visual illustration */}
+                      <div className="w-12 h-12 rounded-xl bg-white/55 border border-white flex items-center justify-center shrink-0 shadow-sm">
+                        <div
+                          className={`${paper.aspectClass} rounded border-2 ${
+                            active
+                              ? 'border-purple-600 bg-purple-100'
+                              : 'border-slate-400 bg-white'
+                          } flex flex-col justify-between p-1`}
+                        >
+                          <div className="h-1 w-full bg-slate-300 rounded" />
+                          <div className="h-1 w-3/4 bg-slate-300 rounded" />
+                        </div>
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-extrabold">{paper.title}</p>
+                        <p className="text-[11px] app-text-muted leading-snug">{paper.desc}</p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {printOptions.paperSize === 'custom' && (
+                <div className="app-card-muted p-3 flex items-center justify-between gap-3">
+                  <label className="text-xs font-extrabold">Chiều rộng khổ in (mm):</label>
+                  <input
+                    type="number"
+                    min={30}
+                    max={210}
+                    value={printOptions.customWidthMm}
+                    onChange={(e) =>
+                      onChangePrintOptions({
+                        ...printOptions,
+                        customWidthMm: Math.max(30, Math.min(210, Number(e.target.value) || 80)),
+                      })
+                    }
+                    className="w-28 min-h-[40px] px-3 text-sm font-mono font-bold app-input text-center"
+                  />
+                </div>
+              )}
+
+              {/* Additional Print Options */}
+              <div className="app-card-muted p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold">Số liên in:</span>
+                  <div className="flex gap-2">
+                    {([1, 2] as const).map((cnt) => (
+                      <button
+                        key={cnt}
+                        type="button"
+                        onClick={() => onChangePrintOptions({ ...printOptions, copies: cnt })}
+                        className={`${
+                          printOptions.copies === cnt ? 'btn-glass-3d' : 'btn-glass-secondary'
+                        } min-h-[34px] px-3 text-xs font-bold cursor-pointer`}
+                      >
+                        {cnt} liên
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold">In hình ảnh JPG:</span>
+                  <div className="flex gap-2">
+                    {[
+                      { val: true, label: 'Có' },
+                      { val: false, label: 'Không' },
+                    ].map((opt) => (
+                      <button
+                        key={String(opt.val)}
+                        type="button"
+                        onClick={() =>
+                          onChangePrintOptions({ ...printOptions, includeImage: opt.val })
+                        }
+                        className={`${
+                          printOptions.includeImage === opt.val
+                            ? 'btn-glass-3d'
+                            : 'btn-glass-secondary'
+                        } min-h-[34px] px-3 text-xs font-bold cursor-pointer`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold">In chữ ký:</span>
+                  <div className="flex gap-2">
+                    {[
+                      { val: true, label: 'Có' },
+                      { val: false, label: 'Không' },
+                    ].map((opt) => (
+                      <button
+                        key={String(opt.val)}
+                        type="button"
+                        onClick={() =>
+                          onChangePrintOptions({ ...printOptions, includeSignature: opt.val })
+                        }
+                        className={`${
+                          printOptions.includeSignature === opt.val
+                            ? 'btn-glass-3d'
+                            : 'btn-glass-secondary'
+                        } min-h-[34px] px-3 text-xs font-bold cursor-pointer`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold">In logo ngân hàng:</span>
+                  <div className="flex gap-2">
+                    {[
+                      { val: true, label: 'Có' },
+                      { val: false, label: 'Không' },
+                    ].map((opt) => (
+                      <button
+                        key={String(opt.val)}
+                        type="button"
+                        onClick={() =>
+                          onChangePrintOptions({ ...printOptions, includeBankLogo: opt.val })
+                        }
+                        className={`${
+                          printOptions.includeBankLogo === opt.val
+                            ? 'btn-glass-3d'
+                            : 'btn-glass-secondary'
+                        } min-h-[34px] px-3 text-xs font-bold cursor-pointer`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Footer Actions in Step 3 (and quick fallback) */}
+        <div className="pt-2 border-t border-white/40 flex flex-wrap items-center gap-2 shrink-0">
+          {step === 3 && (
+            <button
+              type="button"
+              onClick={handlePrintNow}
+              disabled={printing}
+              className="btn-glass-3d flex-1 min-h-[46px] px-4 text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Icon3D name="print" size={28} />
+              <span>{printing ? 'Đang gửi lệnh in...' : 'In ngay'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onSavePdf();
+            }}
+            className="btn-glass-secondary min-h-[44px] px-3.5 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+          >
+            <Icon3D name="pdf" size={28} />
+            <span>Lưu PDF</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onSaveJpg();
+            }}
+            className="btn-glass-secondary min-h-[44px] px-3.5 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+          >
+            <Icon3D name="camera" size={28} />
+            <span>Lưu đơn JPG</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="btn-glass-secondary min-h-[44px] px-3.5 text-xs font-bold cursor-pointer"
+          >
+            Đóng
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

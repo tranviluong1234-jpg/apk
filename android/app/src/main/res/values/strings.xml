@@ -1,0 +1,11 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">VĨ LƯƠNG Ai BUSINESS</string>
+    <string name="title_activity_main">VĨ LƯƠNG Ai BUSINESS</string>
+    <string name="package_name">com.viluong.ai.business</string>
+    <string name="custom_url_scheme">com.viluong.ai.business</string>
+    <string name="notification_service_label">VĨ LƯƠNG Đọc Thông Báo AI</string>
+    <string name="quick_tile_label">OK Trợ lý AI</string>
+    <string name="voice_interaction_service_label">Trợ lý Vĩ Lương AI</string>
+    <string name="recognition_service_label">Nhận diện giọng nói Vĩ Lương AI</string>
+</resources>

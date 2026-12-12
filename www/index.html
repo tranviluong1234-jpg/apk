@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>VĨ LƯƠNG Ai BUSINESS</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body class="theme-liquid">
+    <header class="topbar no-print">
+      <div class="brand">
+        <div class="brand-badge-3d" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 36 36" fill="none">
+            <circle cx="18" cy="18" r="12" stroke="white" stroke-width="2.6" stroke-dasharray="3.2 2.8" />
+            <circle cx="18" cy="18" r="5.5" fill="white" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">VĨ LƯƠNG BUSINESS</div>
+          <div class="brand-sub">Bán hàng - Khách - Kho - Trợ lý AI</div>
+        </div>
+      </div>
+      <nav class="desktop-nav" id="desktopNav"></nav>
+      <button type="button" class="btn-glass-3d" onclick="switchTab('orders')">+ Lên đơn</button>
+    </header>
+
+    <main class="container no-print" id="appRoot"></main>
+
+    <nav class="bottom-nav no-print" id="bottomNav"></nav>
+
+    <button type="button" class="bubble-ai no-print" id="floatingAiBtn" title="OK Trợ lý">
+      <svg width="26" height="26" viewBox="0 0 48 48" fill="none">
+        <rect x="20" y="10" width="8" height="16" rx="4" fill="white" />
+        <path d="M14 23a10 10 0 0 0 20 0M24 33v5M18 38h12" stroke="white" stroke-width="3.2" stroke-linecap="round" />
+      </svg>
+    </button>
+
+    <div class="modal-backdrop hidden" id="invoiceModal">
+      <div class="modal-wrap" id="invoiceModalBody"></div>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>

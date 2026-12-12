@@ -1,0 +1,13 @@
+include ':app'
+apply from: 'capacitor.settings.gradle'
+
+// AGP 9.x removed getDefaultProguardFile('proguard-android.txt'); normalize legacy plugin script before evaluation
+def contactsBuild = new File(settingsDir, '../node_modules/@capacitor-community/contacts/android/build.gradle')
+if (contactsBuild.exists()) {
+    def originalText = contactsBuild.getText('UTF-8')
+    def updatedText = originalText.replace("getDefaultProguardFile('proguard-android.txt')", "getDefaultProguardFile('proguard-android-optimize.txt')")
+    if (updatedText != originalText) {
+        contactsBuild.setText(updatedText, 'UTF-8')
+        println('[AGP9 Patch] Updated proguard-android.txt -> proguard-android-optimize.txt in @capacitor-community/contacts')
+    }
+}

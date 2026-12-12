@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:sessionService="com.viluong.ai.business.ViLuongVoiceInteractionSessionService"
+    android:recognitionService="com.viluong.ai.business.ViLuongRecognitionService"
+    android:settingsActivity="com.viluong.ai.business.MainActivity"
+    android:supportsAssist="true"
+    android:supportsLaunchVoiceAssistFromKeyguard="true"
+    android:supportsLocalInteraction="true" />
