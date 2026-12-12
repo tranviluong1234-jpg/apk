@@ -50,18 +50,22 @@ jobs:
             exit 1
           fi
 
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          echo "Checking Android SDK packages..."
+
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
 
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
             "platform-tools" \
-            "platforms;android-37" \
-            "build-tools;37.0.0"
+            "platforms;android-36" \
+            "build-tools;36.0.0"
 
           test -d "$SDK_ROOT/platform-tools"
-          test -d "$SDK_ROOT/platforms/android-37"
-          test -d "$SDK_ROOT/build-tools/37.0.0"
+          test -d "$SDK_ROOT/platforms/android-36"
+          test -d "$SDK_ROOT/build-tools/36.0.0"
 
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+          echo "Android SDK API 36 verified."
 
       - name: Decode Firebase configuration
         env:
@@ -100,7 +104,10 @@ jobs:
           fi
 
       - name: Verify Capacitor environment
+        shell: bash
         run: |
+          set -euo pipefail
+
           node --version
           npm --version
           npx cap --version
@@ -178,6 +185,7 @@ jobs:
           fi
 
       - name: Sync Capacitor Android
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -189,6 +197,7 @@ jobs:
 
       - name: Verify Gradle configuration
         working-directory: android
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -203,6 +212,7 @@ jobs:
         working-directory: android
         env:
           MAPS_API_KEY: ${{ secrets.MAPS_API_KEY }}
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -212,6 +222,7 @@ jobs:
             --warning-mode all
 
       - name: Verify APK
+        shell: bash
         run: |
           set -euo pipefail
 
