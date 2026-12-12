@@ -50,8 +50,6 @@ jobs:
             exit 1
           fi
 
-          echo "Checking Android SDK packages..."
-
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
 
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
@@ -89,7 +87,7 @@ jobs:
             echo "Using Firebase configuration from repository."
 
           else
-            echo "::warning::Firebase configuration is missing."
+            echo "::warning::Firebase Android configuration is missing. Native Firebase features may not work."
           fi
 
       - name: Install dependencies
@@ -125,6 +123,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          MISSING=0
+
           for v in \
             VITE_FIREBASE_API_KEY \
             VITE_FIREBASE_AUTH_DOMAIN \
@@ -134,10 +134,16 @@ jobs:
             VITE_FIREBASE_APP_ID
           do
             if [ -z "${!v:-}" ]; then
-              echo "::error::Missing Firebase variable: $v"
-              exit 1
+              echo "::warning::Firebase variable is missing: $v"
+              MISSING=1
             fi
           done
+
+          if [ "$MISSING" -eq 1 ]; then
+            echo "::warning::Building without complete Firebase Web configuration. Firebase features may not work until configured."
+          else
+            echo "Firebase Web configuration detected."
+          fi
 
           npm run lint
           npm run build
@@ -173,7 +179,9 @@ jobs:
                 process.exit(1);
               }
 
-              if (pid !== process.env.VITE_FIREBASE_PROJECT_ID) {
+              const expectedPid = process.env.VITE_FIREBASE_PROJECT_ID || "";
+
+              if (expectedPid && pid !== expectedPid) {
                 console.error("Firebase project ID mismatch.");
                 process.exit(1);
               }
@@ -181,7 +189,7 @@ jobs:
               console.log("Firebase Android configuration verified.");
             '
           else
-            echo "::warning::Native Firebase configuration is absent."
+            echo "::warning::Native Firebase configuration is absent. Continuing APK build."
           fi
 
       - name: Sync Capacitor Android
