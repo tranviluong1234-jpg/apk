@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "540206566071",
+    "project_id": "viluongbusiness-40c7f",
+    "storage_bucket": "viluongbusiness-40c7f.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:540206566071:android:98cde5b8c7e83f640bdb32",
+        "android_client_info": {
+          "package_name": "com.viluong.ai.business"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBJhaOia3YqWI_yyEf9h8o0Nb80TmrLfq0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
