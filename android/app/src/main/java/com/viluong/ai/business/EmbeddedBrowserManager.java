@@ -79,6 +79,9 @@ public final class EmbeddedBrowserManager {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WeakReference<Activity> activityRef = new WeakReference<>(null);
     private WebView webView;
+    private View customView;
+    private WebChromeClient.CustomViewCallback customViewCallback;
+    private FrameLayout fullscreenContainer;
     private String currentUrl = "";
     private String currentTitle = "";
     private boolean isVisible = false;
@@ -197,6 +200,7 @@ public final class EmbeddedBrowserManager {
         settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setGeolocationEnabled(false);
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        settings.setMediaPlaybackRequiresUserGesture(true);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         }
@@ -230,6 +234,56 @@ public final class EmbeddedBrowserManager {
                     currentTitle = title;
                     emitEvent("title", view.getUrl(), title, view.getProgress(), 0, null, null);
                 }
+            }
+
+            @Override
+            public void onShowCustomView(View view, CustomViewCallback callback) {
+                if (view == null) {
+                    if (callback != null) callback.onCustomViewHidden();
+                    return;
+                }
+                if (customView != null) {
+                    exitCustomViewInternal();
+                }
+                Activity act = activityRef.get();
+                if (act == null || act.isFinishing() || act.isDestroyed()) {
+                    if (callback != null) callback.onCustomViewHidden();
+                    return;
+                }
+                ViewGroup contentRoot = act.findViewById(android.R.id.content);
+                if (contentRoot == null) {
+                    if (callback != null) callback.onCustomViewHidden();
+                    return;
+                }
+                customView = view;
+                customViewCallback = callback;
+                FrameLayout container = new FrameLayout(act);
+                container.setBackgroundColor(Color.BLACK);
+                container.setClickable(true);
+                container.addView(
+                    view,
+                    new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                );
+                fullscreenContainer = container;
+                contentRoot.addView(
+                    container,
+                    new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                );
+                if (webView != null) {
+                    webView.setVisibility(View.GONE);
+                }
+                emitEvent("fullscreen_enter", currentUrl, currentTitle, 100, 0, null, null);
+            }
+
+            @Override
+            public void onHideCustomView() {
+                exitCustomViewInternal();
             }
         });
 
@@ -432,13 +486,72 @@ public final class EmbeddedBrowserManager {
         }
     }
 
+    private void exitCustomViewInternal() {
+        try {
+            if (fullscreenContainer != null) {
+                ViewGroup parent = (ViewGroup) fullscreenContainer.getParent();
+                if (parent != null) {
+                    parent.removeView(fullscreenContainer);
+                }
+                fullscreenContainer.removeAllViews();
+                fullscreenContainer = null;
+            }
+        } catch (Throwable ignored) {
+            fullscreenContainer = null;
+        }
+        try {
+            if (customViewCallback != null) {
+                customViewCallback.onCustomViewHidden();
+            }
+        } catch (Throwable ignored) {
+        }
+        customViewCallback = null;
+        customView = null;
+        if (webView != null) {
+            if (isVisible && boundWidth >= 40 && boundHeight >= 40) {
+                webView.setVisibility(View.VISIBLE);
+                webView.bringToFront();
+            } else {
+                webView.setVisibility(View.GONE);
+            }
+        }
+        emitEvent("fullscreen_exit", currentUrl, currentTitle, 100, 0, null, null);
+    }
+
+    private void pauseMediaInWebViewInternal() {
+        if (webView == null) return;
+        try {
+            webView.evaluateJavascript(
+                "(function(){try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.muted=true;}catch(e){}});}catch(e){}})();",
+                null
+            );
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public boolean exitFullscreenIfActive() {
+        if (customView == null && fullscreenContainer == null) {
+            return false;
+        }
+        mainHandler.post(this::exitCustomViewInternal);
+        return true;
+    }
+
+    public void pauseEmbeddedMedia() {
+        mainHandler.post(this::pauseMediaInWebViewInternal);
+    }
+
     private void setVisibilityInternal(boolean visible) {
         isVisible = visible;
         if (webView == null) return;
         if (visible && boundWidth >= 40 && boundHeight >= 40) {
-            webView.setVisibility(View.VISIBLE);
-            webView.bringToFront();
+            if (customView == null) {
+                webView.setVisibility(View.VISIBLE);
+                webView.bringToFront();
+            }
         } else {
+            exitCustomViewInternal();
+            pauseMediaInWebViewInternal();
             webView.setVisibility(View.GONE);
         }
     }
@@ -487,6 +600,10 @@ public final class EmbeddedBrowserManager {
     }
 
     public boolean goBackSyncState() {
+        if (customView != null || fullscreenContainer != null) {
+            mainHandler.post(this::exitCustomViewInternal);
+            return true;
+        }
         WebView wv = this.webView;
         boolean can = wv != null && isVisible && wv.canGoBack();
         if (can) {
@@ -532,6 +649,8 @@ public final class EmbeddedBrowserManager {
     public void close() {
         mainHandler.post(() -> {
             try {
+                exitCustomViewInternal();
+                pauseMediaInWebViewInternal();
                 setVisibilityInternal(false);
                 if (webView != null) {
                     webView.stopLoading();
@@ -547,6 +666,8 @@ public final class EmbeddedBrowserManager {
     public void onActivityPause() {
         mainHandler.post(() -> {
             try {
+                exitCustomViewInternal();
+                pauseMediaInWebViewInternal();
                 if (webView != null) {
                     webView.onPause();
                 }
@@ -573,6 +694,8 @@ public final class EmbeddedBrowserManager {
     private void destroyInternal() {
         try {
             isVisible = false;
+            exitCustomViewInternal();
+            pauseMediaInWebViewInternal();
             currentUrl = "";
             currentTitle = "";
             if (webView != null) {

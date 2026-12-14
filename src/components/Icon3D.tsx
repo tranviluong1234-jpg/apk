@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 
 export type Icon3DName =
   | 'overview'
@@ -6,7 +6,9 @@ export type Icon3DName =
   | 'inventory'
   | 'customers'
   | 'assistant'
+  | 'web'
   | 'notifications'
+  | 'history'
   | 'settings'
   | 'zalo'
   | 'print'
@@ -44,7 +46,8 @@ export type Icon3DName =
 
 interface Icon3DProps {
   name: Icon3DName;
-  size?: 28 | 36 | 48;
+  size?: 28 | 32 | 34 | 36 | 48;
+  activeTint?: 'purple';
   className?: string;
 }
 
@@ -54,7 +57,9 @@ const PALETTE: Record<Icon3DName, { from: string; to: string; glow: string }> = 
   inventory: { from: '#fbbf24', to: '#ea580c', glow: 'rgba(234, 88, 12, 0.38)' },
   customers: { from: '#34d399', to: '#0284c7', glow: 'rgba(2, 132, 199, 0.4)' },
   assistant: { from: '#c084fc', to: '#7c3aed', glow: 'rgba(124, 58, 237, 0.48)' },
+  web: { from: '#38bdf8', to: '#2563eb', glow: 'rgba(37, 99, 235, 0.45)' },
   notifications: { from: '#fb7185', to: '#e11d48', glow: 'rgba(225, 29, 72, 0.4)' },
+  history: { from: '#2dd4bf', to: '#0d9488', glow: 'rgba(13, 148, 136, 0.42)' },
   settings: { from: '#94a3b8', to: '#475569', glow: 'rgba(71, 85, 105, 0.38)' },
   zalo: { from: '#38bdf8', to: '#0068ff', glow: 'rgba(0, 104, 255, 0.45)' },
   print: { from: '#60a5fa', to: '#4338ca', glow: 'rgba(67, 56, 202, 0.4)' },
@@ -365,13 +370,49 @@ function renderGlyph(name: Icon3DName) {
           />
         </>
       );
+    case 'web':
+      return (
+        <>
+          <circle cx="24" cy="24" r="11" stroke="white" strokeWidth="2.6" fill="white" fillOpacity="0.14" />
+          <ellipse cx="24" cy="24" rx="5.2" ry="11" stroke="white" strokeWidth="2.1" fill="none" />
+          <path d="M13.5 24h21M15.5 18.5h17M15.5 29.5h17" stroke="white" strokeWidth="2" strokeLinecap="round" />
+        </>
+      );
+    case 'history':
+      return (
+        <>
+          <path
+            d="M15 20a10.5 10.5 0 1 1-1.2 7.5"
+            stroke="white"
+            strokeWidth="2.8"
+            strokeLinecap="round"
+            fill="none"
+          />
+          <path d="M12.5 15v5.5H18" stroke="white" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M24 18v6.5l4.2 2.4" stroke="white" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+        </>
+      );
   }
 }
 
-export const Icon3D: React.FC<Icon3DProps> = ({ name, size = 48, className = '' }) => {
-  const palette = PALETTE[name];
-  const gradId = `i3d-${name}-${size}`;
-  const shineId = `i3d-shine-${name}-${size}`;
+export const Icon3D: React.FC<Icon3DProps> = ({
+  name,
+  size = 48,
+  activeTint,
+  className = '',
+}) => {
+  const basePalette = PALETTE[name];
+  const palette =
+    activeTint === 'purple'
+      ? {
+          from: '#7e22ce',
+          to: '#4c1d95',
+          glow: 'rgba(107, 33, 168, 0.58)',
+        }
+      : basePalette;
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const gradId = `i3d-${name}-${size}-${activeTint || 'base'}-${uid}`;
+  const shineId = `i3d-shine-${name}-${size}-${activeTint || 'base'}-${uid}`;
 
   return (
     <span
@@ -389,6 +430,7 @@ export const Icon3D: React.FC<Icon3DProps> = ({ name, size = 48, className = '' 
         viewBox="0 0 48 48"
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
+        className="w-full h-full block"
         style={{ borderRadius: Math.round(size * 0.28) }}
       >
         <defs>

@@ -184,6 +184,37 @@ public class AiForegroundService extends Service {
         }
     }
 
+    public static void refreshAfterPermissionGrant(Context context) {
+        if (context == null) return;
+        Context appCtx = context.getApplicationContext();
+        if (appCtx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        if (!FloatingBubbleService.isSessionActive()) {
+            wakeListenerPaused = false;
+        }
+        AudioCoordinator.getInstance(appCtx).setWakeListenerPaused(wakeListenerPaused || !wakeWordMasterEnabled);
+        AiForegroundService svc = activeService;
+        if (svc != null) {
+            if (svc.mainHandler != null) {
+                svc.mainHandler.post(() -> {
+                    svc.ensureForegroundStartedSafely(false, null);
+                    svc.startLowPowerNoiseGateLoop();
+                });
+            }
+        } else {
+            try {
+                Intent serviceIntent = new Intent(appCtx, AiForegroundService.class);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appCtx.startForegroundService(serviceIntent);
+                } else {
+                    appCtx.startService(serviceIntent);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     public static void showOverlayBubble(Context context) {
         if (context == null) return;
         KeyguardManager km = (KeyguardManager) context.getSystemService(KEYGUARD_SERVICE);
@@ -531,8 +562,7 @@ public class AiForegroundService extends Service {
                     || (locked && !lockScreenAssistantEnabled)
                     || wakeCheckInProgress
                     || FloatingBubbleService.isSessionActive()
-                    || coordinator.shouldSuppressWakeAudio()
-                    || (!locked && ViLuongBridgePlugin.isAppInForeground());
+                    || coordinator.shouldSuppressWakeAudio();
 
                 if (shouldYieldMic) {
                     try {
@@ -567,8 +597,7 @@ public class AiForegroundService extends Service {
                             || (currentLocked && !lockScreenAssistantEnabled)
                             || wakeCheckInProgress
                             || FloatingBubbleService.isSessionActive()
-                            || coordinator.shouldSuppressWakeAudio()
-                            || (!currentLocked && ViLuongBridgePlugin.isAppInForeground())) {
+                            || coordinator.shouldSuppressWakeAudio()) {
                             break;
                         }
                         int read = recorder.read(buf, 0, buf.length);
@@ -672,6 +701,32 @@ public class AiForegroundService extends Service {
         if (locked && !lockScreenAssistantEnabled) {
             return;
         }
+        String cleanRem = remainder != null ? remainder.trim() : "";
+
+        // When unlocked and WebView app is already active in foreground, route directly inside app UI
+        // instead of overlapping MainActivity with a system overlay or redundant Activity launch.
+        if (!locked && ViLuongBridgePlugin.isAppInForeground() && ViLuongBridgePlugin.isWebViewBridgeAlive()) {
+            if (!cleanRem.isEmpty()) {
+                setWakeListenerPaused(false);
+                if (isEndConversationCommand(cleanRem)) {
+                    return;
+                }
+                ViLuongBridgePlugin.emitNativeVoiceCommand(0L, cleanRem, false, "wake_word");
+                return;
+            }
+            setWakeListenerPaused(true);
+            ViLuongBridgePlugin.emitLockScreenWakeEvent(false, true, "", "wake_word");
+            if (mainHandler != null) {
+                mainHandler.postDelayed(() -> {
+                    AudioCoordinator coord = AudioCoordinator.getInstance(AiForegroundService.this);
+                    if (wakeListenerPaused && !coord.isCommandMicBusy() && !FloatingBubbleService.isSessionActive()) {
+                        setWakeListenerPaused(false);
+                    }
+                }, 2500L);
+            }
+            return;
+        }
+
         wakeListenerPaused = true;
 
         // Gently wake screen briefly when triggered on lock screen while display is off
@@ -691,12 +746,12 @@ public class AiForegroundService extends Service {
 
         // Start dedicated Liquid Glass 3D floating overlay & real native command capture immediately
         boolean hasOverlay = FloatingBubbleService.canDrawOverlaySafely(this);
-        long sessionId = FloatingBubbleService.startWakeSession(this, remainder, locked, "wake_word");
+        long sessionId = FloatingBubbleService.startWakeSession(this, cleanRem, locked, "wake_word");
 
         // On lock screen (or when overlay permission is missing), also bring MainActivity lock-screen view forward.
         // Skip duplicate JS auto-listening whenever FloatingBubbleService already owns the active native mic session.
         if (locked || !hasOverlay) {
-            launchAssistantActivityForWake(locked, remainder, sessionId, hasOverlay);
+            launchAssistantActivityForWake(locked, cleanRem, sessionId, hasOverlay);
         }
     }
 

@@ -200,7 +200,7 @@ function defaultConfig(): ApiKeyManagerConfig {
 }
 
 const RETIRED_GEMINI_MODEL_PATTERN =
-  /^(gemini-pro|gemini-pro-vision|gemini-1\.0-.*|gemini-1\.5-.*|gemini-2\.0-.*)$/i;
+  /^(gemini-pro|gemini-pro-vision|gemini-1\.0-.*|gemini-1\.5-.*|gemini-2\.0-.*|gemini-4-hydrogen)$/i;
 
 export function normalizeGeminiModelId(rawModel: string | undefined): {
   model: string;
@@ -227,8 +227,11 @@ function normalizeSlot(raw: Partial<ApiKeySlot>, idx: number): ApiKeySlot {
   const preset = AI_PROVIDER_PRESETS[provider];
   const enabled = raw.enabled !== false;
   const rawModel = String(raw.model || preset.defaultModel).trim() || preset.defaultModel;
-  const normalizedModel =
-    provider === 'gemini' ? normalizeGeminiModelId(rawModel).model : rawModel;
+  const modelMigration =
+    provider === 'gemini' ? normalizeGeminiModelId(rawModel) : { model: rawModel };
+  const normalizedModel = modelMigration.model;
+  const recoverLegacyModelError =
+    Boolean(modelMigration.migratedFrom) || raw.lastErrorCode === 404 || raw.lastErrorCode === 400;
   return {
     id: raw.id || `slot-${idx + 1}`,
     slotIndex: idx + 1,
@@ -241,13 +244,15 @@ function normalizeSlot(raw: Partial<ApiKeySlot>, idx: number): ApiKeySlot {
     enabled,
     status: !enabled
       ? 'disabled'
-      : raw.status === 'cooldown' || raw.status === 'error'
-        ? raw.status
-        : 'active',
-    cooldownUntil: typeof raw.cooldownUntil === 'number' ? raw.cooldownUntil : undefined,
-    lastError: raw.lastError,
-    lastErrorCode: raw.lastErrorCode,
-    lastErrorAt: raw.lastErrorAt,
+      : recoverLegacyModelError
+        ? 'active'
+        : raw.status === 'cooldown' || raw.status === 'error'
+          ? raw.status
+          : 'active',
+    cooldownUntil: recoverLegacyModelError ? undefined : typeof raw.cooldownUntil === 'number' ? raw.cooldownUntil : undefined,
+    lastError: recoverLegacyModelError ? undefined : raw.lastError,
+    lastErrorCode: recoverLegacyModelError ? undefined : raw.lastErrorCode,
+    lastErrorAt: recoverLegacyModelError ? undefined : raw.lastErrorAt,
     lastUsedAt: raw.lastUsedAt,
     successCount: Number(raw.successCount || 0),
     failCount: Number(raw.failCount || 0),
@@ -598,6 +603,25 @@ async function callProviderDirectHttps(
         signal: controller.signal,
       });
 
+      if (!resp.ok && resp.status === 404 && effectiveModel !== 'gemini-2.5-flash') {
+        const fallbackEndpoint = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+        const fallbackResp = await fetch(`${fallbackEndpoint}?key=${encodeURIComponent(apiKey)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+        const fallbackJson = (await fallbackResp.json().catch(() => ({}))) as {
+          error?: { message?: string; status?: string };
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        if (fallbackResp.ok) {
+          const fallbackOut =
+            fallbackJson.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+          if (fallbackOut.trim()) return fallbackOut.trim();
+        }
+      }
+
       const json = (await resp.json().catch(() => ({}))) as {
         error?: { message?: string; status?: string };
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
@@ -856,9 +880,10 @@ function recordSlotOutcome(
     }
 
     if (err.kind === 'invalid_request') {
+      // Never permanently poison a valid API key because of model/request formatting (400/404)
       return {
         ...s,
-        status: 'error' as const,
+        status: s.enabled ? ('active' as const) : ('disabled' as const),
         lastError: err.message,
         lastErrorCode: err.statusCode,
         lastErrorAt: now,
@@ -940,15 +965,45 @@ async function executeWithKeyRotationInternal(
   }
 
   if (candidates.length === 0) {
-    const hasEnabled = cfg.slots.some((s) => s.enabled && s.apiKey.trim().length > 5);
-    const info = hasEnabled
-      ? classifyAiError({
-          statusCode: 429,
-          rawCode: 'QUOTA_EXHAUSTED',
-          message: 'Tất cả API Key đã bật hiện đang hết quota hoặc bị đánh dấu lỗi xác thực. Điện thoại vẫn có Internet bình thường.',
-          networkConnected: true,
-        })
-      : classifyAiError({ rawCode: 'NO_API_KEY', networkConnected: true });
+    const enabledSlots = cfg.slots.filter((s) => s.enabled && s.apiKey.trim().length > 5);
+    if (enabledSlots.length === 0) {
+      const info = classifyAiError({ rawCode: 'NO_API_KEY', networkConnected: true });
+      throw new AllApiKeysExhaustedError(0, info.userMessage, info);
+    }
+    const quotaSlot = enabledSlots.find(
+      (s) => s.status === 'cooldown' && (s.lastErrorCode === 429 || s.lastErrorCode === 402)
+    );
+    const authSlot = enabledSlots.find(
+      (s) => s.status === 'error' || s.lastErrorCode === 401 || s.lastErrorCode === 403
+    );
+    const recentSlot =
+      quotaSlot ||
+      authSlot ||
+      [...enabledSlots].sort((a, b) => (b.lastErrorAt || 0) - (a.lastErrorAt || 0))[0];
+    const code = recentSlot?.lastErrorCode || 0;
+    const info =
+      quotaSlot
+        ? classifyAiError({
+            statusCode: 429,
+            rawCode: 'QUOTA_EXHAUSTED',
+            message: quotaSlot.lastError || 'API Key đã đạt giới hạn gọi hoặc hết quota (HTTP 429).',
+            networkConnected: true,
+          })
+        : authSlot
+          ? classifyAiError({
+              statusCode: authSlot.lastErrorCode || 401,
+              rawCode: 'AUTH_INVALID',
+              message: authSlot.lastError || 'API Key không hợp lệ hoặc đã bị thu hồi.',
+              networkConnected: true,
+            })
+          : classifyAiError({
+              statusCode: code || 503,
+              rawCode: code === 404 ? 'MODEL_NOT_FOUND' : undefined,
+              message:
+                recentSlot?.lastError ||
+                'Tất cả khe API Key hiện đang tạm nghỉ chờ hồi phục kết nối.',
+              networkConnected: true,
+            });
     throw new AllApiKeysExhaustedError(0, info.userMessage, info);
   }
 
@@ -1450,7 +1505,7 @@ export async function probeOnlineAiConnectivity(options?: {
         const estimatedRemaining = Math.max(1, Number(data.estimatedRemaining ?? 48));
         logAiDiagnostic({
           provider: 'server:gemini',
-          model: data.model || 'gemini-4-hydrogen',
+          model: data.model || 'gemini-2.5-flash',
           endpoint: url,
           httpStatus: 200,
           category: 'unknown',
@@ -1482,7 +1537,7 @@ export async function probeOnlineAiConnectivity(options?: {
       });
       logAiDiagnostic({
         provider: 'server:gemini',
-        model: data.model || 'gemini-4-hydrogen',
+        model: data.model || 'gemini-2.5-flash',
         endpoint: url,
         httpStatus: classified.httpStatus,
         category: classified.category,

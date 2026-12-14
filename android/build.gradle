@@ -1,9 +1,10 @@
+// Top-level build file where you can add configuration options common to all sub-projects/modules.
+
 buildscript {
     repositories {
         google()
         mavenCentral()
     }
-
     dependencies {
         classpath 'com.android.tools.build:gradle:9.4.1'
         classpath 'com.google.gms:google-services:4.5.0'
@@ -19,6 +20,108 @@ allprojects {
     }
 }
 
-tasks.register('clean', Delete) {
-    delete rootProject.layout.buildDirectory
+// Synchronize Java and Kotlin bytecode targets to JVM 21 across all Android/Capacitor modules
+// (matches AGP 9.4.1, Gradle 9.8.2, Capacitor 9.1.0 generated capacitor.build.gradle,
+//  all 13 Capacitor plugins, and kotlin { jvmToolchain(21) } in google-maps, filesystem, and geolocation).
+def resolveJvmTarget21 = { Project proj, Object targetObj ->
+    def loaders = [
+        targetObj?.getClass()?.getClassLoader(),
+        proj?.buildscript?.classLoader,
+        proj?.rootProject?.buildscript?.classLoader,
+        Thread.currentThread().getContextClassLoader()
+    ].findAll { it != null }.unique()
+
+    for (ClassLoader cl : loaders) {
+        try {
+            Class<?> jvmTargetClass = Class.forName('org.jetbrains.kotlin.gradle.dsl.JvmTarget', true, cl)
+            try {
+                return jvmTargetClass.getMethod('fromTarget', String).invoke(null, '21')
+            } catch (NoSuchMethodException ignored) {
+                return jvmTargetClass.getField('JVM_21').get(null)
+            }
+        } catch (ClassNotFoundException ignored) {
+        }
+    }
+    return null
+}
+
+def setCompilerOptionsJvm21 = { Project proj, Object compilerOpts, String label ->
+    if (compilerOpts == null || !compilerOpts.hasProperty('jvmTarget')) return false
+    try {
+        Object jvm21 = resolveJvmTarget21(proj, compilerOpts)
+        if (jvm21 == null) {
+            proj.logger.warn("[JVM21 Sync] Could not resolve Kotlin JvmTarget class for ${proj.path} (${label})")
+            return false
+        }
+        compilerOpts.jvmTarget.set(jvm21)
+        return true
+    } catch (Throwable t) {
+        proj.logger.warn("[JVM21 Sync] Failed to set compilerOptions.jvmTarget=21 on ${proj.path} (${label}): ${t.message}")
+        return false
+    }
+}
+
+def syncSubprojectExtensionsToJvm21 = { Project subproject ->
+    def androidExt = subproject.extensions.findByName('android')
+    if (androidExt != null) {
+        if (androidExt.hasProperty('compileOptions')) {
+            androidExt.compileOptions.sourceCompatibility = JavaVersion.VERSION_21
+            androidExt.compileOptions.targetCompatibility = JavaVersion.VERSION_21
+        }
+        if (androidExt.hasProperty('kotlinOptions')) {
+            try {
+                androidExt.kotlinOptions.jvmTarget = '21'
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    def kotlinExt = subproject.extensions.findByName('kotlin')
+    if (kotlinExt != null) {
+        if (JavaVersion.current().isCompatibleWith(JavaVersion.VERSION_21)) {
+            try {
+                kotlinExt.jvmToolchain(21)
+            } catch (Throwable t) {
+                subproject.logger.warn("[JVM21 Sync] Could not set kotlin.jvmToolchain(21) on ${subproject.path}: ${t.message}")
+            }
+        }
+        if (kotlinExt.hasProperty('compilerOptions')) {
+            setCompilerOptionsJvm21(subproject, kotlinExt.compilerOptions, 'kotlin.compilerOptions')
+        }
+    }
+}
+
+subprojects { subproject ->
+    subproject.afterEvaluate {
+        syncSubprojectExtensionsToJvm21(subproject)
+
+        subproject.tasks.withType(org.gradle.api.tasks.compile.JavaCompile).configureEach { javaTask ->
+            javaTask.sourceCompatibility = JavaVersion.VERSION_21.toString()
+            javaTask.targetCompatibility = JavaVersion.VERSION_21.toString()
+        }
+
+        subproject.tasks.configureEach { task ->
+            String typeName = task.getClass().getName()
+            boolean isKotlinCompile = typeName.contains('KotlinCompile') ||
+                typeName.contains('KotlinJvmCompile') ||
+                (task.name.startsWith('compile') && task.name.contains('Kotlin'))
+            if (isKotlinCompile) {
+                boolean applied = false
+                if (task.hasProperty('compilerOptions')) {
+                    applied = setCompilerOptionsJvm21(subproject, task.compilerOptions, "task:${task.name}")
+                }
+                if (!applied && task.hasProperty('kotlinOptions')) {
+                    try {
+                        task.kotlinOptions.jvmTarget = '21'
+                    } catch (Throwable t) {
+                        subproject.logger.warn("[JVM21 Sync] Failed to set kotlinOptions.jvmTarget=21 on ${subproject.path}:${task.name}: ${t.message}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+task clean(type: Delete) {
+    delete rootProject.buildDir
 }

@@ -3,6 +3,7 @@ import { Geolocation } from '@capacitor/geolocation';
 import { Network } from '@capacitor/network';
 import { SplashScreen } from '@capacitor/splash-screen';
 import React, { useEffect, useRef, useState } from 'react';
+import { BellRing, CalendarPlus, Eye, ShoppingBag, Volume2, X } from 'lucide-react';
 import { VIETNAMESE_BANKS } from './data/banks';
 import {
   DEFAULT_CUSTOMERS,
@@ -49,6 +50,7 @@ import {
   stripAccentsLower,
 } from './utils/assistantEngine';
 import {
+  createUnifiedSpeechRecCtor,
   getBridge,
   isNativeAndroid,
   nativeAcknowledgeVoiceCommand,
@@ -57,6 +59,7 @@ import {
   nativeGetRecentNativeNotifications,
   nativeReplayLastNotificationTenTimes,
   nativeSyncNotificationTtsConfig,
+  nativeSyncSystemBarTheme,
   nativeUpdateFloatingBubbleState,
 } from './utils/capacitorBridge';
 import {
@@ -126,22 +129,45 @@ import {
   loadGpsPermissionPreference,
   loadShopLocationProfile,
 } from './services/shopLocationService';
-import { tryHandleTopModalBack } from './utils/backNavigation';
+import {
+  analyzeNotificationForProactivePrompt,
+  isWithinProactiveQuietHours,
+  loadProactiveSuggestions,
+  PROACTIVE_GROUP_LABELS,
+  ProactiveNotifSuggestion,
+  saveProactiveSuggestions,
+} from './services/proactiveNotificationAssistant';
+import { registerBackModalHandler, tryHandleTopModalBack } from './utils/backNavigation';
 import { Icon3D, Icon3DName } from './components/Icon3D';
 import { TabOverview } from './components/TabOverview';
 import { OrderPrefill, TabOrders } from './components/TabOrders';
 import { TabInventory } from './components/TabInventory';
 import { TabCustomers } from './components/TabCustomers';
 import { TabAssistant } from './components/TabAssistant';
+import { AssistantMiniBrowserHandle } from './components/AssistantMiniBrowser';
+import { ActiveEmbedState, TabWeb } from './components/TabWeb';
 import { TabNotifications } from './components/TabNotifications';
+import { TabHistory } from './components/TabHistory';
 import { TabSettings } from './components/TabSettings';
 import { InvoiceModal } from './components/InvoiceModal';
 import { FloatingAssistantBubble } from './components/FloatingAssistantBubble';
+import { DynamicWeatherIsland } from './components/DynamicWeatherIsland';
 import {
   GoogleLoginRestoreModal,
   OnboardingRestoreStep,
 } from './components/GoogleLoginRestoreModal';
 import { LockScreenPermissionsModal } from './components/LockScreenPermissionsModal';
+
+function pruneNotificationLogs(
+  logs: NotificationLogEntry[],
+  months: 1 | 2 | 3 = 3
+): NotificationLogEntry[] {
+  const validMonths: 1 | 2 | 3 = months === 1 || months === 2 || months === 3 ? months : 3;
+  const cutoff = Date.now() - validMonths * 30 * 24 * 60 * 60 * 1000;
+  return logs
+    .filter((entry) => !entry.timestampMs || entry.timestampMs >= cutoff)
+    .slice(0, 500);
+}
 
 function loadStorage<T>(key: string, fallback: T): T {
   try {
@@ -261,10 +287,12 @@ export default function App() {
       const valid: TabId[] = [
         'overview',
         'orders',
-        'inventory',
         'customers',
+        'inventory',
         'assistant',
+        'web',
         'notifications',
+        'history',
         'settings',
       ];
       return saved && valid.includes(saved) ? saved : 'overview';
@@ -273,7 +301,13 @@ export default function App() {
     }
   });
 
-  const [visitedTabs, setVisitedTabs] = useState<TabId[]>([activeTab]);
+  const [visitedTabs, setVisitedTabs] = useState<TabId[]>(() =>
+    activeTab === 'web' ? ['web'] : [activeTab, 'web']
+  );
+
+  const [showMiniBrowser, setShowMiniBrowser] = useState(true);
+  const miniBrowserRef = useRef<AssistantMiniBrowserHandle | null>(null);
+  const [activeEmbed, setActiveEmbed] = useState<ActiveEmbedState | null>(null);
 
   useEffect(() => {
     setVisitedTabs((prev) => (prev.includes(activeTab) ? prev : [...prev, activeTab]));
@@ -314,9 +348,10 @@ export default function App() {
   );
   const [apps, setApps] = useState<MonitoredApp[]>(() => loadStorage('vl_monitored_apps', DEFAULT_MONITORED_APPS));
   const [notifications, setNotifications] = useState<NotificationItem[]>(loadNotificationsWithMigration);
-  const [notificationLogs, setNotificationLogs] = useState<NotificationLogEntry[]>(() =>
-    loadStorage('vl_notification_logs', [])
-  );
+  const [notificationLogs, setNotificationLogs] = useState<NotificationLogEntry[]>(() => {
+    const rawLogs = loadStorage<NotificationLogEntry[]>('vl_notification_logs', []);
+    return pruneNotificationLogs(rawLogs, settings.historyRetentionMonths ?? 3);
+  });
   const [messages, setMessages] = useState<ChatMessage[]>(() =>
     loadStorage('vl_chat_messages', [
       {
@@ -393,6 +428,14 @@ export default function App() {
   const [pinInput, setPinInput] = useState('');
   const [wakeTestSignal, setWakeTestSignal] = useState(0);
   const [wakeTestRemainder, setWakeTestRemainder] = useState<string | undefined>(undefined);
+  const [proactiveSuggestions, setProactiveSuggestions] = useState<ProactiveNotifSuggestion[]>(
+    loadProactiveSuggestions
+  );
+  const proactiveSuggestionsRef = useRef<ProactiveNotifSuggestion[]>(proactiveSuggestions);
+  const [activeProactiveBanner, setActiveProactiveBanner] =
+    useState<ProactiveNotifSuggestion | null>(null);
+  const [viewingProactiveOriginal, setViewingProactiveOriginal] =
+    useState<ProactiveNotifSuggestion | null>(null);
   const unlockResolverRef = useRef<((ok: boolean) => void) | null>(null);
 
   const lastHourAnnouncedRef = useRef<number>(-1);
@@ -415,7 +458,7 @@ export default function App() {
   settingsRef.current = settings;
   const mainScrollRef = useRef<HTMLElement>(null);
   const bottomNavRef = useRef<HTMLElement>(null);
-  const [bottomBarHeight, setBottomBarHeight] = useState(74);
+  const [bottomBarHeight, setBottomBarHeight] = useState(86);
   const [keyboardOffset, setKeyboardOffset] = useState(0);
   const [exitToastVisible, setExitToastVisible] = useState(false);
 
@@ -653,9 +696,20 @@ export default function App() {
   useEffect(() => saveStorageSafe('vl_monitored_apps', apps), [apps]);
   useEffect(() => saveStorageSafe('vl_notifications', notifications), [notifications]);
   useEffect(
-    () => saveStorageSafe('vl_notification_logs', notificationLogs.slice(0, 60)),
-    [notificationLogs]
+    () =>
+      saveStorageSafe(
+        'vl_notification_logs',
+        pruneNotificationLogs(notificationLogs, settings.historyRetentionMonths ?? 3)
+      ),
+    [notificationLogs, settings.historyRetentionMonths]
   );
+  useEffect(() => {
+    const months = settings.historyRetentionMonths ?? 3;
+    setNotificationLogs((prev) => {
+      const pruned = pruneNotificationLogs(prev, months);
+      return pruned.length === prev.length ? prev : pruned;
+    });
+  }, [settings.historyRetentionMonths]);
   useEffect(() => saveStorageSafe('vl_chat_messages', messages), [messages]);
   useEffect(() => {
     calendarRemindersRef.current = calendarReminders;
@@ -665,6 +719,17 @@ export default function App() {
     pendingSyncRef.current = pendingSyncOrders;
     saveStorageSafe('vl_pending_sync_orders', pendingSyncOrders);
   }, [pendingSyncOrders]);
+  useEffect(() => {
+    proactiveSuggestionsRef.current = proactiveSuggestions;
+    saveProactiveSuggestions(proactiveSuggestions);
+  }, [proactiveSuggestions]);
+  useEffect(() => {
+    if (!viewingProactiveOriginal) return;
+    return registerBackModalHandler('app-proactive-original-modal', () => {
+      setViewingProactiveOriginal(null);
+      return true;
+    });
+  }, [viewingProactiveOriginal]);
 
   useEffect(() => {
     try {
@@ -717,6 +782,11 @@ export default function App() {
     };
   }, []);
 
+  // Keep native Android status bar & navigation bar colors + icon contrast synchronized with active theme
+  useEffect(() => {
+    nativeSyncSystemBarTheme(settings.theme);
+  }, [settings.theme]);
+
   // Deferred startup: Preferences, Filesystem, Voice Personas & non-crashing Permissions check ONLY after appReady
   useEffect(() => {
     if (!appReady) return;
@@ -767,7 +837,7 @@ export default function App() {
               contactsAndSms: Boolean(st?.contactsAndSms),
             },
           }));
-        } else if (typeof navigator !== 'undefined' && 'permissions' in navigator) {
+        } else if (!isNativeAndroid() && typeof navigator !== 'undefined' && 'permissions' in navigator) {
           const [micPerm, geoPerm] = await Promise.all([
             navigator.permissions.query({ name: 'microphone' as PermissionName }).catch(() => null),
             navigator.permissions.query({ name: 'geolocation' as PermissionName }).catch(() => null),
@@ -1398,12 +1468,14 @@ export default function App() {
   const speak = (
     text: string,
     overridePersona?: AppSettings['voicePersona'],
-    onEnd?: () => void
+    onEnd?: () => void,
+    isAlert?: boolean
   ) => {
     speakVietnamese(text, {
       volume: settings.assistantVolume,
       persona: overridePersona || settings.voicePersona,
       enabled: settings.assistantEnabled,
+      isAlert,
       onEnd,
     });
   };
@@ -1413,6 +1485,7 @@ export default function App() {
       volume: settings.assistantVolume,
       persona: settings.voicePersona,
       enabled: settings.assistantEnabled,
+      isAlert: true,
     });
   };
 
@@ -1970,6 +2043,7 @@ export default function App() {
             persona: settings.voicePersona,
             enabled: true,
             interrupt: true,
+            isAlert: true,
           });
         }
       }
@@ -2035,7 +2109,7 @@ export default function App() {
     const id = window.setInterval(() => {
       if (stormAutoRepeatCountRef.current >= 2) return;
       stormAutoRepeatCountRef.current += 1;
-      speak(rainAlertMessage);
+      speak(rainAlertMessage, undefined, undefined, true);
     }, ms);
     return () => window.clearInterval(id);
   }, [
@@ -2388,24 +2462,13 @@ export default function App() {
 
   const startPostSaveVoiceCommandListener = (targetOrder: Order) => {
     stopPostSaveListener();
-    const SpeechRec =
-      (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown })
-        .SpeechRecognition ||
-      (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
+    const SpeechRec = createUnifiedSpeechRecCtor();
 
     if (!SpeechRec) return;
 
     try {
       audioTaskManager.beginListening(true);
-      const rec = new SpeechRec() as {
-        lang: string;
-        interimResults: boolean;
-        onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-        onerror: () => void;
-        onend: () => void;
-        start: () => void;
-        stop: () => void;
-      };
+      const rec = new SpeechRec();
       rec.lang = 'vi-VN';
       rec.interimResults = false;
       postSaveRecRef.current = rec;
@@ -2645,6 +2708,50 @@ export default function App() {
     });
   };
 
+  const upsertNotificationHistoryLog = (
+    item: NotificationItem,
+    opts?: { logLine?: string; markRead?: boolean }
+  ) => {
+    const nowMs = Date.now();
+    const timeLabel = new Date(item.timestamp || nowMs).toLocaleTimeString('vi-VN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    const contentText = `${item.sender}: ${item.message}`;
+    const retention = settingsRef.current.historyRetentionMonths ?? 3;
+    setNotificationLogs((prev) => {
+      const existing = prev.find((l) => l.id === item.id);
+      if (existing) {
+        return pruneNotificationLogs(
+          prev.map((l) =>
+            l.id === item.id
+              ? {
+                  ...l,
+                  readAt: opts?.markRead ? new Date(nowMs).toISOString() : l.readAt,
+                }
+              : l
+          ),
+          retention
+        );
+      }
+      const logEntry: NotificationLogEntry = {
+        id: item.id,
+        appName: item.appName,
+        content: contentText,
+        time: timeLabel,
+        logLine:
+          opts?.logLine || `Đã nhận thông báo: ${item.appName} - ${contentText} - ${timeLabel}`,
+        timestampMs: nowMs,
+        packageName: item.packageName,
+        sender: item.sender,
+        message: item.message,
+        readAt: opts?.markRead ? new Date(nowMs).toISOString() : undefined,
+      };
+      return pruneNotificationLogs([logEntry, ...prev], retention);
+    });
+  };
+
   const handleReadNotification = (item: NotificationItem) => {
     const speech = `Thông báo từ ${item.appName}. ${item.sender}: ${item.message}`;
     speakVietnamese(speech, {
@@ -2654,26 +2761,253 @@ export default function App() {
       interrupt: true,
     });
     setNotifications((prev) => prev.map((n) => (n.id === item.id ? { ...n, readAloud: true } : n)));
+    upsertNotificationHistoryLog(item, { markRead: true });
+  };
+
+  const handleMarkNotificationRead = (item: NotificationItem) => {
+    setNotifications((prev) => prev.map((n) => (n.id === item.id ? { ...n, readAloud: true } : n)));
+    upsertNotificationHistoryLog(item, { markRead: true });
+  };
+
+  const handleMarkAllNotificationsRead = () => {
+    const selectedPackageSet = new Set(apps.filter((a) => a.installed && a.selected).map((a) => a.packageName));
+    const unreadTargets = notifications.filter(
+      (n) => selectedPackageSet.has(n.packageName) && !n.readAloud
+    );
+    if (unreadTargets.length === 0) return;
+    setNotifications((prev) =>
+      prev.map((n) => (selectedPackageSet.has(n.packageName) ? { ...n, readAloud: true } : n))
+    );
+    unreadTargets.forEach((item) => upsertNotificationHistoryLog(item, { markRead: true }));
+  };
+
+  const handleClearAllHistory = () => {
+    setNotificationLogs([]);
+    dispatchActionTtsEvent('delete', {
+      entity: 'lịch sử thông báo',
+      message: 'Đã xóa toàn bộ lịch sử đọc thông báo',
+    });
+  };
+
+  const handleReplayHistoryLog = (entry: NotificationLogEntry) => {
+    speakVietnamese(`Thông báo từ ${entry.appName}. ${entry.content}`, {
+      volume: settings.assistantVolume,
+      persona: settings.voicePersona,
+      enabled: true,
+      interrupt: true,
+    });
+  };
+
+  const handleCreateOrderFromProactiveSuggestion = (sug: ProactiveNotifSuggestion) => {
+    const nextList = proactiveSuggestionsRef.current.map((s) =>
+      s.id === sug.id ? { ...s, status: 'ordered' as const } : s
+    );
+    proactiveSuggestionsRef.current = nextList;
+    setProactiveSuggestions(nextList);
+    setActiveProactiveBanner((cur) => (cur?.id === sug.id ? null : cur));
+    setViewingProactiveOriginal((cur) => (cur?.id === sug.id ? null : cur));
+
+    setOrderPrefill({
+      customerName: sug.extracted.customerName || '',
+      phone: sug.extracted.phone || '',
+      productName: sug.extracted.productName || '',
+      depositAmount:
+        sug.group === 'bank_transfer' && sug.extracted.amount ? sug.extracted.amount : undefined,
+      depositMethod: sug.group === 'bank_transfer' ? 'transfer' : undefined,
+      bankName: sug.extracted.bankName,
+      deliveryDate: sug.extracted.deliveryDate,
+      notes: sug.extracted.notes,
+      autoFillNotice: `Gợi ý từ thông báo ${sug.appName} — anh kiểm tra lại trước khi xác nhận lưu đơn.`,
+    });
+    handleSelectTab('orders');
+  };
+
+  const handleSaveCustomerReminderFromSuggestion = (sug: ProactiveNotifSuggestion) => {
+    const displayName = (sug.extracted.customerName || sug.sender || '').trim();
+    const cleanPhone = normalizeVNPhone(sug.extracted.phone || '');
+
+    if (displayName || cleanPhone) {
+      setCustomers((prev) => {
+        const exists = prev.some(
+          (c) =>
+            (cleanPhone && normalizeVNPhone(c.phone) === cleanPhone) ||
+            (displayName && stripAccentsLower(c.name) === stripAccentsLower(displayName))
+        );
+        if (exists) return prev;
+        const newCustomer: Customer = {
+          id: `cust-pro-${Date.now()}`,
+          name: displayName || `Khách ${cleanPhone}`,
+          phone: cleanPhone,
+          address: '',
+          lastProduct: sug.extracted.productName || PROACTIVE_GROUP_LABELS[sug.group],
+          lastOrderCode: 'CHUA-TAO',
+          lastOrderDate: new Date().toISOString(),
+          totalSpent: 0,
+          totalDebt: 0,
+          orderCount: 0,
+        };
+        return [newCustomer, ...prev];
+      });
+    }
+
+    const targetIso =
+      sug.extracted.deliveryDate || new Date().toISOString().slice(0, 10);
+    const [yyyy, mm, dd] = targetIso.split('-');
+    const targetDisplay = yyyy && mm && dd ? `${dd}/${mm}/${yyyy}` : targetIso;
+    const reminderId = `rem-pro-${sug.id}`;
+    const reminderRecord: CalendarReminderRecord = {
+      id: reminderId,
+      orderId: sug.id,
+      orderCode: sug.group === 'delivery_warranty' ? 'NHAC-HEN' : 'NHAC-TB',
+      customerName: displayName || 'Khách từ thông báo',
+      phone: cleanPhone,
+      productName: sug.extracted.productName || PROACTIVE_GROUP_LABELS[sug.group],
+      type: 'delivery',
+      targetDateIso: targetIso,
+      targetDateDisplay: targetDisplay,
+      title: `[Nhắc việc] ${displayName || sug.appName}${
+        sug.extracted.productName ? ` — ${sug.extracted.productName}` : ''
+      }`,
+      description: sug.rawMessage,
+      location: '',
+      syncStatus: 'pending',
+      updatedAt: new Date().toISOString(),
+    };
+
+    const existingIdx = calendarRemindersRef.current.findIndex((r) => r.id === reminderId);
+    const updatedReminders =
+      existingIdx >= 0
+        ? calendarRemindersRef.current.map((r) => (r.id === reminderId ? reminderRecord : r))
+        : [reminderRecord, ...calendarRemindersRef.current];
+    calendarRemindersRef.current = updatedReminders;
+    setCalendarReminders(updatedReminders);
+
+    const nextSuggestions = proactiveSuggestionsRef.current.map((s) =>
+      s.id === sug.id ? { ...s, status: 'reminded' as const } : s
+    );
+    proactiveSuggestionsRef.current = nextSuggestions;
+    setProactiveSuggestions(nextSuggestions);
+    setActiveProactiveBanner((cur) => (cur?.id === sug.id ? null : cur));
+    setViewingProactiveOriginal((cur) => (cur?.id === sug.id ? null : cur));
+
+    showFloatingToast({
+      severity: 'success',
+      message: 'Đã lưu khách & tạo nhắc nhở theo dõi.',
+    });
+  };
+
+  const handleDeferProactiveSuggestion = (suggestionId: string) => {
+    const nextList = proactiveSuggestionsRef.current.map((s) =>
+      s.id === suggestionId
+        ? { ...s, status: 'deferred' as const, deferReason: 'Người dùng chọn nhắc lại sau' }
+        : s
+    );
+    proactiveSuggestionsRef.current = nextList;
+    setProactiveSuggestions(nextList);
+    setActiveProactiveBanner((cur) => (cur?.id === suggestionId ? null : cur));
+  };
+
+  const handleDismissProactiveSuggestion = (suggestionId: string) => {
+    const nextList = proactiveSuggestionsRef.current.map((s) =>
+      s.id === suggestionId ? { ...s, status: 'dismissed' as const } : s
+    );
+    proactiveSuggestionsRef.current = nextList;
+    setProactiveSuggestions(nextList);
+    setActiveProactiveBanner((cur) => (cur?.id === suggestionId ? null : cur));
+  };
+
+  const handleReplayProactiveSuggestion = (sug: ProactiveNotifSuggestion) => {
+    speakVietnamese(sug.speechPrompt, {
+      volume: settings.assistantVolume,
+      persona: settings.voicePersona,
+      enabled: true,
+      interrupt: true,
+    });
+  };
+
+  const handleClearProactiveSuggestions = () => {
+    proactiveSuggestionsRef.current = [];
+    setProactiveSuggestions([]);
+    setActiveProactiveBanner(null);
+    showFloatingToast({
+      severity: 'info',
+      message: 'Đã dọn danh sách gợi ý thông báo.',
+    });
   };
 
   const handleIncomingNotification = (
     item: NotificationItem,
     opts?: { skipJsTts?: boolean; logLine?: string }
   ) => {
-    const timeLabel = new Date(item.timestamp || Date.now()).toLocaleTimeString('vi-VN', {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
-    const contentText = `${item.sender}: ${item.message}`;
-    const logEntry: NotificationLogEntry = {
-      id: item.id,
-      appName: item.appName,
-      content: contentText,
-      time: timeLabel,
-      logLine: opts?.logLine || `Đã nhận thông báo: ${item.appName} - ${contentText} - ${timeLabel}`,
-    };
-    setNotificationLogs((prev) => [logEntry, ...prev].slice(0, 60));
+    upsertNotificationHistoryLog(item, { logLine: opts?.logLine });
+
+    const proactiveCandidate = analyzeNotificationForProactivePrompt(
+      item,
+      customers,
+      settingsRef.current,
+      proactiveSuggestionsRef.current
+    );
+    let proactiveSpokenHandled = false;
+    if (proactiveCandidate) {
+      const audioSnap = audioTaskManager.getSnapshot();
+      const inQuiet = isWithinProactiveQuietHours(settingsRef.current);
+      const canVoiceNow =
+        settingsRef.current.assistantEnabled &&
+        !inQuiet &&
+        !audioSnap.notificationPaused &&
+        audioSnap.state !== 'EXTERNAL_APP';
+
+      let initialStatus: ProactiveNotifSuggestion['status'] = canVoiceNow
+        ? 'pending'
+        : 'deferred';
+      let deferReason: string | undefined = !canVoiceNow
+        ? inQuiet
+          ? 'Đang trong giờ yên tĩnh — đã lưu gợi ý chờ.'
+          : !settingsRef.current.assistantEnabled
+            ? 'Giọng nói trợ lý đang tắt — đã lưu gợi ý chờ.'
+            : audioSnap.notificationPaused
+              ? 'Đọc thông báo đang tạm dừng — đã lưu gợi ý chờ.'
+              : 'Ứng dụng khác đang dùng âm thanh — đã lưu gợi ý chờ.'
+        : undefined;
+      let spokenAt: string | undefined;
+
+      if (canVoiceNow) {
+        const dispatchStatus = audioTaskManager.enqueueOrSpeakNotification({
+          id: `${item.id}-proactive`,
+          signature: `proactive:${proactiveCandidate.fingerprint}`.slice(0, 140),
+          text: proactiveCandidate.speechPrompt,
+          speakFn: () => {
+            speakVietnamese(proactiveCandidate.speechPrompt, {
+              volume: settingsRef.current.assistantVolume,
+              persona: settingsRef.current.voicePersona,
+              enabled: settingsRef.current.assistantEnabled,
+              interrupt: false,
+              channel: 'notification',
+            });
+          },
+        });
+        if (dispatchStatus === 'spoken' || dispatchStatus === 'queued') {
+          proactiveSpokenHandled = true;
+          spokenAt = new Date().toISOString();
+        } else {
+          initialStatus = 'deferred';
+          deferReason = 'Tạm hoãn phát âm do trùng hoặc bận — đã lưu gợi ý chờ.';
+        }
+      }
+
+      const savedSuggestion: ProactiveNotifSuggestion = {
+        ...proactiveCandidate,
+        status: initialStatus,
+        deferReason,
+        spokenAt,
+      };
+      const nextList = [savedSuggestion, ...proactiveSuggestionsRef.current].slice(0, 120);
+      proactiveSuggestionsRef.current = nextList;
+      setProactiveSuggestions(nextList);
+      if (!inQuiet) {
+        setActiveProactiveBanner(savedSuggestion);
+      }
+    }
 
     const readMode: NotificationReadMode = settings.notificationReadMode || 'selected';
     const isImportantNotif = () => {
@@ -2698,7 +3032,7 @@ export default function App() {
         (readMode === 'important' && isImportantNotif()));
 
     const queueNotificationSpeech = (speechText: string) => {
-      if (!shouldSpeak) return;
+      if (!shouldSpeak || proactiveSpokenHandled) return;
       const signature = stripAccentsLower(`${item.packageName || item.appName}|${item.sender}|${item.message}`).slice(
         0,
         140
@@ -2766,7 +3100,7 @@ export default function App() {
       : `Thông báo từ ${item.appName}. ${item.sender}: ${item.message}`;
     queueNotificationSpeech(fullSpokenNotif);
     // When native TTS already spoke the raw incoming notification on Android, follow up sequentially with the inquiry prompt
-    if (inquiry && opts?.skipJsTts && settingsRef.current.assistantEnabled && settingsRef.current.assistantReadAloud) {
+    if (inquiry && opts?.skipJsTts && !proactiveSpokenHandled && settingsRef.current.assistantEnabled && settingsRef.current.assistantReadAloud) {
       speakVietnamese(inquiry.followUpPrompt, {
         volume: settingsRef.current.assistantVolume,
         persona: settingsRef.current.voicePersona,
@@ -2818,10 +3152,12 @@ export default function App() {
   const tabs: Array<{ id: TabId; label: string; icon: Icon3DName }> = [
     { id: 'overview', label: 'Tổng quan', icon: 'overview' },
     { id: 'orders', label: 'Đơn hàng', icon: 'orders' },
-    { id: 'customers', label: 'Khách', icon: 'customers' },
+    { id: 'customers', label: 'Khách hàng', icon: 'customers' },
+    { id: 'inventory', label: 'Kho hàng', icon: 'inventory' },
     { id: 'assistant', label: 'Trợ lý AI', icon: 'assistant' },
-    { id: 'inventory', label: 'Kho', icon: 'inventory' },
-    { id: 'notifications', label: 'Đọc TB', icon: 'notifications' },
+    { id: 'web', label: 'Web', icon: 'web' },
+    { id: 'notifications', label: 'Đọc Thông báo', icon: 'notifications' },
+    { id: 'history', label: 'Lịch sử', icon: 'history' },
     { id: 'settings', label: 'Cài đặt', icon: 'settings' },
   ];
 
@@ -2871,9 +3207,25 @@ export default function App() {
         </div>
       )}
 
-      {/* Liquid Glass Top Header (Fixed outside scrollable main on mobile/tablet) */}
-      <header className={`shrink-0 z-30 px-2.5 sm:px-4 md:px-6 pt-safe ${isScreenLocked ? 'opacity-0 pointer-events-none select-none' : ''}`}>
-        <div className="max-w-7xl mx-auto app-card px-2.5 sm:px-4 md:px-5 min-h-[60px] py-1.5 flex items-center justify-between gap-2 sm:gap-3">
+      {/* Top-Center Dynamic Island Weather Pill (never pushes layout down or covers controls) */}
+      <DynamicWeatherIsland
+        enabled={Boolean(settings.weatherAlertEnabled)}
+        stormBadge={stormBadge}
+        weather={weather}
+        rainAlertMessage={rainAlertMessage}
+        hidden={isScreenLocked}
+        onRefreshWeather={() => {
+          void runAutoStormCheck(false, false).catch(() => {});
+        }}
+      />
+
+      {/* Liquid Glass Top Header (Desktop 9-Tab Nav; hidden on mobile/tablet where bottom tab bar handles navigation) */}
+      <header
+        className={`hidden lg:block shrink-0 z-30 px-2.5 sm:px-4 md:px-6 pt-safe ${
+          isScreenLocked ? 'opacity-0 pointer-events-none select-none' : ''
+        }`}
+      >
+        <div className="hidden lg:flex max-w-7xl mx-auto app-card px-4 md:px-5 min-h-[60px] py-1.5 items-center justify-between gap-3">
           <button
             type="button"
             onClick={() => handleSelectTab('overview')}
@@ -2896,22 +3248,31 @@ export default function App() {
             </span>
           </button>
 
-          {/* Desktop 7-Tab 3D Icon Nav */}
-          <nav className="hidden lg:flex items-center gap-1.5 overflow-x-auto">
+          {/* Desktop 9-Tab 3D Icon Nav */}
+          <nav className="hidden lg:flex items-center gap-1 overflow-x-auto py-1">
             {tabs.map((tab) => {
               const active = activeTab === tab.id;
+              const isCenterAssistant = tab.id === 'assistant';
               return (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => handleSelectTab(tab.id)}
-                  className={`min-h-[44px] px-3 py-1.5 rounded-2xl text-xs font-bold flex items-center gap-2 whitespace-nowrap shrink-0 transition-all duration-300 cursor-pointer ${
-                    active
-                      ? 'bg-white/60 dark:bg-white/20 ring-2 ring-white/80 shadow-lg scale-[1.03]'
-                      : 'opacity-55 hover:opacity-95'
+                  className={`min-h-[44px] px-2.5 py-1.5 rounded-2xl text-[11px] font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all duration-300 cursor-pointer ${
+                    isCenterAssistant
+                      ? active
+                        ? 'bg-gradient-to-r from-indigo-600 via-purple-600 to-pink-500 text-white ring-2 ring-white/90 shadow-[0_6px_22px_rgba(147,51,234,0.45)] scale-[1.06]'
+                        : 'bg-purple-500/20 border border-purple-300/70 hover:bg-purple-500/30 shadow-md'
+                      : active
+                        ? 'bg-white/60 dark:bg-white/20 ring-2 ring-white/80 shadow-lg scale-[1.03]'
+                        : 'opacity-65 hover:opacity-95'
                   }`}
                 >
-                  <Icon3D name={tab.icon} size={28} />
+                  <Icon3D
+                    name={tab.icon}
+                    size={isCenterAssistant ? 36 : 28}
+                    className={isCenterAssistant ? 'w-8 h-8' : 'w-6 h-6'}
+                  />
                   <span>{tab.label}</span>
                 </button>
               );
@@ -2951,22 +3312,6 @@ export default function App() {
               </button>
             )}
 
-            {stormBadge && (
-              <button
-                type="button"
-                onClick={() => setRainAlertMessage(weather?.summary || stormBadge.badgeText)}
-                title={
-                  stormBadge.pendingDeliveries > 0
-                    ? `Hôm nay có ${stormBadge.pendingDeliveries} đơn phải giao`
-                    : 'Cảnh báo thời tiết Bình Tân'
-                }
-                className="hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl text-[11px] font-extrabold bg-amber-500/25 border border-amber-300/80 text-amber-900 dark:text-amber-100 whitespace-nowrap cursor-pointer"
-              >
-                <Icon3D name="weather" size={28} />
-                <span>⚠️ {stormBadge.badgeText}</span>
-              </button>
-            )}
-
             <button
               type="button"
               onClick={() => handleSelectTab('orders')}
@@ -2977,52 +3322,6 @@ export default function App() {
             </button>
           </div>
         </div>
-        <div className="max-w-7xl mx-auto mt-1.5 flex sm:hidden items-center justify-end">
-          {googleProfile ? (
-            <button
-              type="button"
-              onClick={() => handleSelectTab('settings')}
-              className="flex items-center gap-2 px-3 py-1.5 rounded-2xl bg-white/50 dark:bg-white/15 border border-white/75 text-xs font-extrabold cursor-pointer shadow-sm"
-            >
-              {googleProfile.photoURL ? (
-                <img
-                  src={googleProfile.photoURL}
-                  alt={googleProfile.displayName}
-                  className="w-6 h-6 rounded-full object-cover border border-white"
-                  referrerPolicy="no-referrer"
-                />
-              ) : (
-                <Icon3D name="google" size={28} />
-              )}
-              <span className="max-w-[200px] truncate">
-                Xin chào {googleProfile.displayName || 'Trần Vĩ Lương'}
-              </span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setLoginRestoreModal({ step: 'login' })}
-              className="btn-glass-secondary min-h-[34px] px-3 py-1 text-[11px] font-extrabold flex items-center gap-1.5 cursor-pointer"
-            >
-              <Icon3D name="google" size={28} />
-              <span>Đăng nhập bằng Google</span>
-            </button>
-          )}
-        </div>
-
-        {stormBadge && (
-          <div className="max-w-7xl mx-auto mt-1.5 flex md:hidden items-center justify-between gap-2 px-3 py-1.5 rounded-2xl bg-amber-500/25 border border-amber-300/80 text-[11px] font-extrabold text-amber-950 dark:text-amber-100">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <Icon3D name="weather" size={28} />
-              <span className="truncate">
-                ⚠️ {stormBadge.badgeText}
-                {stormBadge.pendingDeliveries > 0
-                  ? ` · ${stormBadge.pendingDeliveries} đơn cần giao sớm`
-                  : ''}
-              </span>
-            </div>
-          </div>
-        )}
       </header>
 
       {/* Independent Scrollable Main Content Container (reserves exact fixed bottom tab bar height) */}
@@ -3037,7 +3336,13 @@ export default function App() {
             ? { transform: `translate3d(${swipeDragX}px, 0, 0)`, transition: 'none' }
             : undefined
         }
-        className={`flex-1 min-h-0 overflow-y-auto overscroll-y-contain touch-pan-y lg:overflow-visible max-w-7xl w-full mx-auto px-3 md:px-6 pt-5 md:py-7 ${
+        className={`flex-1 min-h-0 overflow-y-auto overscroll-y-contain touch-pan-y lg:overflow-visible max-w-7xl w-full mx-auto px-3 md:px-6 ${
+          settings.weatherAlertEnabled
+            ? 'pt-[max(40px,calc(env(safe-area-inset-top)+34px))]'
+            : activeTab === 'assistant'
+              ? 'pt-2 sm:pt-3'
+              : 'pt-2.5 sm:pt-3.5'
+        } lg:py-7 ${
           tabSlideDir === 'left'
             ? 'tab-slide-left'
             : tabSlideDir === 'right'
@@ -3369,6 +3674,11 @@ export default function App() {
               onTogglePauseMic={() => setMicPaused((v) => !v)}
               onResumeMic={() => setMicPaused(false)}
               onTurnOffAllMic={handleTurnOffAllMic}
+              showMiniBrowser={showMiniBrowser}
+              onSetShowMiniBrowser={setShowMiniBrowser}
+              miniBrowserRef={miniBrowserRef}
+              activeEmbed={activeEmbed}
+              onSetActiveEmbed={setActiveEmbed}
               onAddMessage={(msg) => setMessages((prev) => [...prev, msg])}
               onClearChat={() => setMessages([])}
               onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
@@ -3403,6 +3713,31 @@ export default function App() {
           </div>
         )}
 
+        {visitedTabs.includes('web') && (
+          <div className={activeTab === 'web' ? 'block' : 'hidden'} aria-hidden={activeTab !== 'web'}>
+            <TabWeb
+              isTabActive={activeTab === 'web'}
+              showMiniBrowser={showMiniBrowser}
+              onOpenMiniBrowser={(q) => {
+                setShowMiniBrowser(true);
+                if (q) {
+                  miniBrowserRef.current?.dispatchAction({
+                    type: 'search',
+                    query: q,
+                    source: 'all',
+                    speechReply: '',
+                    actionLabel: `Tìm: ${q}`,
+                  });
+                }
+              }}
+              onCloseMiniBrowser={() => setShowMiniBrowser(false)}
+              miniBrowserRef={miniBrowserRef}
+              activeEmbed={activeEmbed}
+              onSetActiveEmbed={setActiveEmbed}
+            />
+          </div>
+        )}
+
         {visitedTabs.includes('notifications') && (
           <div className={activeTab === 'notifications' ? 'block' : 'hidden'} aria-hidden={activeTab !== 'notifications'}>
             <TabNotifications
@@ -3422,6 +3757,33 @@ export default function App() {
               onSpeakText={(t) => speak(t)}
               onReportAppError={reportAppError}
               onOpenAssistantTab={() => handleSelectTab('assistant')}
+              onMarkAsRead={handleMarkNotificationRead}
+              onMarkAllAsRead={handleMarkAllNotificationsRead}
+              onOpenHistoryTab={() => handleSelectTab('history')}
+            />
+          </div>
+        )}
+
+        {visitedTabs.includes('history') && (
+          <div className={activeTab === 'history' ? 'block' : 'hidden'} aria-hidden={activeTab !== 'history'}>
+            <TabHistory
+              logs={notificationLogs}
+              retentionMonths={settings.historyRetentionMonths ?? 3}
+              onChangeRetentionMonths={(months) =>
+                setSettings((prev) => ({ ...prev, historyRetentionMonths: months }))
+              }
+              onClearAllHistory={handleClearAllHistory}
+              onReplayLog={handleReplayHistoryLog}
+              onOpenNotificationsTab={() => handleSelectTab('notifications')}
+              settings={settings}
+              onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+              proactiveSuggestions={proactiveSuggestions}
+              onCreateOrderFromSuggestion={handleCreateOrderFromProactiveSuggestion}
+              onSaveReminderFromSuggestion={handleSaveCustomerReminderFromSuggestion}
+              onDeferSuggestion={handleDeferProactiveSuggestion}
+              onDismissSuggestion={handleDismissProactiveSuggestion}
+              onReplaySuggestionPrompt={handleReplayProactiveSuggestion}
+              onClearProactiveSuggestions={handleClearProactiveSuggestions}
             />
           </div>
         )}
@@ -3492,45 +3854,107 @@ export default function App() {
             />
           </div>
         )}
-        {/* Bottom spacer equal to exact height of the fixed bottom tab bar (or keyboard buffer) so focused inputs & buttons are never covered */}
+        {/* Bottom spacer reserving fixed bottom tab bar height + 14px protruding center orb */}
         <div
           className="lg:hidden shrink-0 pointer-events-none"
-          style={{ height: `${keyboardOffset > 100 ? Math.min(keyboardOffset + 24, 340) : bottomBarHeight + 12}px` }}
+          style={{ height: `${keyboardOffset > 100 ? Math.min(keyboardOffset + 24, 340) : bottomBarHeight + 24}px` }}
           aria-hidden="true"
         />
       </main>
 
-      {/* Mobile / Tablet 7-Tab Fixed Bottom Bar — hidden cleanly while soft keyboard is open so inputs stay unobstructed */}
+      {/* Mobile / Tablet 9-Tab Liquid Glass Bottom Bar — aligned horizontal baseline, 32px icons, 55px center circle +12px */}
       <nav
         ref={bottomNavRef}
         style={{ position: 'fixed', left: 0, right: 0, bottom: 0 }}
         aria-hidden={keyboardOffset > 100}
-        className={`lg:hidden z-40 bg-white/95 text-slate-900 backdrop-blur-xl border-t border-slate-200/80 rounded-t-3xl shadow-[0_-8px_28px_rgba(15,23,42,0.14)] px-1.5 pt-1.5 pb-safe transition-transform duration-150 ${
+        className={`lg:hidden z-40 min-h-[78px] bg-white/80 text-slate-900 backdrop-blur-2xl border-t border-white/85 rounded-t-[24px] shadow-[0_-8px_32px_rgba(79,70,229,0.16),inset_0_1.5px_1px_rgba(255,255,255,0.9)] px-[2px] pt-[5px] pb-[max(5px,env(safe-area-inset-bottom))] transition-transform duration-150 overflow-visible ${
           keyboardOffset > 100 ? 'translate-y-full pointer-events-none' : 'translate-y-0'
         }`}
       >
-        <div className="grid grid-cols-7 items-center">
+        <div className="flex items-stretch justify-between w-full gap-[2px] sm:gap-[4px]">
           {tabs.map((tab) => {
             const active = activeTab === tab.id;
+            const isCenterAssistant = tab.id === 'assistant';
+            const flexWeightClass =
+              tab.id === 'notifications'
+                ? 'flex-[1.42_1_0%]'
+                : tab.id === 'customers'
+                  ? 'flex-[1.08_1_0%]'
+                  : isCenterAssistant
+                    ? 'flex-[1.48_1_0%]'
+                    : 'flex-[1_1_0%]';
+
+            if (isCenterAssistant) {
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => handleSelectTab(tab.id)}
+                  className={`${flexWeightClass} min-w-0 h-[70px] relative flex flex-col items-center justify-start pt-[6px] gap-[3px] px-[2px] rounded-2xl cursor-pointer transition-all duration-300 ${
+                    active
+                      ? 'bg-gradient-to-b from-purple-500/18 via-violet-500/12 to-fuchsia-400/18 border border-purple-400/75 shadow-[0_0_14px_rgba(126,34,206,0.34)]'
+                      : 'border border-transparent hover:bg-white/40'
+                  }`}
+                >
+                  <span className="relative h-[32px] w-[55px] flex items-end justify-center shrink-0">
+                    <span
+                      className={`absolute bottom-0 left-1/2 -translate-x-1/2 w-[55px] h-[55px] rounded-full flex items-center justify-center transition-all duration-300 bg-gradient-to-br from-indigo-600 via-purple-600 to-fuchsia-600 border-2 border-purple-200/95 shadow-[0_0_20px_rgba(147,51,234,0.82),0_8px_18px_rgba(88,28,135,0.48)] ${
+                        active
+                          ? 'ring-2 ring-purple-300 shadow-[0_0_26px_rgba(126,34,206,0.95),0_10px_22px_rgba(88,28,135,0.55)]'
+                          : ''
+                      }`}
+                    >
+                      <Icon3D
+                        name="assistant"
+                        size={32}
+                        activeTint={active ? 'purple' : undefined}
+                      />
+                    </span>
+                  </span>
+                  <span
+                    className={`text-[11px] leading-[1.06] tracking-[-0.03em] text-center whitespace-nowrap ${
+                      active
+                        ? 'font-bold text-[#581c87]'
+                        : 'font-semibold text-slate-800'
+                    }`}
+                  >
+                    {tab.label}
+                  </span>
+                </button>
+              );
+            }
+
             return (
               <button
                 key={tab.id}
                 type="button"
                 onClick={() => handleSelectTab(tab.id)}
-                className={`min-h-[54px] flex flex-col items-center justify-center gap-1 cursor-pointer transition-all duration-300 ${
-                  active ? '-translate-y-1.5' : 'opacity-65 hover:opacity-90'
+                className={`${flexWeightClass} min-w-0 h-[70px] flex flex-col items-center justify-start pt-[6px] gap-[3px] px-[2px] rounded-2xl cursor-pointer transition-all duration-300 ${
+                  active
+                    ? 'bg-gradient-to-b from-purple-500/20 via-violet-500/15 to-fuchsia-400/20 backdrop-blur-md border border-purple-400/80 shadow-[0_0_16px_rgba(126,34,206,0.42),inset_0_1px_1px_rgba(255,255,255,0.85)]'
+                    : 'border border-transparent hover:bg-white/40'
                 }`}
               >
                 <span
-                  className={`rounded-2xl p-0.5 transition-all duration-300 ${
+                  className={`h-[32px] w-[32px] rounded-xl flex items-center justify-center shrink-0 transition-all duration-300 ${
                     active
-                      ? 'ring-2 ring-white/90 shadow-[0_0_20px_rgba(147,51,234,0.5)] scale-110 bg-white/40'
+                      ? 'ring-2 ring-purple-700/85 shadow-[0_0_12px_rgba(126,34,206,0.58)]'
                       : ''
                   }`}
                 >
-                  <Icon3D name={tab.icon} size={36} />
+                  <Icon3D
+                    name={tab.icon}
+                    size={32}
+                    activeTint={active ? 'purple' : undefined}
+                  />
                 </span>
-                <span className="text-[10px] font-bold tracking-tight whitespace-nowrap truncate max-w-[52px]">
+                <span
+                  className={`text-[11px] tracking-[-0.035em] leading-[1.06] text-center whitespace-normal break-words max-w-full ${
+                    active
+                      ? 'font-bold text-[#581c87]'
+                      : 'font-semibold text-slate-800'
+                  }`}
+                >
                   {tab.label}
                 </span>
               </button>
@@ -3738,6 +4162,137 @@ export default function App() {
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Proactive Notification Assistant Foreground Prompt Card */}
+      {activeProactiveBanner && (
+        <div className="fixed top-20 left-3 right-3 sm:left-auto sm:right-4 sm:w-[410px] z-40">
+          <div className="app-card p-4 space-y-3 shadow-2xl border border-white/60 backdrop-blur-xl">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-indigo-500/15 border border-white/50 flex items-center justify-center shrink-0">
+                  <BellRing className="w-4 h-4 text-indigo-600 dark:text-indigo-300" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[11px] font-extrabold text-indigo-700 dark:text-indigo-300 truncate">
+                    {activeProactiveBanner.appName} · {PROACTIVE_GROUP_LABELS[activeProactiveBanner.group]}
+                  </p>
+                  <p className="text-xs sm:text-sm font-extrabold break-words">
+                    {activeProactiveBanner.shortSummary}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveProactiveBanner(null)}
+                aria-label="Đóng thông báo gợi ý"
+                className="btn-glass-secondary w-8 h-8 flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <p className="text-xs leading-relaxed bg-white/35 dark:bg-slate-900/35 rounded-xl p-2.5 border border-white/40">
+              “{activeProactiveBanner.speechPrompt}”
+            </p>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleCreateOrderFromProactiveSuggestion(activeProactiveBanner)}
+                className="btn-glass-3d min-h-[38px] px-3 text-xs font-extrabold flex items-center gap-1 cursor-pointer"
+              >
+                <ShoppingBag className="w-3.5 h-3.5" />
+                <span>Tạo đơn hàng ngay</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSaveCustomerReminderFromSuggestion(activeProactiveBanner)}
+                className="btn-glass-secondary min-h-[38px] px-2.5 text-xs font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <CalendarPlus className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-300" />
+                <span>Lưu khách &amp; Nhắc</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewingProactiveOriginal(activeProactiveBanner)}
+                className="btn-glass-secondary min-h-[38px] px-2.5 text-xs font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <Eye className="w-3.5 h-3.5 text-sky-600 dark:text-sky-300" />
+                <span>Xem gốc</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleReplayProactiveSuggestion(activeProactiveBanner)}
+                aria-label="Nghe lại câu hỏi"
+                className="btn-glass-secondary min-h-[38px] px-2.5 text-xs font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <Volume2 className="w-3.5 h-3.5 text-sky-600 dark:text-sky-300" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDeferProactiveSuggestion(activeProactiveBanner.id)}
+                className="btn-glass-secondary min-h-[38px] px-2.5 text-xs font-bold cursor-pointer"
+              >
+                Nhắc sau
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Original Proactive Notification Modal (from Foreground Banner) */}
+      {viewingProactiveOriginal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="app-card max-w-md w-full p-5 space-y-3.5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-extrabold text-indigo-700 dark:text-indigo-300">
+                  {viewingProactiveOriginal.appName} ·{' '}
+                  {PROACTIVE_GROUP_LABELS[viewingProactiveOriginal.group]}
+                </p>
+                <h3 className="text-base font-extrabold break-words">
+                  {viewingProactiveOriginal.sender}
+                </h3>
+                <p className="text-[11px] font-mono app-text-muted">
+                  {new Date(viewingProactiveOriginal.timestampMs).toLocaleString('vi-VN')}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setViewingProactiveOriginal(null)}
+                aria-label="Đóng thông báo gốc"
+                className="btn-glass-secondary w-9 h-9 flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="app-card-muted p-3.5 space-y-1.5 text-xs leading-relaxed">
+              <p className="font-bold app-text-muted">Nội dung gốc nhận được:</p>
+              <p className="text-sm font-semibold break-words whitespace-pre-wrap">
+                {viewingProactiveOriginal.rawMessage}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => handleSaveCustomerReminderFromSuggestion(viewingProactiveOriginal)}
+                className="btn-glass-secondary min-h-[40px] px-3 text-xs font-extrabold cursor-pointer"
+              >
+                Lưu khách &amp; Nhắc nhở
+              </button>
+              <button
+                type="button"
+                onClick={() => handleCreateOrderFromProactiveSuggestion(viewingProactiveOriginal)}
+                className="btn-glass-3d min-h-[40px] px-3.5 text-xs font-extrabold cursor-pointer"
+              >
+                Tạo đơn hàng ngay
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -4153,7 +4708,10 @@ export default function App() {
         </div>
       )}
       <FloatingToastBubble />
-      <LiquidMediaPlayer />
+      <LiquidMediaPlayer
+        activeTab={activeTab}
+        onNavigateToTab={handleSelectTab}
+      />
     </div>
   );
 }

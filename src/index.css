@@ -367,6 +367,19 @@
   animation: tabSlideFromLeft 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+@keyframes islandNudge {
+  0% { transform: translateX(0) scale(0.92); }
+  18% { transform: translateX(-3px) scale(1.06); }
+  36% { transform: translateX(3px) scale(1.06); }
+  54% { transform: translateX(-2px) scale(1.04); }
+  72% { transform: translateX(2px) scale(1.03); }
+  100% { transform: translateX(0) scale(1); }
+}
+
+.island-nudge {
+  animation: islandNudge 0.65s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
 @layer utilities {
   .touch-callout-none {
     -webkit-touch-callout: none;

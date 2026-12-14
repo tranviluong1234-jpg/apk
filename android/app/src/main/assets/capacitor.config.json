@@ -21,8 +21,8 @@
 			"splashImmersive": false
 		},
 		"SystemBars": {
-			"insetsHandling": "disable",
-			"style": "DARK"
+			"disabled": true,
+			"insetsHandling": "disable"
 		},
 		"FirebaseAuthentication": {
 			"skipNativeAuth": false,

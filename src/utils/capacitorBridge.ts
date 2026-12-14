@@ -4,6 +4,11 @@ import { Clipboard } from '@capacitor/clipboard';
 import { Capacitor, PluginListenerHandle, registerPlugin } from '@capacitor/core';
 import { Geolocation } from '@capacitor/geolocation';
 import { normalizeVNPhone } from './format';
+import {
+  audioTaskManager,
+  classifySpeechError,
+  VoiceMicStage,
+} from '../services/audioTaskManager';
 
 export interface InstalledAppInfo {
   packageName: string;
@@ -185,6 +190,8 @@ export interface ViLuongBridgePlugin {
     started: boolean;
     unavailable?: boolean;
     permissionDenied?: boolean;
+    sessionId?: number;
+    errorMessage?: string;
   }>;
   stopNativeSpeechRecognition: () => Promise<{ stopped: boolean }>;
   saveSecureApiKeys: (options: { payload: string }) => Promise<{ saved: boolean; encrypted: boolean }>;
@@ -295,10 +302,16 @@ export interface ViLuongBridgePlugin {
   goForwardEmbeddedBrowser?: () => Promise<{ ok: boolean }>;
   reloadEmbeddedBrowser?: () => Promise<{ ok: boolean }>;
   closeEmbeddedBrowser?: () => Promise<{ closed: boolean }>;
+  pauseEmbeddedBrowserMedia?: () => Promise<{ paused: boolean }>;
   openOfficialAppOrWeb?: (options: {
     packageName?: string;
     url: string;
   }) => Promise<{ opened: boolean }>;
+  setSystemBarAppearance?: (options: {
+    statusBarColor: string;
+    navigationBarColor: string;
+    darkIcons: boolean;
+  }) => Promise<{ ok: boolean }>;
   addListener: (
     eventName:
       | 'nativeNotification'
@@ -312,7 +325,8 @@ export interface ViLuongBridgePlugin {
       | 'ambientNoiseDb'
       | 'nativeSpeechResult'
       | 'nativeSpeechError'
-      | 'nativeSpeechEnd',
+      | 'nativeSpeechEnd'
+      | 'nativeSpeechState',
     listenerFunc: (data: any) => void
   ) => Promise<PluginListenerHandle>;
 }
@@ -337,7 +351,7 @@ export interface BrowserSpeechRecLike {
     resultIndex: number;
     results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
   }) => void;
-  onerror: (ev?: { error?: string }) => void;
+  onerror: (ev?: { error?: string; message?: string }) => void;
   onend: () => void;
   start: () => void;
   stop: () => void;
@@ -354,6 +368,31 @@ export function getBrowserSpeechRecCtor(): SpeechRecConstructor | null {
   return w.SpeechRecognition || w.webkitSpeechRecognition || null;
 }
 
+export function mapAndroidSpeechErrorCode(code: number): string {
+  switch (code) {
+    case 9: // ERROR_INSUFFICIENT_PERMISSIONS
+      return 'not-allowed';
+    case 6: // ERROR_SPEECH_TIMEOUT
+    case 7: // ERROR_NO_MATCH
+      return 'no-speech';
+    case 3: // ERROR_AUDIO
+      return 'audio-capture';
+    case 5: // ERROR_CLIENT
+    case 8: // ERROR_RECOGNIZER_BUSY
+      return 'aborted';
+    case 12: // ERROR_LANGUAGE_NOT_SUPPORTED
+    case 13: // ERROR_LANGUAGE_UNAVAILABLE
+      return 'language-not-supported';
+    case 1: // ERROR_NETWORK_TIMEOUT
+    case 2: // ERROR_NETWORK
+    case 4: // ERROR_SERVER
+    case 10: // ERROR_TOO_MANY_REQUESTS
+    case 11: // ERROR_SERVER_DISCONNECTED
+    default:
+      return 'network';
+  }
+}
+
 export function createUnifiedSpeechRecCtor(): SpeechRecConstructor | null {
   if (isNativeAndroid() && ViLuongBridge?.startNativeSpeechRecognition) {
     return class NativeSpeechRecognizerWrapper implements BrowserSpeechRecLike {
@@ -366,21 +405,38 @@ export function createUnifiedSpeechRecCtor(): SpeechRecConstructor | null {
 
       private handles: PluginListenerHandle[] = [];
       private stopped = false;
+      private startInFlight = false;
+      private activeSessionId: number | null = null;
 
       async start() {
         this.stopped = false;
+        this.startInFlight = true;
+        this.activeSessionId = null;
         this.cleanupHandles();
+        audioTaskManager.setVoiceMicStage('MIC_STARTED');
         if (!ViLuongBridge) {
-          this.onerror({ error: 'unavailable' });
+          this.startInFlight = false;
+          const classified = classifySpeechError({ webError: 'service-not-allowed' });
+          audioTaskManager.recordSpeechError(classified);
+          this.onerror({ error: classified.webError, message: classified.message });
+          this.onend();
           return;
         }
         try {
           const h1 = await ViLuongBridge.addListener(
             'nativeSpeechResult',
-            (data: { text?: string; isFinal?: boolean }) => {
+            (data: { sessionId?: number; text?: string; isFinal?: boolean }) => {
               if (this.stopped) return;
+              if (
+                this.activeSessionId !== null &&
+                data?.sessionId != null &&
+                data.sessionId !== this.activeSessionId
+              ) {
+                return;
+              }
               const transcript = data?.text || '';
               if (!transcript) return;
+              audioTaskManager.setVoiceMicStage('SPEECH_RECOGNIZED');
               this.onresult({
                 resultIndex: 0,
                 results: {
@@ -393,48 +449,153 @@ export function createUnifiedSpeechRecCtor(): SpeechRecConstructor | null {
               });
             }
           );
+          if (this.stopped) {
+            void h1.remove().catch(() => {});
+            this.startInFlight = false;
+            return;
+          }
           const h2 = await ViLuongBridge.addListener(
             'nativeSpeechError',
-            (data: { code?: number }) => {
+            (data: { sessionId?: number; code?: number; message?: string; unavailable?: boolean }) => {
               if (this.stopped) return;
+              if (
+                this.activeSessionId !== null &&
+                data?.sessionId != null &&
+                data.sessionId !== this.activeSessionId
+              ) {
+                return;
+              }
               this.cleanupHandles();
               const code = Number(data?.code ?? 0);
-              const mappedError =
-                code === 9
-                  ? 'not-allowed'
-                  : code === 6 || code === 7
-                    ? 'no-speech'
-                    : code === 5 || code === 8
-                      ? 'aborted'
-                      : 'network';
-              this.onerror({ error: mappedError });
+              const classified = classifySpeechError({
+                androidCode: code,
+                unavailable: Boolean(data?.unavailable),
+                message: data?.message,
+              });
+              audioTaskManager.recordSpeechError(classified);
+              this.onerror({
+                error: classified.webError,
+                message: data?.message || classified.message,
+              });
               this.onend();
             }
           );
+          if (this.stopped) {
+            void h1.remove().catch(() => {});
+            void h2.remove().catch(() => {});
+            this.startInFlight = false;
+            return;
+          }
           const h3 = await ViLuongBridge.addListener('nativeSpeechEnd', () => {
             if (this.stopped) return;
             this.cleanupHandles();
+            if (audioTaskManager.getVoiceMicStage() !== 'ERROR') {
+              audioTaskManager.setVoiceMicStage('IDLE');
+            }
             this.onend();
           });
-          this.handles = [h1, h2, h3];
+          const h4 = await ViLuongBridge.addListener(
+            'nativeSpeechState',
+            (data: {
+              stage?: string;
+              sessionId?: number;
+              code?: number;
+              text?: string;
+              message?: string;
+              unavailable?: boolean;
+            }) => {
+              if (this.stopped) return;
+              if (
+                this.activeSessionId !== null &&
+                data?.sessionId != null &&
+                data.sessionId !== this.activeSessionId
+              ) {
+                return;
+              }
+              const st = String(data?.stage || '').toLowerCase();
+              const stageMap: Record<string, VoiceMicStage> = {
+                mic_started: 'MIC_STARTED',
+                started: 'MIC_LISTENING',
+                audio_received: 'MIC_AUDIO_RECEIVED',
+                partial: 'SPEECH_RECOGNIZED',
+                final: 'SPEECH_RECOGNIZED',
+                stopped: 'IDLE',
+              };
+              if (st === 'error') {
+                const classified = classifySpeechError({
+                  androidCode: Number(data?.code ?? 0) || undefined,
+                  unavailable: Boolean(data?.unavailable),
+                  message: data?.message,
+                });
+                audioTaskManager.recordSpeechError(classified);
+                return;
+              }
+              if (stageMap[st]) {
+                audioTaskManager.setVoiceMicStage(stageMap[st]);
+              }
+            }
+          );
+          if (this.stopped) {
+            void h1.remove().catch(() => {});
+            void h2.remove().catch(() => {});
+            void h3.remove().catch(() => {});
+            void h4.remove().catch(() => {});
+            this.startInFlight = false;
+            return;
+          }
+          this.handles = [h1, h2, h3, h4];
 
           const res = await ViLuongBridge.startNativeSpeechRecognition();
+          this.startInFlight = false;
+          if (res?.sessionId != null) {
+            this.activeSessionId = res.sessionId;
+          }
+          if (this.stopped) {
+            this.cleanupHandles();
+            audioTaskManager.setVoiceMicStage('IDLE');
+            if (res?.started) {
+              void ViLuongBridge.stopNativeSpeechRecognition?.().catch(() => {});
+            }
+            return;
+          }
           if (!res?.started) {
             this.cleanupHandles();
-            this.onerror({
-              error: res?.permissionDenied ? 'not-allowed' : 'service-not-allowed',
+            const classified = classifySpeechError({
+              unavailable: Boolean(res?.unavailable),
+              webError: res?.permissionDenied
+                ? 'not-allowed'
+                : res?.unavailable
+                  ? 'unavailable'
+                  : 'service-not-allowed',
+              message: res?.errorMessage,
             });
+            audioTaskManager.recordSpeechError(classified);
+            this.onerror({
+              error: classified.webError,
+              message: res?.errorMessage || classified.message,
+            });
+            this.onend();
           }
         } catch {
+          this.startInFlight = false;
           this.cleanupHandles();
-          this.onerror({ error: 'service-not-allowed' });
+          if (!this.stopped) {
+            const classified = classifySpeechError({ webError: 'service-not-allowed' });
+            audioTaskManager.recordSpeechError(classified);
+            this.onerror({ error: classified.webError, message: classified.message });
+            this.onend();
+          }
         }
       }
 
       stop() {
         this.stopped = true;
+        this.activeSessionId = null;
         this.cleanupHandles();
-        ViLuongBridge?.stopNativeSpeechRecognition?.().catch(() => {});
+        audioTaskManager.setVoiceMicStage('IDLE');
+        if (this.startInFlight || ViLuongBridge?.stopNativeSpeechRecognition) {
+          ViLuongBridge?.stopNativeSpeechRecognition?.().catch(() => {});
+        }
       }
 
       private cleanupHandles() {
@@ -1126,7 +1287,9 @@ export interface EmbeddedBrowserEventPayload {
     | 'ssl_error'
     | 'blocked_or_captcha'
     | 'login_required'
-    | 'app_link';
+    | 'app_link'
+    | 'fullscreen_enter'
+    | 'fullscreen_exit';
   url?: string;
   title?: string;
   progress?: number;
@@ -1194,6 +1357,11 @@ export function nativeCloseEmbeddedBrowser(): void {
   void ViLuongBridge.closeEmbeddedBrowser().catch(() => {});
 }
 
+export function nativePauseEmbeddedBrowserMedia(): void {
+  if (!supportsNativeEmbeddedBrowser() || !ViLuongBridge?.pauseEmbeddedBrowserMedia) return;
+  void ViLuongBridge.pauseEmbeddedBrowserMedia().catch(() => {});
+}
+
 export async function nativeOpenOfficialAppOrWeb(
   url: string,
   packageName?: string
@@ -1255,5 +1423,57 @@ export async function nativeOpenYouTubeMedia(options: {
   } catch {
     return false;
   }
+}
+
+export function getSystemBarPaletteForTheme(theme?: string): {
+  statusBarColor: string;
+  navigationBarColor: string;
+  darkIcons: boolean;
+} {
+  switch (theme) {
+    case 'cobalt':
+    case 'frosted':
+      return {
+        statusBarColor: '#1E1B4B',
+        navigationBarColor: '#0F172A',
+        darkIcons: false,
+      };
+    case 'white':
+      return {
+        statusBarColor: '#F3E8FF',
+        navigationBarColor: '#FFFFFF',
+        darkIcons: true,
+      };
+    case 'sky':
+      return {
+        statusBarColor: '#DDD6FE',
+        navigationBarColor: '#F8FAFC',
+        darkIcons: true,
+      };
+    case 'liquid':
+    default:
+      return {
+        statusBarColor: '#EDE9FE',
+        navigationBarColor: '#F0F9FF',
+        darkIcons: true,
+      };
+  }
+}
+
+export function nativeSyncSystemBarTheme(theme?: string): void {
+  const palette = getSystemBarPaletteForTheme(theme);
+  if (typeof document !== 'undefined') {
+    let meta = document.querySelector('meta[name="theme-color"]');
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.setAttribute('name', 'theme-color');
+      document.head.appendChild(meta);
+    }
+    meta.setAttribute('content', palette.statusBarColor);
+  }
+  if (!isNativeAndroid() || !ViLuongBridge?.setSystemBarAppearance) {
+    return;
+  }
+  void ViLuongBridge.setSystemBarAppearance(palette).catch(() => {});
 }
 

@@ -4,8 +4,10 @@ import android.Manifest;
 import android.app.KeyguardManager;
 import android.app.SearchManager;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -52,26 +54,104 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
+    private static final String PREFS_SYSTEM_BARS = "viluong_system_bars";
+    private static final String KEY_STATUS_BAR_COLOR = "status_bar_color";
+    private static final String KEY_NAV_BAR_COLOR = "nav_bar_color";
+    private static final String KEY_DARK_ICONS = "dark_icons";
+    private static final String DEFAULT_STATUS_BAR_HEX = "#EDE9FE";
+    private static final String DEFAULT_NAV_BAR_HEX = "#F0F9FF";
+
+    private int parseSafeColor(String hex, String fallbackHex) {
+        try {
+            if (hex != null && !hex.trim().isEmpty()) {
+                return Color.parseColor(hex.trim());
+            }
+        } catch (Exception ignored) {
+        }
+        return Color.parseColor(fallbackHex);
+    }
+
+    public void applySystemBarAppearance(
+        String statusBarHex,
+        String navBarHex,
+        boolean darkIcons,
+        boolean persist
+    ) {
+        if (persist) {
+            try {
+                SharedPreferences prefs = getSharedPreferences(PREFS_SYSTEM_BARS, MODE_PRIVATE);
+                prefs.edit()
+                    .putString(KEY_STATUS_BAR_COLOR, statusBarHex != null ? statusBarHex : DEFAULT_STATUS_BAR_HEX)
+                    .putString(KEY_NAV_BAR_COLOR, navBarHex != null ? navBarHex : DEFAULT_NAV_BAR_HEX)
+                    .putBoolean(KEY_DARK_ICONS, darkIcons)
+                    .apply();
+            } catch (Exception ignored) {
+            }
+        }
+
+        final int statusColor = parseSafeColor(statusBarHex, DEFAULT_STATUS_BAR_HEX);
+        final int navColor = parseSafeColor(navBarHex, DEFAULT_NAV_BAR_HEX);
+
+        runOnUiThread(() -> {
+            try {
+                Window window = getWindow();
+                if (window == null) return;
+                WindowCompat.setDecorFitsSystemWindows(window, false);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+                    window.setStatusBarColor(statusColor);
+                    window.setNavigationBarColor(navColor);
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    window.setStatusBarContrastEnforced(false);
+                    window.setNavigationBarContrastEnforced(false);
+                }
+
+                View decorView = window.getDecorView();
+                GradientDrawable bgDrawable = new GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[] { statusColor, navColor }
+                );
+                decorView.setBackground(bgDrawable);
+
+                WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, decorView);
+                if (controller != null) {
+                    controller.setAppearanceLightStatusBars(darkIcons);
+                    controller.setAppearanceLightNavigationBars(darkIcons);
+                }
+
+                View contentView = findViewById(android.R.id.content);
+                if (contentView != null) {
+                    // Keep contentView transparent so decorView gradient paints cleanly behind system bar insets
+                    contentView.setBackgroundColor(Color.TRANSPARENT);
+                }
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private void reapplySavedSystemBarAppearance() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_SYSTEM_BARS, MODE_PRIVATE);
+            String statusHex = prefs.getString(KEY_STATUS_BAR_COLOR, DEFAULT_STATUS_BAR_HEX);
+            String navHex = prefs.getString(KEY_NAV_BAR_COLOR, DEFAULT_NAV_BAR_HEX);
+            boolean darkIcons = prefs.getBoolean(KEY_DARK_ICONS, true);
+            applySystemBarAppearance(statusHex, navHex, darkIcons, false);
+        } catch (Exception ignored) {
+        }
+    }
+
     private void configureRealSystemBars() {
         try {
             Window window = getWindow();
             if (window == null) return;
             WindowCompat.setDecorFitsSystemWindows(window, false);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-                window.setStatusBarColor(Color.parseColor("#FFFFFF"));
-                window.setNavigationBarColor(Color.parseColor("#FFFFFF"));
-            }
-            View decorView = window.getDecorView();
-            decorView.setBackgroundColor(Color.WHITE);
-            WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, decorView);
-            if (controller != null) {
-                controller.setAppearanceLightStatusBars(true);
-                controller.setAppearanceLightNavigationBars(true);
-            }
+            reapplySavedSystemBarAppearance();
             View contentView = findViewById(android.R.id.content);
             if (contentView != null) {
-                contentView.setBackgroundColor(Color.WHITE);
+                contentView.setBackgroundColor(Color.TRANSPARENT);
                 ViewCompat.setOnApplyWindowInsetsListener(contentView, (view, windowInsets) -> {
                     Insets sysInsets = windowInsets.getInsets(
                         WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
@@ -207,6 +287,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         try {
             registerPlugin(ViLuongBridgePlugin.class);
+            registerOptionalPluginByName("io.capawesome.capacitorjs.plugins.firebase.authentication.FirebaseAuthenticationPlugin");
             boolean firebaseReady = ensureFirebaseInitializedSafely();
             android.util.Log.i(
                 "ViLuongMainActivity",
@@ -234,6 +315,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onResume() {
         super.onResume();
+        reapplySavedSystemBarAppearance();
         ViLuongBridgePlugin.setAppInForeground(true);
         boolean lockedNow = isKeyguardCurrentlyLocked();
         if (!lockedNow) {
@@ -281,6 +363,10 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onDestroy() {
         try {
+            AudioCoordinator.getInstance(this).onMainActivityDestroy();
+        } catch (Exception ignored) {
+        }
+        try {
             EmbeddedBrowserManager.getInstance().destroy();
         } catch (Exception ignored) {
         }
@@ -288,9 +374,29 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            reapplySavedSystemBarAppearance();
+        }
+    }
+
+    @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
         handleWakeIntent(intent);
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        try {
+            if (EmbeddedBrowserManager.getInstance().exitFullscreenIfActive()) {
+                return;
+            }
+        } catch (Exception ignored) {
+        }
+        super.onBackPressed();
     }
 }

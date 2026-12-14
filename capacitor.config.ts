@@ -23,8 +23,8 @@ const config: CapacitorConfig = {
       splashImmersive: false,
     },
     SystemBars: {
+      disabled: true,
       insetsHandling: 'disable',
-      style: 'DARK',
     },
     FirebaseAuthentication: {
       skipNativeAuth: false,

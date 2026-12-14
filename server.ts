@@ -470,7 +470,7 @@ const AI_PROVIDERS: BackupProviderConfig[] = [
     envVar: 'GEMINI_API_KEY',
     keyPortalUrl: 'https://aistudio.google.com/apikey',
     endpoint: 'gemini-sdk',
-    model: 'gemini-4-hydrogen',
+    model: 'gemini-2.5-flash',
     format: 'gemini',
   },
   {
@@ -689,7 +689,7 @@ async function startServer() {
         errorCode: 'NO_API_KEY',
         httpStatus: 401,
         provider: 'gemini',
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-2.5-flash',
         endpoint: '/api/ai/health',
         latencyMs: Date.now() - startedAt,
         ...snap,
@@ -704,7 +704,7 @@ async function startServer() {
         errorCode: 'RESOURCE_EXHAUSTED',
         httpStatus: 429,
         provider: 'gemini',
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-2.5-flash',
         endpoint: '/api/ai/health',
         latencyMs: Date.now() - startedAt,
         ...snap,
@@ -714,7 +714,7 @@ async function startServer() {
     try {
       const { keyIndex, attempts } = await runWithKeyRotation((ai) =>
         ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-2.5-flash',
           contents: 'Trả lời đúng 2 chữ: Sẵn sàng',
         })
       );
@@ -725,7 +725,7 @@ async function startServer() {
         category: 'ready',
         httpStatus: 200,
         provider: 'gemini',
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-2.5-flash',
         endpoint: '/api/ai/health',
         latencyMs: Date.now() - startedAt,
         attempts,
@@ -743,7 +743,7 @@ async function startServer() {
         errorCode: info.errorCode,
         httpStatus: info.httpStatus,
         provider: 'gemini',
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-2.5-flash',
         endpoint: '/api/ai/health',
         latencyMs: Date.now() - startedAt,
         ...after,
@@ -824,7 +824,7 @@ ${text || '(Trích xuất từ hình ảnh đính kèm)'}`,
 
       const { result: response } = await runWithKeyRotation((ai) =>
         ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-2.5-flash',
           contents: { parts },
           config: {
             responseMimeType: 'application/json',
@@ -921,7 +921,7 @@ ${text || '(Trích xuất từ hình ảnh đính kèm)'}`,
 
       const { result: response } = await runWithKeyRotation((ai) =>
         ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-2.5-flash',
           contents: `${conversationContext ? `Lịch sử trò chuyện:\n${conversationContext}\n\n` : ''}Câu hỏi mới của anh Trần Vĩ Lương: "${message}"`,
           config: {
             systemInstruction: `Bạn là Trợ lý AI thông minh, am hiểu sâu rộng giống như Gemini cho chủ shop Trần Vĩ Lương (VĨ LƯƠNG BUSINESS — chuyên máy làm giày da, dây nịt, ba lô, máy chặt, máy dập, máy in nhiệt & thiết bị điện tử).
@@ -1009,7 +1009,7 @@ NGUYÊN TẮC BẮT BUỘC:
         try {
           const { result: mapsResponse } = await runWithKeyRotation((ai) =>
             ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
+              model: 'gemini-2.5-flash',
               contents: `Người dùng Trần Vĩ Lương hỏi: "${message}". Hãy trả lời tự nhiên bằng tiếng Việt, gợi ý địa điểm cụ thể kèm địa chỉ rõ ràng.`,
               config: {
                 tools: [{ googleMaps: {} }],
@@ -1109,7 +1109,7 @@ NGUYÊN TẮC BẮT BUỘC:
         category: info.category,
         retryable: info.retryable,
         provider: 'gemini',
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-2.5-flash',
         endpoint: '/api/ai/assistant',
         quotaExhausted: info.category === 'quota_exceeded',
         statusInfo: snapAfter,
@@ -1140,7 +1140,7 @@ NGUYÊN TẮC BẮT BUỘC:
         const locDesc = latitude && longitude ? `tọa độ (${latitude.toFixed(4)}, ${longitude.toFixed(4)}) - ${city}` : city;
         const { result: searchResp } = await runWithKeyRotation((ai) =>
           ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
+            model: 'gemini-2.5-flash',
             contents: `Tìm thông tin thời tiết hiện tại tại ${locDesc}. Trả lời ngắn gọn gồm nhiệt độ C và tình trạng trời.`,
             config: {
               tools: [{ googleSearch: {} }],
@@ -1348,7 +1348,7 @@ NGUYÊN TẮC BẮT BUỘC:
       try {
         const { result } = await runWithKeyRotation((ai) =>
           ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
+            model: 'gemini-2.5-flash',
             contents: `Tìm các website và nơi bán uy tín, thực tế tại Việt Nam liên quan đến: "${q}". Tóm tắt ngắn gọn tối đa 2 câu bằng tiếng Việt về nguồn tìm thấy. KHÔNG bịa đường link, KHÔNG bịa giá bán nếu kết quả tìm kiếm không nêu rõ.`,
             config: {
               tools: [{ googleSearch: {} }],
@@ -1730,8 +1730,12 @@ NGUYÊN TẮC BẮT BUỘC:
 
   app.get('/api/tts', async (req, res) => {
     const rawText = String(req.query.text || '').trim();
+    const strictMode = String(req.query.strict || '') === '1';
     const fallbackFile = path.resolve(__dirname, 'public/assets/voice-fallback.mp3');
     if (!rawText) {
+      if (strictMode) {
+        return res.status(400).json({ ok: false, error: 'Thiếu nội dung đọc TTS.' });
+      }
       return res.sendFile(fallbackFile);
     }
 
@@ -1745,16 +1749,28 @@ NGUYÊN TẮC BẮT BUỘC:
           'User-Agent': 'Mozilla/5.0',
           Referer: 'https://translate.google.com/',
         },
-        signal: AbortSignal.timeout(3500),
+        signal: AbortSignal.timeout(4000),
       });
       if (!upstream.ok) {
+        if (strictMode) {
+          return res.status(503).json({ ok: false, error: `Upstream TTS trả về ${upstream.status}` });
+        }
         return res.sendFile(fallbackFile);
       }
       const arrayBuf = await upstream.arrayBuffer();
+      if (arrayBuf.byteLength < 64) {
+        if (strictMode) {
+          return res.status(503).json({ ok: false, error: 'Dữ liệu âm thanh TTS rỗng.' });
+        }
+        return res.sendFile(fallbackFile);
+      }
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Cache-Control', 'public, max-age=3600');
       return res.send(Buffer.from(arrayBuf));
     } catch {
+      if (strictMode) {
+        return res.status(503).json({ ok: false, error: 'Không kết nối được dịch vụ giọng nói.' });
+      }
       return res.sendFile(fallbackFile);
     }
   });
@@ -2055,7 +2071,7 @@ NGUYÊN TẮC BẮT BUỘC:
           .replace(/:generateContent$/i, '')
           .trim();
         const isRetiredGemini =
-          /^(gemini-pro|gemini-pro-vision|gemini-1\.0-.*|gemini-1\.5-.*|gemini-2\.0-.*)$/i.test(
+          /^(gemini-pro|gemini-pro-vision|gemini-1\.0-.*|gemini-1\.5-.*|gemini-2\.0-.*|gemini-4-hydrogen)$/i.test(
             cleanedModel
           );
         const targetModel = !cleanedModel || isRetiredGemini ? 'gemini-2.5-flash' : cleanedModel;
@@ -2297,6 +2313,7 @@ NGUYÊN TẮC BẮT BUỘC:
       'android/build/',
       'android/.gradle/',
       'public/assets/aistudio/',
+      'android/app/src/main/assets/public/assets/aistudio/',
     ];
     const excludeFiles = new Set(['.env', '.DS_Store']);
 
@@ -2312,7 +2329,14 @@ NGUYÊN TẮC BẮT BUỘC:
           if (excludeRelPrefixes.some((p) => `${relPath}/`.startsWith(p))) continue;
           walk(fullPath, relPath);
         } else if (item.isFile()) {
-          if (excludeFiles.has(item.name) || item.name.endsWith('.log') || item.name.endsWith('.zip')) continue;
+          if (
+            excludeFiles.has(item.name) ||
+            (item.name.startsWith('.env.') && item.name !== '.env.example') ||
+            item.name.endsWith('.log') ||
+            item.name.endsWith('.zip')
+          ) {
+            continue;
+          }
           if (excludeRelPrefixes.some((p) => relPath.startsWith(p))) continue;
           if (onlyRelPaths && !onlyRelPaths.has(relPath)) continue;
           const st = fs.statSync(fullPath);

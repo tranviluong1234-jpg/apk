@@ -562,8 +562,14 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
           }
         };
 
-        rec.onerror = (ev?: { error?: string }) => {
+        rec.onerror = (ev?: { error?: string; message?: string }) => {
           stopListening(true);
+          if (ev?.error === 'unavailable') {
+            setSpeechUnavailable(true);
+            setTranscript(ev.message || 'Thiết bị chưa bật dịch vụ nhận diện giọng nói Google.');
+            resetSilenceTimer();
+            return;
+          }
           if (ev?.error !== 'no-speech' && ev?.error !== 'aborted') {
             setSpeechUnavailable(true);
           }
@@ -575,8 +581,8 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
 
         rec.onend = () => {
           if (isNativeAndroid()) {
-            isActivelyListeningRef.current = false;
-            setListening(false);
+            stopListening(true);
+            resetSilenceTimer();
             return;
           }
           if (isActivelyListeningRef.current && isForegroundRef.current && !document.hidden) {
@@ -997,26 +1003,7 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
         </div>
       )}
 
-      {/* Rain Alert Toast */}
-      {rainAlertMessage && !isScreenLocked && (
-        <div className="fixed top-20 right-4 z-50 max-w-xs app-card p-4 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 font-bold text-xs">
-              <Icon3D name="weather" size={28} />
-              <span>Cảnh báo thời tiết AI</span>
-            </div>
-            <button
-              type="button"
-              onClick={onDismissRainAlert}
-              className="btn-glass-secondary px-2 py-1 text-xs font-bold cursor-pointer"
-              aria-label="Đóng cảnh báo mưa"
-            >
-              Đóng
-            </button>
-          </div>
-          <p className="text-xs leading-relaxed font-semibold">{rainAlertMessage}</p>
-        </div>
-      )}
+      {/* Rain alerts are rendered by DynamicWeatherIsland at top-center */}
 
       {/* Draggable 3D Liquid Glass Floating Bubble */}
       {showBubble && (

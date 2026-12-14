@@ -15,7 +15,7 @@ import {
   nativeSyncNotificationTtsConfig,
   nativeUpdateFloatingBubbleState,
 } from './capacitorBridge';
-import { audioTaskManager } from '../services/audioTaskManager';
+import { audioTaskManager, classifySpeechError } from '../services/audioTaskManager';
 
 export interface VoicePersonaProfile {
   id: VoicePersonaId;
@@ -537,6 +537,7 @@ interface QueuedWebSpeechTask {
   pitch: number;
   rate: number;
   channel: 'assistant' | 'notification';
+  isAlert?: boolean;
   onStart?: () => void;
   onEnd?: () => void;
   started: boolean;
@@ -551,6 +552,7 @@ let webFallbackTimer: number | null = null;
 interface NativeSpeechEntry {
   channel: 'assistant' | 'notification';
   snippet: string;
+  isAlert?: boolean;
   onStart?: () => void;
   onEnd?: () => void;
   started: boolean;
@@ -558,6 +560,20 @@ interface NativeSpeechEntry {
 }
 const nativeSpeechCallbacks = new Map<string, NativeSpeechEntry>();
 let nativeTtsListenerAttached = false;
+
+function syncAlertTtsState(): void {
+  const hasWebAlert =
+    Boolean(activeWebTask?.isAlert) || pendingWebSpeechQueue.some((t) => Boolean(t.isAlert));
+  let hasNativeAlert = false;
+  nativeSpeechCallbacks.forEach((entry) => {
+    if (entry.isAlert) hasNativeAlert = true;
+  });
+  if (hasWebAlert || hasNativeAlert) {
+    audioTaskManager.beginAlertTts();
+  } else {
+    audioTaskManager.endAlertTts();
+  }
+}
 
 export function initNativeTtsStateListener(): void {
   if (nativeTtsListenerAttached || !isNativeAndroid()) return;
@@ -568,7 +584,14 @@ export function initNativeTtsStateListener(): void {
   void bridge
     .addListener(
       'nativeTtsState',
-      (data: { speaking?: boolean; channel?: string; token?: string; text?: string }) => {
+      (data: {
+        speaking?: boolean;
+        channel?: string;
+        token?: string;
+        text?: string;
+        failed?: boolean;
+        error?: string;
+      }) => {
         const speaking = Boolean(data?.speaking);
         const channel: 'assistant' | 'notification' =
           data?.channel === 'notification' ? 'notification' : 'assistant';
@@ -605,7 +628,54 @@ export function initNativeTtsStateListener(): void {
             entry.onStart?.();
           }
         } else {
-          updateRuntimeState({ isSpeaking: false });
+          const entry = token ? nativeSpeechCallbacks.get(token) : undefined;
+          if (entry) {
+            nativeSpeechCallbacks.delete(token);
+            if (entry.watchdogId !== null && typeof window !== 'undefined') {
+              window.clearTimeout(entry.watchdogId);
+            }
+          }
+          syncAlertTtsState();
+
+          if (data?.failed) {
+            const errMsg =
+              data.error ||
+              'Thiết bị chưa bật hoặc thiếu gói giọng nói tiếng Việt (Text-to-Speech).';
+            if (
+              entry &&
+              entry.snippet &&
+              typeof navigator !== 'undefined' &&
+              navigator.onLine &&
+              getGlobalAssistantVolume() > 0
+            ) {
+              const runIdSnapshot = activeSpeechRunId;
+              void playChunkedOnlineAudioTts(entry.snippet, {
+                volume: Math.min(1, Math.max(0, getGlobalAssistantVolume() / 100)),
+                rate: globalSpeechRate,
+                channel: entry.channel,
+                runId: runIdSnapshot,
+                directGoogleTranslate: true,
+                onStart: () => {
+                  if (!entry.started) {
+                    entry.started = true;
+                    entry.onStart?.();
+                  }
+                },
+              }).then((playedOnline) => {
+                if (!playedOnline && runIdSnapshot === activeSpeechRunId) {
+                  updateRuntimeState({ isSpeaking: false, lastError: errMsg });
+                  audioTaskManager.reportError(errMsg);
+                }
+                entry.onEnd?.();
+              });
+              return;
+            }
+            updateRuntimeState({ isSpeaking: false, lastError: errMsg });
+            audioTaskManager.reportError(errMsg);
+          } else {
+            updateRuntimeState({ isSpeaking: false });
+          }
+
           const endingChannel = activeSpeechChannel || channel;
           activeSpeechChannel = null;
           if (endingChannel === 'notification') {
@@ -619,14 +689,7 @@ export function initNativeTtsStateListener(): void {
             activeNativeBubbleSessionId = null;
             nativeUpdateFloatingBubbleState('idle', '', sid);
           }
-          const entry = token ? nativeSpeechCallbacks.get(token) : undefined;
-          if (entry) {
-            nativeSpeechCallbacks.delete(token);
-            if (entry.watchdogId !== null && typeof window !== 'undefined') {
-              window.clearTimeout(entry.watchdogId);
-            }
-            entry.onEnd?.();
-          }
+          entry?.onEnd?.();
         }
       }
     )
@@ -649,6 +712,21 @@ function clearPendingNativeSpeechEntries(): void {
     }
   });
   nativeSpeechCallbacks.clear();
+  syncAlertTtsState();
+}
+
+function stopActiveAudioElementSafely(): void {
+  if (activeAudioEl) {
+    try {
+      activeAudioEl.onended = null;
+      activeAudioEl.onerror = null;
+      activeAudioEl.pause();
+      activeAudioEl.currentTime = 0;
+    } catch {
+      // Ignore
+    }
+    activeAudioEl = null;
+  }
 }
 
 function clearJsWebSpeechAndCallbacksOnly(): void {
@@ -664,19 +742,13 @@ function clearJsWebSpeechAndCallbacksOnly(): void {
       // Ignore
     }
   }
-  if (activeAudioEl) {
-    try {
-      activeAudioEl.pause();
-      activeAudioEl.currentTime = 0;
-    } catch {
-      // Ignore
-    }
-    activeAudioEl = null;
-  }
+  stopActiveAudioElementSafely();
+  syncAlertTtsState();
 }
 
 export function stopAllSpeech(): void {
   clearJsWebSpeechAndCallbacksOnly();
+  audioTaskManager.endAlertTts();
   if (isNativeAndroid()) {
     void nativeStopNativeSpeech();
   }
@@ -684,6 +756,10 @@ export function stopAllSpeech(): void {
 }
 
 export function stopAssistantSpeechOnly(): void {
+  if (audioTaskManager.isAlertSpeaking()) {
+    audioTaskManager.recordSpeechError(classifySpeechError({ alertProtected: true }));
+    return;
+  }
   clearJsWebSpeechAndCallbacksOnly();
   if (isNativeAndroid()) {
     void nativeStopAssistantSpeechOnly();
@@ -711,17 +787,151 @@ audioTaskManager.registerStopNotificationTtsHook(() => {
   void nativeStopNotificationSpeechOnly();
 });
 
+async function playChunkedOnlineAudioTts(
+  text: string,
+  opts: {
+    volume: number;
+    rate: number;
+    channel: 'assistant' | 'notification';
+    runId: number;
+    directGoogleTranslate?: boolean;
+    onStart?: () => void;
+  }
+): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const chunks = splitTextIntoSpeechChunks(text, 190);
+  if (chunks.length === 0) return false;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
+
+  let anyPlayed = false;
+  markJsTtsState(true, opts.channel, chunks[0]);
+  try {
+    for (let i = 0; i < chunks.length; i++) {
+      if (opts.runId !== activeSpeechRunId) break;
+      const chunk = chunks[i];
+      const url = opts.directGoogleTranslate
+        ? `https://translate.google.com/translate_tts?ie=UTF-8&tl=vi&client=tw-ob&q=${encodeURIComponent(chunk)}`
+        : `/api/tts?text=${encodeURIComponent(chunk)}&strict=1`;
+
+      let playableSrc = url;
+      if (!opts.directGoogleTranslate) {
+        const resp = await fetch(url);
+        if (!resp.ok || opts.runId !== activeSpeechRunId) {
+          break;
+        }
+        const blob = await resp.blob();
+        if (blob.size < 64 || opts.runId !== activeSpeechRunId) {
+          break;
+        }
+        playableSrc = URL.createObjectURL(blob);
+      }
+
+      const ok = await new Promise<boolean>((resolve) => {
+        if (opts.runId !== activeSpeechRunId) {
+          resolve(false);
+          return;
+        }
+        stopActiveAudioElementSafely();
+        const audio = new Audio(playableSrc);
+        audio.volume = Math.max(0, Math.min(1, opts.volume));
+        audio.playbackRate = Math.max(0.7, Math.min(1.5, opts.rate));
+        activeAudioEl = audio;
+        audio.onended = () => {
+          if (activeAudioEl === audio) activeAudioEl = null;
+          if (!opts.directGoogleTranslate && playableSrc.startsWith('blob:')) {
+            URL.revokeObjectURL(playableSrc);
+          }
+          resolve(true);
+        };
+        audio.onerror = () => {
+          if (activeAudioEl === audio) activeAudioEl = null;
+          if (!opts.directGoogleTranslate && playableSrc.startsWith('blob:')) {
+            URL.revokeObjectURL(playableSrc);
+          }
+          resolve(false);
+        };
+        audio
+          .play()
+          .then(() => {
+            if (!anyPlayed) {
+              anyPlayed = true;
+              opts.onStart?.();
+            }
+          })
+          .catch(() => {
+            if (activeAudioEl === audio) activeAudioEl = null;
+            if (!opts.directGoogleTranslate && playableSrc.startsWith('blob:')) {
+              URL.revokeObjectURL(playableSrc);
+            }
+            resolve(false);
+          });
+      });
+      if (!ok) break;
+    }
+  } finally {
+    if (opts.runId === activeSpeechRunId) {
+      markJsTtsState(false, opts.channel);
+    }
+  }
+  return anyPlayed;
+}
+
+function finishWebTaskAndAdvance(task: QueuedWebSpeechTask, runId: number): void {
+  if (runId !== activeSpeechRunId) return;
+  activeWebTask = null;
+  syncAlertTtsState();
+  if (pendingWebSpeechQueue.length === 0) {
+    markJsTtsState(false, task.channel);
+  }
+  task.onEnd?.();
+  pumpWebSpeechQueue(runId);
+}
+
+function fallbackRemainingWebTaskToAudio(task: QueuedWebSpeechTask, runId: number): void {
+  if (runId !== activeSpeechRunId || isNativeAndroid()) {
+    finishWebTaskAndAdvance(task, runId);
+    return;
+  }
+  const remaining = task.chunks.slice(task.chunkIndex).join(' ');
+  activeWebTask = null;
+  void playChunkedOnlineAudioTts(remaining || task.fullText, {
+    volume: task.volume,
+    rate: task.rate,
+    channel: task.channel,
+    runId,
+    onStart: () => {
+      if (!task.started) {
+        task.started = true;
+        task.onStart?.();
+      }
+    },
+  }).then((played) => {
+    if (runId !== activeSpeechRunId) return;
+    if (!played) {
+      updateRuntimeState({
+        isSpeaking: false,
+        lastError: 'Trình duyệt chưa hỗ trợ giọng đọc tiếng Việt hoặc đang ngoại tuyến.',
+      });
+    }
+    syncAlertTtsState();
+    task.onEnd?.();
+    pumpWebSpeechQueue(runId);
+  });
+}
+
 function pumpWebSpeechQueue(runId: number): void {
   if (runId !== activeSpeechRunId) return;
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  if (typeof window === 'undefined') return;
 
   if (!activeWebTask) {
     const nextTask = pendingWebSpeechQueue.shift() || null;
     if (!nextTask) {
+      syncAlertTtsState();
       markJsTtsState(false, activeSpeechChannel || 'assistant');
       return;
     }
     activeWebTask = nextTask;
+    syncAlertTtsState();
   }
 
   const task = activeWebTask;
@@ -729,8 +939,14 @@ function pumpWebSpeechQueue(runId: number): void {
   if (!chunkText) {
     const finished = task;
     activeWebTask = null;
+    syncAlertTtsState();
     finished.onEnd?.();
     pumpWebSpeechQueue(runId);
+    return;
+  }
+
+  if (!('speechSynthesis' in window)) {
+    fallbackRemainingWebTaskToAudio(task, runId);
     return;
   }
 
@@ -747,11 +963,11 @@ function pumpWebSpeechQueue(runId: number): void {
     }
 
     let didStart = false;
-    let delegatedToNative = false;
+    let handedOff = false;
     markJsTtsState(true, task.channel, chunkText);
 
     utterance.onstart = () => {
-      if (runId !== activeSpeechRunId) return;
+      if (runId !== activeSpeechRunId || handedOff) return;
       didStart = true;
       clearWebFallbackTimer();
       if (!task.started) {
@@ -762,27 +978,21 @@ function pumpWebSpeechQueue(runId: number): void {
     };
 
     utterance.onend = () => {
-      if (runId !== activeSpeechRunId) return;
+      if (runId !== activeSpeechRunId || handedOff) return;
       clearWebFallbackTimer();
-      if (delegatedToNative) return;
       task.chunkIndex++;
       if (task.chunkIndex < task.chunks.length) {
         pumpWebSpeechQueue(runId);
       } else {
-        activeWebTask = null;
-        if (pendingWebSpeechQueue.length === 0) {
-          markJsTtsState(false, task.channel);
-        }
-        task.onEnd?.();
-        pumpWebSpeechQueue(runId);
+        finishWebTaskAndAdvance(task, runId);
       }
     };
 
     utterance.onerror = () => {
-      if (runId !== activeSpeechRunId) return;
+      if (runId !== activeSpeechRunId || handedOff) return;
+      handedOff = true;
       clearWebFallbackTimer();
-      if (isNativeAndroid() && !delegatedToNative) {
-        delegatedToNative = true;
+      if (isNativeAndroid()) {
         const remaining = task.chunks.slice(task.chunkIndex).join(' ');
         activeWebTask = null;
         markJsTtsState(false, task.channel);
@@ -794,50 +1004,50 @@ function pumpWebSpeechQueue(runId: number): void {
         pumpWebSpeechQueue(runId);
         return;
       }
-      activeWebTask = null;
-      if (pendingWebSpeechQueue.length === 0) {
-        markJsTtsState(false, task.channel);
-      }
-      task.onEnd?.();
-      pumpWebSpeechQueue(runId);
+      fallbackRemainingWebTaskToAudio(task, runId);
     };
 
     window.speechSynthesis.speak(utterance);
 
-    if (isNativeAndroid() && task.chunkIndex === 0) {
-      clearWebFallbackTimer();
-      webFallbackTimer = window.setTimeout(() => {
-        if (
-          runId === activeSpeechRunId &&
-          !didStart &&
-          !window.speechSynthesis.speaking &&
-          !delegatedToNative
-        ) {
-          delegatedToNative = true;
-          const remaining = task.chunks.slice(task.chunkIndex).join(' ');
-          activeWebTask = null;
-          markJsTtsState(false, task.channel);
-          void nativeSpeakNativeTts(remaining || task.fullText, false, {
-            volume: Math.round(task.volume * 100),
-            speechRate: task.rate,
-          });
-          task.onEnd?.();
+    clearWebFallbackTimer();
+    const stallMs = isNativeAndroid() ? 480 : viVoice ? 3500 : 850;
+    webFallbackTimer = window.setTimeout(() => {
+      if (runId !== activeSpeechRunId || didStart || handedOff) return;
+      if (isNativeAndroid() && !window.speechSynthesis.speaking) {
+        handedOff = true;
+        const remaining = task.chunks.slice(task.chunkIndex).join(' ');
+        activeWebTask = null;
+        markJsTtsState(false, task.channel);
+        void nativeSpeakNativeTts(remaining || task.fullText, false, {
+          volume: Math.round(task.volume * 100),
+          speechRate: task.rate,
+        });
+        task.onEnd?.();
+      } else if (!isNativeAndroid() && !window.speechSynthesis.speaking) {
+        handedOff = true;
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore
         }
-      }, 480);
-    }
+        fallbackRemainingWebTaskToAudio(task, runId);
+      }
+    }, stallMs);
   } catch {
     if (runId !== activeSpeechRunId) return;
-    const remaining = task.chunks.slice(task.chunkIndex).join(' ');
-    activeWebTask = null;
-    markJsTtsState(false, task.channel);
     if (isNativeAndroid()) {
+      const remaining = task.chunks.slice(task.chunkIndex).join(' ');
+      activeWebTask = null;
+      markJsTtsState(false, task.channel);
       void nativeSpeakNativeTts(remaining || task.fullText, false, {
         volume: Math.round(task.volume * 100),
         speechRate: task.rate,
       });
+      task.onEnd?.();
+      pumpWebSpeechQueue(runId);
+    } else {
+      fallbackRemainingWebTaskToAudio(task, runId);
     }
-    task.onEnd?.();
-    pumpWebSpeechQueue(runId);
   }
 }
 
@@ -849,6 +1059,7 @@ export function speakVietnamese(
     rate?: number;
     enabled?: boolean;
     interrupt?: boolean;
+    isAlert?: boolean;
     channel?: 'assistant' | 'notification';
     onStart?: () => void;
     onEnd?: () => void;
@@ -858,6 +1069,7 @@ export function speakVietnamese(
   const cleanText = (text || '').trim();
   if (!cleanText) return;
   const channel: 'assistant' | 'notification' = options?.channel || 'assistant';
+  const isAlert = Boolean(options?.isAlert);
 
   const profile =
     VOICE_PERSONAS.find((p) => p.id === (options?.persona || globalTtsMeta.persona || 'gentle_girl')) ||
@@ -886,7 +1098,8 @@ export function speakVietnamese(
         : globalSpeechRate;
   const effectiveRate = Math.max(0.6, Math.min(1.8, Number((userRate * personaFactor).toFixed(2))));
 
-  const shouldInterrupt = options?.interrupt !== false;
+  const alertProtectedActive = audioTaskManager.isAlertSpeaking() && !isAlert;
+  const shouldInterrupt = !alertProtectedActive && options?.interrupt !== false;
   const canUseUnifiedNativeTts = isNativeAndroid() && Boolean(getBridge()?.speakNativeTts);
   if (shouldInterrupt) {
     if (canUseUnifiedNativeTts) {
@@ -933,6 +1146,7 @@ export function speakVietnamese(
             const entry = nativeSpeechCallbacks.get(token);
             if (entry) {
               nativeSpeechCallbacks.delete(token);
+              syncAlertTtsState();
               updateRuntimeState({ isSpeaking: false });
               if (entry.channel === 'notification') {
                 audioTaskManager.endNotificationSpeech(true);
@@ -948,11 +1162,13 @@ export function speakVietnamese(
     nativeSpeechCallbacks.set(token, {
       channel,
       snippet: cleanText,
+      isAlert,
       onStart: options?.onStart,
       onEnd: options?.onEnd,
       started: false,
       watchdogId,
     });
+    syncAlertTtsState();
 
     if (channel === 'assistant' && activeNativeBubbleSessionId) {
       nativeUpdateFloatingBubbleState(
@@ -978,6 +1194,7 @@ export function speakVietnamese(
           if (entry.watchdogId !== null && typeof window !== 'undefined') {
             window.clearTimeout(entry.watchdogId);
           }
+          syncAlertTtsState();
           if (entry.channel === 'notification') {
             audioTaskManager.endNotificationSpeech(true);
           } else {
@@ -991,7 +1208,7 @@ export function speakVietnamese(
     return;
   }
 
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+  if (typeof window === 'undefined') {
     options?.onStart?.();
     options?.onEnd?.();
     return;
@@ -1008,13 +1225,15 @@ export function speakVietnamese(
     pitch: profile.pitch,
     rate: effectiveRate,
     channel,
+    isAlert,
     onStart: options?.onStart,
     onEnd: options?.onEnd,
     started: false,
   });
+  syncAlertTtsState();
 
   if (!activeWebTask) {
-    if (shouldInterrupt) {
+    if (shouldInterrupt && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
       } catch {

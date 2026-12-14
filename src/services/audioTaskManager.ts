@@ -40,10 +40,291 @@ export interface QueuedNotificationSpeech {
   speakFn: () => void;
 }
 
+export type VoiceMicStage =
+  | 'IDLE'
+  | 'MIC_STARTED'
+  | 'MIC_LISTENING'
+  | 'MIC_AUDIO_RECEIVED'
+  | 'SPEECH_RECOGNIZED'
+  | 'ERROR';
+
+export type SpeechErrorCategory =
+  | 'RECOGNITION_SERVICE_UNAVAILABLE'
+  | 'PERMISSION_DENIED'
+  | 'AUDIO_ERROR'
+  | 'NO_MATCH'
+  | 'SPEECH_TIMEOUT'
+  | 'NETWORK_ERROR'
+  | 'RECOGNIZER_BUSY'
+  | 'CLIENT_ERROR'
+  | 'ALERT_TTS_PROTECTED';
+
+export interface ClassifiedSpeechError {
+  category: SpeechErrorCategory;
+  webError: string;
+  message: string;
+  androidCode?: number;
+}
+
+export interface FollowUpDecisionContext {
+  ttsCompleted: boolean;
+  isAlert: boolean;
+  isAlertTtsSpeaking: boolean;
+  musicPlaying: boolean;
+  isGoodbye: boolean;
+  userManuallyStoppedMic: boolean;
+  initiatedByVoice: boolean;
+  autoFollowUpRequested: boolean;
+  assistantEnabled: boolean;
+  micPaused: boolean;
+  isAssistantTabActive: boolean;
+  isAppForeground: boolean;
+  isDocumentHidden: boolean;
+  msSinceLastTtsCompleted: number;
+}
+
+export interface FollowUpDecisionResult {
+  shouldReopenMic: boolean;
+  skipTing: boolean;
+  cooldownRemainingMs: number;
+  reasonEvent: string;
+}
+
+export const VOICE_POST_TTS_ECHO_COOLDOWN_MS = 450;
+
+function normalizeSpeechCheckText(raw: string): string {
+  return (raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isGoodbyeTranscript(text: string): boolean {
+  const norm = normalizeSpeechCheckText(text);
+  if (!norm) return false;
+  return /\b(tam biet|bye|goodbye|nghi di|nghi nha|nghi nhe|thoi nhe|thoi nha|thoi khong can|khong can nua|cam on xong roi|xong roi nhe|xong roi nha|tat mic|tat micro|ngung nghe|dung nghe|khong noi nua|het roi cam on|chao nhe|chao nha|ngu ngon)\b/.test(
+    norm
+  );
+}
+
+export function classifySpeechError(input: {
+  androidCode?: number;
+  webError?: string;
+  unavailable?: boolean;
+  alertProtected?: boolean;
+  message?: string;
+}): ClassifiedSpeechError {
+  if (input.alertProtected) {
+    return {
+      category: 'ALERT_TTS_PROTECTED',
+      webError: 'alert-protected',
+      message: input.message || 'Đang ưu tiên phát cảnh báo khẩn cấp, không ngắt giọng đọc.',
+      androidCode: input.androidCode,
+    };
+  }
+  if (input.unavailable || input.webError === 'unavailable') {
+    return {
+      category: 'RECOGNITION_SERVICE_UNAVAILABLE',
+      webError: 'unavailable',
+      message:
+        input.message ||
+        'Thiết bị chưa cài hoặc chưa bật dịch vụ nhận diện giọng nói Google/Hệ thống.',
+      androidCode: input.androidCode,
+    };
+  }
+  if (
+    input.androidCode === 9 ||
+    input.webError === 'not-allowed' ||
+    input.webError === 'service-not-allowed'
+  ) {
+    return {
+      category: 'PERMISSION_DENIED',
+      webError: 'not-allowed',
+      message: input.message || 'Ứng dụng chưa được cấp quyền sử dụng Micro.',
+      androidCode: input.androidCode,
+    };
+  }
+  if (input.androidCode === 3 || input.webError === 'audio-capture') {
+    return {
+      category: 'AUDIO_ERROR',
+      webError: 'audio-capture',
+      message: input.message || 'Lỗi phần cứng thu âm Micro hoặc kênh audio đang bị chiếm.',
+      androidCode: input.androidCode,
+    };
+  }
+  if (input.androidCode === 7 || input.webError === 'no-speech') {
+    return {
+      category: 'NO_MATCH',
+      webError: 'no-speech',
+      message: input.message || 'Không nghe rõ câu nói nào, anh hãy thử nói lại nhé.',
+      androidCode: input.androidCode,
+    };
+  }
+  if (input.androidCode === 6 || input.webError === 'speech-timeout') {
+    return {
+      category: 'SPEECH_TIMEOUT',
+      webError: 'no-speech',
+      message: input.message || 'Quá thời gian chờ giọng nói.',
+      androidCode: input.androidCode,
+    };
+  }
+  if (
+    input.androidCode === 1 ||
+    input.androidCode === 2 ||
+    input.androidCode === 4 ||
+    input.androidCode === 10 ||
+    input.androidCode === 11 ||
+    input.webError === 'network'
+  ) {
+    return {
+      category: 'NETWORK_ERROR',
+      webError: 'network',
+      message: input.message || 'Lỗi mạng hoặc máy chủ nhận diện giọng nói.',
+      androidCode: input.androidCode,
+    };
+  }
+  if (input.androidCode === 8 || input.webError === 'recognizer-busy') {
+    return {
+      category: 'RECOGNIZER_BUSY',
+      webError: 'aborted',
+      message: input.message || 'Bộ nhận diện giọng nói đang bận xử lý phiên trước.',
+      androidCode: input.androidCode,
+    };
+  }
+  return {
+    category: 'CLIENT_ERROR',
+    webError: input.webError || 'aborted',
+    message: input.message || 'Không thể khởi tạo phiên nghe giọng nói lúc này.',
+    androidCode: input.androidCode,
+  };
+}
+
+export function decidePostTtsFollowUp(ctx: FollowUpDecisionContext): FollowUpDecisionResult {
+  if (!ctx.ttsCompleted) {
+    return {
+      shouldReopenMic: false,
+      skipTing: true,
+      cooldownRemainingMs: 0,
+      reasonEvent: 'TTS_NOT_COMPLETED',
+    };
+  }
+  if (ctx.isAlert) {
+    return {
+      shouldReopenMic: false,
+      skipTing: true,
+      cooldownRemainingMs: 0,
+      reasonEvent: 'ALERT_CONTEXT_NO_FOLLOWUP',
+    };
+  }
+  if (ctx.isAlertTtsSpeaking) {
+    return {
+      shouldReopenMic: false,
+      skipTing: true,
+      cooldownRemainingMs: 0,
+      reasonEvent: 'ALERT_TTS_PROTECTED',
+    };
+  }
+  if (ctx.musicPlaying) {
+    return {
+      shouldReopenMic: false,
+      skipTing: true,
+      cooldownRemainingMs: 0,
+      reasonEvent: 'MEDIA_PLAYING',
+    };
+  }
+  if (ctx.isGoodbye) {
+    return {
+      shouldReopenMic: false,
+      skipTing: true,
+      cooldownRemainingMs: 0,
+      reasonEvent: 'GOODBYE_INTENT',
+    };
+  }
+  if (ctx.userManuallyStoppedMic) {
+    return {
+      shouldReopenMic: false,
+      skipTing: true,
+      cooldownRemainingMs: 0,
+      reasonEvent: 'USER_MANUALLY_STOPPED_MIC',
+    };
+  }
+  if (!ctx.initiatedByVoice) {
+    return {
+      shouldReopenMic: false,
+      skipTing: true,
+      cooldownRemainingMs: 0,
+      reasonEvent: 'NOT_INITIATED_BY_VOICE',
+    };
+  }
+  if (!ctx.autoFollowUpRequested) {
+    return {
+      shouldReopenMic: false,
+      skipTing: true,
+      cooldownRemainingMs: 0,
+      reasonEvent: 'FOLLOWUP_NOT_REQUESTED',
+    };
+  }
+  if (!ctx.assistantEnabled) {
+    return {
+      shouldReopenMic: false,
+      skipTing: true,
+      cooldownRemainingMs: 0,
+      reasonEvent: 'ASSISTANT_DISABLED',
+    };
+  }
+  if (ctx.micPaused) {
+    return {
+      shouldReopenMic: false,
+      skipTing: true,
+      cooldownRemainingMs: 0,
+      reasonEvent: 'MIC_PAUSED',
+    };
+  }
+  if (!ctx.isAssistantTabActive) {
+    return {
+      shouldReopenMic: false,
+      skipTing: true,
+      cooldownRemainingMs: 0,
+      reasonEvent: 'TAB_INACTIVE',
+    };
+  }
+  if (!ctx.isAppForeground || ctx.isDocumentHidden) {
+    return {
+      shouldReopenMic: false,
+      skipTing: true,
+      cooldownRemainingMs: 0,
+      reasonEvent: 'APP_BACKGROUND',
+    };
+  }
+  const elapsed = Number.isFinite(ctx.msSinceLastTtsCompleted) ? ctx.msSinceLastTtsCompleted : 0;
+  if (elapsed < VOICE_POST_TTS_ECHO_COOLDOWN_MS) {
+    return {
+      shouldReopenMic: false,
+      skipTing: true,
+      cooldownRemainingMs: Math.max(1, Math.ceil(VOICE_POST_TTS_ECHO_COOLDOWN_MS - elapsed)),
+      reasonEvent: 'ECHO_COOLDOWN_ACTIVE',
+    };
+  }
+  return {
+    shouldReopenMic: true,
+    skipTing: true,
+    cooldownRemainingMs: 0,
+    reasonEvent: 'FOLLOWUP_REOPEN_OK',
+  };
+}
+
 export interface AudioTaskSnapshot {
   state: AudioTaskState;
   unifiedState: UnifiedAudioState;
   lastError: string | null;
+  lastSpeechError: ClassifiedSpeechError | null;
+  voiceMicStage: VoiceMicStage;
+  isAlertTtsSpeaking: boolean;
   savedMediaVolume: number; // 0..100 single source of truth (never mutated by ducking!)
   effectiveMediaVolume: number; // 0..100 actual player gain (may be ducked)
   isDucked: boolean;
@@ -90,8 +371,11 @@ class AudioTaskManager {
   private isListening = false;
   private isAssistantSpeaking = false;
   private isNotificationSpeaking = false;
+  private isAlertTtsSpeaking = false;
+  private voiceMicStage: VoiceMicStage = 'IDLE';
   private processingActive = false;
   private lastError: string | null = null;
+  private lastSpeechError: ClassifiedSpeechError | null = null;
   private lastListeningTingAtMs = 0;
   private notificationPaused = false;
   private inExternalApp = false;
@@ -108,6 +392,7 @@ class AudioTaskManager {
   private notificationQueue: QueuedNotificationSpeech[] = [];
   private recentNotifSignatures = new Map<string, number>();
 
+  private alertWaiters = new Set<() => void>();
   private listeners = new Set<(snap: AudioTaskSnapshot) => void>();
   private volumeListeners = new Set<(volume: number) => void>();
 
@@ -219,6 +504,28 @@ class AudioTaskManager {
     this.emit();
   }
 
+  setVoiceMicStage(stage: VoiceMicStage): void {
+    if (this.voiceMicStage === stage) return;
+    this.voiceMicStage = stage;
+    if (stage !== 'ERROR') {
+      this.lastSpeechError = null;
+    }
+    this.emit();
+  }
+
+  getVoiceMicStage(): VoiceMicStage {
+    return this.voiceMicStage;
+  }
+
+  recordSpeechError(err: ClassifiedSpeechError): void {
+    this.processingActive = false;
+    this.isListening = false;
+    this.voiceMicStage = 'ERROR';
+    this.lastSpeechError = err;
+    this.lastError = err.message;
+    this.emit();
+  }
+
   reportError(message: string): void {
     this.processingActive = false;
     this.isListening = false;
@@ -227,13 +534,71 @@ class AudioTaskManager {
   }
 
   clearError(): void {
-    if (!this.lastError) return;
+    if (!this.lastError && !this.lastSpeechError) return;
     this.lastError = null;
+    this.lastSpeechError = null;
+    if (this.voiceMicStage === 'ERROR') {
+      this.voiceMicStage = 'IDLE';
+    }
     this.emit();
   }
 
+  isAlertSpeaking(): boolean {
+    return this.isAlertTtsSpeaking;
+  }
+
+  beginAlertTts(): void {
+    this.isAlertTtsSpeaking = true;
+    this.emit();
+  }
+
+  endAlertTts(): void {
+    if (!this.isAlertTtsSpeaking && this.alertWaiters.size === 0) return;
+    this.isAlertTtsSpeaking = false;
+    const waiters = Array.from(this.alertWaiters);
+    this.alertWaiters.clear();
+    waiters.forEach((resolveWaiter) => {
+      try {
+        resolveWaiter();
+      } catch {
+        // Ignore waiter errors
+      }
+    });
+    this.emit();
+  }
+
+  waitUntilAlertTtsCompletes(maxWaitMs = 4500): Promise<'completed' | 'timeout'> {
+    if (!this.isAlertTtsSpeaking) {
+      return Promise.resolve('completed');
+    }
+    const clampedWait = Math.max(0, Math.min(4500, Math.round(maxWaitMs)));
+    return new Promise<'completed' | 'timeout'>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const done = (outcome: 'completed' | 'timeout') => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        this.alertWaiters.delete(onAlertDone);
+        resolve(outcome);
+      };
+      const onAlertDone = () => done('completed');
+      this.alertWaiters.add(onAlertDone);
+      timer = setTimeout(() => done('timeout'), clampedWait);
+    });
+  }
+
   canPlayListeningTing(reason = 'mic_activated'): boolean {
-    if (!reason || this.isAssistantSpeaking || this.isNotificationSpeaking || this.processingActive) {
+    if (
+      !reason ||
+      this.isAlertTtsSpeaking ||
+      this.isAssistantSpeaking ||
+      this.isNotificationSpeaking ||
+      this.processingActive
+    ) {
       return false;
     }
     const now = Date.now();
@@ -249,6 +614,9 @@ class AudioTaskManager {
       state: this.computeState(),
       unifiedState: this.computeUnifiedState(),
       lastError: this.lastError,
+      lastSpeechError: this.lastSpeechError,
+      voiceMicStage: this.voiceMicStage,
+      isAlertTtsSpeaking: this.isAlertTtsSpeaking,
       savedMediaVolume: this.savedMediaVolume,
       effectiveMediaVolume: this.getEffectiveMediaVolume(),
       isDucked: this.isDucked(),

@@ -12,7 +12,9 @@
         <item name="windowActionBar">false</item>
         <item name="windowNoTitle">true</item>
         <item name="android:background">@null</item>
-        <item name="android:statusBarColor">#0F172A</item>
+        <item name="android:statusBarColor">#EDE9FE</item>
+        <item name="android:navigationBarColor">#F0F9FF</item>
+        <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowOptOutEdgeToEdgeEnforcement" tools:targetApi="35">true</item>
     </style>
 
@@ -20,6 +22,7 @@
         <item name="android:background">#FFFFFF</item>
         <item name="windowSplashScreenBackground">#FFFFFF</item>
         <item name="android:statusBarColor">#FFFFFF</item>
+        <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowOptOutEdgeToEdgeEnforcement" tools:targetApi="35">true</item>
     </style>
 </resources>

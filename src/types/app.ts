@@ -1,10 +1,12 @@
 export type TabId =
   | 'overview'
   | 'orders'
-  | 'inventory'
   | 'customers'
+  | 'inventory'
   | 'assistant'
+  | 'web'
   | 'notifications'
+  | 'history'
   | 'settings';
 
 export type ThemeId = 'white' | 'cobalt' | 'sky' | 'liquid' | 'frosted';
@@ -132,6 +134,11 @@ export interface NotificationLogEntry {
   content: string;
   time: string;
   logLine: string;
+  timestampMs?: number;
+  packageName?: string;
+  sender?: string;
+  message?: string;
+  readAt?: string;
 }
 
 export interface AssistantPlaceCard {
@@ -349,7 +356,18 @@ export interface AppSettings {
   buttonVoicePromptsEnabled?: boolean;
   readOrderBackAfterSave?: boolean;
   autoOrderFromBankEnabled?: boolean;
+  proactiveNotifAssistantEnabled?: boolean;
+  proactiveNotifGroups?: {
+    bank_transfer: boolean;
+    deposit_debt: boolean;
+    customer_inquiry: boolean;
+    delivery_warranty: boolean;
+  };
+  proactiveQuietHoursEnabled?: boolean;
+  proactiveQuietStartHour?: number;
+  proactiveQuietEndHour?: number;
   stormAlertEnabled?: boolean;
+  historyRetentionMonths?: 1 | 2 | 3;
   apiSaverMode?: boolean;
   onlinePriorityMode?: 'prefer_online' | 'auto';
   preferredAiProvider?: string;

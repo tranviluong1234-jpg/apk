@@ -243,9 +243,9 @@ export const LockScreenPermissionsModal: React.FC<LockScreenPermissionsModalProp
     <div className="fixed inset-0 z-[65] bg-slate-950/55 backdrop-blur-md flex items-end sm:items-center justify-center p-3 sm:p-5">
       <div className="app-card max-w-lg w-full p-5 sm:p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto">
         <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <Icon3D name="shield" size={48} />
-            <div>
+          <div className="flex items-start gap-3 min-w-0 flex-1">
+            <Icon3D name="shield" size={48} className="shrink-0" />
+            <div className="min-w-0 flex-1">
               <h2 className="text-base font-extrabold">
                 Bật quyền Trợ lý &amp; Màn hình khóa
               </h2>
@@ -265,12 +265,12 @@ export const LockScreenPermissionsModal: React.FC<LockScreenPermissionsModalProp
 
         <div className="space-y-3">
           {/* Step 1 */}
-          <div className="app-card-muted p-3.5 flex items-center justify-between gap-3 border border-white/70">
-            <div className="min-w-0 space-y-0.5">
+          <div className="app-card-muted p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border border-white/70">
+            <div className="min-w-0 flex-1 space-y-0.5">
               <p className="text-xs font-extrabold">
                 Bước 1: Hiện trên màn hình khóa &amp; ứng dụng khác
               </p>
-              <p className="text-[11px] app-text-muted">
+              <p className="text-[11px] app-text-muted leading-relaxed">
                 Cho phép bong bóng &ldquo;Nghe đây anh Lương&rdquo; nổi lên khi gọi, vẫn ẩn đơn hàng &amp; tiền.
               </p>
             </div>
@@ -279,19 +279,19 @@ export const LockScreenPermissionsModal: React.FC<LockScreenPermissionsModalProp
               onClick={handleEnableStep1Overlay}
               className={`${
                 stepStatus.overlay ? 'btn-glass-secondary text-emerald-700 dark:text-emerald-300' : 'btn-glass-3d'
-              } min-h-[38px] px-3.5 text-xs font-extrabold shrink-0 cursor-pointer`}
+              } min-h-[38px] px-3.5 text-xs font-extrabold self-start sm:self-auto shrink-0 cursor-pointer whitespace-nowrap`}
             >
               {stepStatus.overlay ? 'Đã bật ✓' : 'Bật ngay'}
             </button>
           </div>
 
           {/* Step 2 */}
-          <div className="app-card-muted p-3.5 flex items-center justify-between gap-3 border border-white/70">
-            <div className="min-w-0 space-y-0.5">
+          <div className="app-card-muted p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border border-white/70">
+            <div className="min-w-0 flex-1 space-y-0.5">
               <p className="text-xs font-extrabold">
                 Bước 2: Chạy nền 24/7 &amp; Tắt tối ưu pin
               </p>
-              <p className="text-[11px] app-text-muted">
+              <p className="text-[11px] app-text-muted leading-relaxed">
                 Giữ Foreground Service nghe lệnh ổn định, không bị máy tắt ngầm khi khóa màn hình.
               </p>
             </div>
@@ -300,19 +300,19 @@ export const LockScreenPermissionsModal: React.FC<LockScreenPermissionsModalProp
               onClick={handleEnableStep2Background}
               className={`${
                 stepStatus.battery ? 'btn-glass-secondary text-emerald-700 dark:text-emerald-300' : 'btn-glass-3d'
-              } min-h-[38px] px-3.5 text-xs font-extrabold shrink-0 cursor-pointer`}
+              } min-h-[38px] px-3.5 text-xs font-extrabold self-start sm:self-auto shrink-0 cursor-pointer whitespace-nowrap`}
             >
               {stepStatus.battery ? 'Đã bật ✓' : 'Bật ngay'}
             </button>
           </div>
 
           {/* Step 3 */}
-          <div className="app-card-muted p-3.5 flex items-center justify-between gap-3 border border-white/70">
-            <div className="min-w-0 space-y-0.5">
+          <div className="app-card-muted p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border border-white/70">
+            <div className="min-w-0 flex-1 space-y-0.5">
               <p className="text-xs font-extrabold">
                 Bước 3: Mic luôn bật &amp; Lọc tiếng ồn dưới 40dB
               </p>
-              <p className="text-[11px] app-text-muted">
+              <p className="text-[11px] app-text-muted leading-relaxed">
                 Chỉ nhận đúng &ldquo;OK Trợ lý&rdquo; / &ldquo;Hey Vĩ Lương&rdquo;, chặn tiếng TV xung quanh.
               </p>
             </div>
@@ -321,19 +321,19 @@ export const LockScreenPermissionsModal: React.FC<LockScreenPermissionsModalProp
               onClick={handleEnableStep3Mic}
               className={`${
                 stepStatus.mic ? 'btn-glass-secondary text-emerald-700 dark:text-emerald-300' : 'btn-glass-3d'
-              } min-h-[38px] px-3.5 text-xs font-extrabold shrink-0 cursor-pointer`}
+              } min-h-[38px] px-3.5 text-xs font-extrabold self-start sm:self-auto shrink-0 cursor-pointer whitespace-nowrap`}
             >
               {stepStatus.mic ? 'Đã bật ✓' : 'Bật ngay'}
             </button>
           </div>
 
           {/* Step 4 */}
-          <div className="app-card-muted p-3.5 flex items-center justify-between gap-3 border border-white/70">
-            <div className="min-w-0 space-y-0.5">
+          <div className="app-card-muted p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border border-white/70">
+            <div className="min-w-0 flex-1 space-y-0.5">
               <p className="text-xs font-extrabold">
                 Bước 4: Đặt làm Trợ lý kỹ thuật số mặc định
               </p>
-              <p className="text-[11px] app-text-muted">
+              <p className="text-[11px] app-text-muted leading-relaxed">
                 Cho phép gọi Vĩ Lương bằng cử chỉ vuốt góc / giữ nút nguồn ngay cả khi khóa màn hình (do anh chọn).
               </p>
             </div>
@@ -342,7 +342,7 @@ export const LockScreenPermissionsModal: React.FC<LockScreenPermissionsModalProp
               onClick={handleEnableStep4DefaultAssistant}
               className={`${
                 stepStatus.defaultAssistant ? 'btn-glass-secondary text-emerald-700 dark:text-emerald-300' : 'btn-glass-3d'
-              } min-h-[38px] px-3.5 text-xs font-extrabold shrink-0 cursor-pointer`}
+              } min-h-[38px] px-3.5 text-xs font-extrabold self-start sm:self-auto shrink-0 cursor-pointer whitespace-nowrap`}
             >
               {stepStatus.defaultAssistant ? 'Mặc định ✓' : 'Chọn ngay'}
             </button>

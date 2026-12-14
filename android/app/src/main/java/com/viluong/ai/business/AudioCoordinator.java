@@ -44,6 +44,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class AudioCoordinator implements TextToSpeech.OnInitListener {
     private static final String TAG = "AudioCoordinator";
+    private static final String DIAG_TAG = "ViLuongMicDiag";
     private static final long POST_TTS_ECHO_COOLDOWN_MS = 400L;
     private static final long JS_TTS_WATCHDOG_MS = 28000L;
 
@@ -71,6 +72,7 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
     public interface CommandSpeechCallback {
         void onReady();
         default void onBeginningOfSpeech() {}
+        default void onAudioReceived() {}
         default void onRmsChanged(float rmsdB) {}
         void onPartial(String text);
         void onResult(String text);
@@ -162,10 +164,14 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
     private volatile boolean mediaPlayingBusy = false;
     private volatile String lastTtsError = "";
     private volatile int ttsInitRetryCount = 0;
+    private final List<String> triedTtsEngines = new ArrayList<>();
+    private volatile String currentTtsEnginePackage = "";
+    private volatile boolean preferDefaultRecognizerFallback = false;
 
     private AudioCoordinator(Context context) {
         this.appContext = context.getApplicationContext();
         refreshTtsConfigFromPrefs();
+        mainHandler.post(this::ensureTtsInitializedOnMain);
     }
 
     public static AudioCoordinator getInstance(Context context) {
@@ -267,7 +273,15 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
 
     public void setAppInForeground(boolean foreground) {
         this.appInForeground = foreground;
-        if (!foreground) {
+        if (foreground) {
+            lastWakeNoMatchAtMs = 0L;
+            consecutiveWakeNoMatchCount = 0;
+            if (!FloatingBubbleService.isSessionActive() && !commandMicBusy) {
+                wakeListenerPaused = !AiForegroundService.wakeWordMasterEnabled;
+                AiForegroundService.setWakeListenerPaused(false);
+            }
+            mainHandler.post(this::ensureTtsInitializedOnMain);
+        } else {
             // Stop foreground WebView command mic cleanly when backgrounded,
             // but NEVER interrupt an active FloatingBubbleService background command session or NotificationReaderService.
             if (!commandOwnedByBackgroundBubble) {
@@ -339,15 +353,18 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         if (lastWakeNoMatchAtMs <= 0L || consecutiveWakeNoMatchCount <= 0) {
             return 0L;
         }
-        long cooldownMs;
-        if (consecutiveWakeNoMatchCount >= 4) {
-            cooldownMs = 35000L;
-        } else if (consecutiveWakeNoMatchCount >= 2) {
-            cooldownMs = 20000L;
-        } else {
-            cooldownMs = 12000L;
-        }
         long elapsed = nowMs - lastWakeNoMatchAtMs;
+        if (elapsed > 20000L) {
+            return 0L;
+        }
+        long cooldownMs;
+        if (consecutiveWakeNoMatchCount >= 5) {
+            cooldownMs = 2800L;
+        } else if (consecutiveWakeNoMatchCount >= 2) {
+            cooldownMs = 1400L;
+        } else {
+            cooldownMs = 600L;
+        }
         return Math.max(0L, cooldownMs - elapsed);
     }
 
@@ -437,6 +454,11 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         ttsInitializing = true;
         ttsReady = false;
         ttsListenerRegistered = false;
+        String chosenEngine = preferredEnginePackage != null ? preferredEnginePackage.trim() : "";
+        currentTtsEnginePackage = chosenEngine;
+        if (!chosenEngine.isEmpty() && !triedTtsEngines.contains(chosenEngine)) {
+            triedTtsEngines.add(chosenEngine);
+        }
         try {
             if (sharedTts != null) {
                 try {
@@ -446,23 +468,24 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                 }
                 sharedTts = null;
             }
-            if (preferredEnginePackage != null && !preferredEnginePackage.trim().isEmpty()) {
-                sharedTts = new TextToSpeech(appContext, this, preferredEnginePackage.trim());
+            if (!chosenEngine.isEmpty()) {
+                sharedTts = new TextToSpeech(appContext, this, chosenEngine);
             } else {
                 sharedTts = new TextToSpeech(appContext, this);
             }
             ttsInitWatchdogRunnable = () -> {
                 if (!ttsInitializing || ttsReady) return;
                 ttsInitializing = false;
-                if (ttsInitRetryCount < 1) {
+                String nextEngine = pickNextCandidateTtsEngineOnMain(sharedTts);
+                if (nextEngine != null && ttsInitRetryCount < 3) {
                     ttsInitRetryCount++;
-                    Log.w(TAG, "TTS init timeout, retrying with com.google.android.tts engine");
-                    initTtsInternalOnMain("com.google.android.tts");
+                    Log.w(TAG, "TTS init timeout, retrying with engine: " + nextEngine);
+                    initTtsInternalOnMain(nextEngine);
                 } else {
                     lastTtsError = "Bộ đọc giọng nói Android không phản hồi đúng hạn.";
                     Log.e(TAG, "TTS init watchdog expired permanently");
-                    flushCallbacksForClearedQueue(assistantQueue, TtsChannel.ASSISTANT);
-                    flushCallbacksForClearedQueue(notificationQueue, TtsChannel.NOTIFICATION);
+                    flushCallbacksWithFailure(assistantQueue, TtsChannel.ASSISTANT, lastTtsError);
+                    flushCallbacksWithFailure(notificationQueue, TtsChannel.NOTIFICATION, lastTtsError);
                     abandonAudioFocus();
                     releaseSpeechWakeLock();
                 }
@@ -474,9 +497,31 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             ttsReady = false;
             lastTtsError = "Không khởi tạo được TextToSpeech trên thiết bị.";
             Log.e(TAG, "Failed to create TextToSpeech", e);
-            flushCallbacksForClearedQueue(assistantQueue, TtsChannel.ASSISTANT);
-            flushCallbacksForClearedQueue(notificationQueue, TtsChannel.NOTIFICATION);
+            flushCallbacksWithFailure(assistantQueue, TtsChannel.ASSISTANT, lastTtsError);
+            flushCallbacksWithFailure(notificationQueue, TtsChannel.NOTIFICATION, lastTtsError);
         }
+    }
+
+    private String pickNextCandidateTtsEngineOnMain(TextToSpeech engineRef) {
+        if (!triedTtsEngines.contains("com.google.android.tts")) {
+            return "com.google.android.tts";
+        }
+        if (engineRef != null) {
+            try {
+                List<TextToSpeech.EngineInfo> engines = engineRef.getEngines();
+                if (engines != null) {
+                    for (TextToSpeech.EngineInfo info : engines) {
+                        if (info == null || info.name == null || info.name.trim().isEmpty()) continue;
+                        String pkg = info.name.trim();
+                        if (!triedTtsEngines.contains(pkg)) {
+                            return pkg;
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
     }
 
     @Override
@@ -485,42 +530,45 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             clearTtsInitWatchdogOnMain();
             ttsInitializing = false;
             if (status == TextToSpeech.SUCCESS && sharedTts != null) {
+                try {
+                    String def = currentTtsEnginePackage.isEmpty() ? sharedTts.getDefaultEngine() : currentTtsEnginePackage;
+                    if (def != null && !def.trim().isEmpty() && !triedTtsEngines.contains(def.trim())) {
+                        triedTtsEngines.add(def.trim());
+                    }
+                } catch (Exception ignored) {
+                }
+
                 int res = sharedTts.setLanguage(new Locale("vi", "VN"));
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
                     res = sharedTts.setLanguage(new Locale("vi"));
                 }
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    // Try Google TTS explicitly once if OEM default TTS lacks Vietnamese support
-                    if (ttsInitRetryCount < 1) {
-                        String curEngine = "";
-                        try {
-                            curEngine = sharedTts.getDefaultEngine();
-                        } catch (Exception ignored) {
-                        }
-                        if (!"com.google.android.tts".equals(curEngine)) {
-                            ttsInitRetryCount++;
-                            initTtsInternalOnMain("com.google.android.tts");
-                            return;
-                        }
+                    String nextEngine = pickNextCandidateTtsEngineOnMain(sharedTts);
+                    if (nextEngine != null && ttsInitRetryCount < 3) {
+                        ttsInitRetryCount++;
+                        initTtsInternalOnMain(nextEngine);
+                        return;
                     }
                     sharedTts.setLanguage(Locale.getDefault());
                 }
                 ttsReady = true;
                 ttsInitRetryCount = 0;
+                triedTtsEngines.clear();
                 lastTtsError = "";
                 registerTtsListenerOnceOnMain(sharedTts);
                 configureTtsEngineOnMain(sharedTts, TtsChannel.ASSISTANT);
                 scheduleDrainSpeechQueue();
             } else {
-                if (ttsInitRetryCount < 1) {
+                String nextEngine = pickNextCandidateTtsEngineOnMain(sharedTts);
+                if (nextEngine != null && ttsInitRetryCount < 3) {
                     ttsInitRetryCount++;
-                    initTtsInternalOnMain("com.google.android.tts");
+                    initTtsInternalOnMain(nextEngine);
                     return;
                 }
                 ttsReady = false;
                 lastTtsError = "Thiết bị chưa bật hoặc thiếu gói giọng nói Text-to-Speech (mã " + status + ").";
-                flushCallbacksForClearedQueue(assistantQueue, TtsChannel.ASSISTANT);
-                flushCallbacksForClearedQueue(notificationQueue, TtsChannel.NOTIFICATION);
+                flushCallbacksWithFailure(assistantQueue, TtsChannel.ASSISTANT, lastTtsError);
+                flushCallbacksWithFailure(notificationQueue, TtsChannel.NOTIFICATION, lastTtsError);
                 abandonAudioFocus();
                 releaseSpeechWakeLock();
             }
@@ -739,7 +787,12 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
 
             @Override
             public void onStop(String utteranceId, boolean interrupted) {
-                // Handled explicitly when stopping intentionally
+                mainHandler.post(() -> {
+                    if (utteranceId != null && utteranceId.equals(activeUtteranceId)) {
+                        Log.w(TAG, "TTS onStop interrupted=" + interrupted + " utt=" + utteranceId);
+                        finishActiveUtteranceOnMain();
+                    }
+                });
             }
         });
     }
@@ -863,6 +916,28 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             }
         }
         lastTtsEndedAtMs = System.currentTimeMillis();
+    }
+
+    private void flushCallbacksWithFailure(Queue<SpeechItem> queue, TtsChannel channel, String errorMsg) {
+        SpeechItem item;
+        while ((item = queue.poll()) != null) {
+            if (item.onFinished != null) {
+                try {
+                    item.onFinished.run();
+                } catch (Exception ignored) {
+                }
+            }
+            if (item.isGroupEnd && item.groupToken != null && channel != null) {
+                ViLuongBridgePlugin.emitNativeTtsState(
+                    false,
+                    channel.name().toLowerCase(Locale.ROOT),
+                    item.groupToken,
+                    "",
+                    true,
+                    errorMsg
+                );
+            }
+        }
     }
 
     private void flushCallbacksForClearedQueue(Queue<SpeechItem> queue, TtsChannel channel) {
@@ -1180,11 +1255,16 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                     }
                 }
                 if (item.isGroupEnd && item.groupToken != null) {
+                    String errMsg = !lastTtsError.isEmpty()
+                        ? lastTtsError
+                        : "Không phát được giọng nói qua Text-to-Speech Android.";
                     ViLuongBridgePlugin.emitNativeTtsState(
                         false,
                         item.channel.name().toLowerCase(Locale.ROOT),
                         item.groupToken,
-                        ""
+                        "",
+                        true,
+                        errMsg
                     );
                 }
                 if (item.channel == TtsChannel.ASSISTANT) {
@@ -1233,7 +1313,7 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 if (activeAudioFocusRequest == null) {
                     AudioAttributes attrs = new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build();
                     activeAudioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
@@ -1302,27 +1382,68 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         startCommandRecognitionInternal(callback, true);
     }
 
+    private void logMicStep(long sessionId, int step, String stage, String detail) {
+        Log.i(
+            DIAG_TAG,
+            "[VL_MIC_DIAG] ts=" + System.currentTimeMillis()
+                + " sid=" + sessionId
+                + " step=" + step + "/12"
+                + " stage=" + stage
+                + (detail != null && !detail.isEmpty() ? " " + detail : "")
+        );
+    }
+
+    public void onMainActivityDestroy() {
+        mainHandler.post(() -> {
+            if (!commandOwnedByBackgroundBubble) {
+                long prevSid = commandSessionCounter.get();
+                commandSessionCounter.incrementAndGet();
+                boolean hadCommand = commandMicBusy || micMode == MicMode.COMMAND_LISTENING;
+                commandMicBusy = false;
+                if (hadCommand) {
+                    destroyActiveRecognizerOnMain();
+                    micMode = MicMode.IDLE;
+                    abandonAudioFocus();
+                    logMicStep(prevSid, 12, "activity_destroy_cleanup", "recognizer destroyed on UI thread");
+                }
+            }
+        });
+    }
+
     private void startCommandRecognitionInternal(CommandSpeechCallback callback, boolean ownedByBackgroundBubble) {
         mainHandler.post(() -> {
-            if (appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            logMicStep(0L, 1, "start_requested", "ownedByBgBubble=" + ownedByBackgroundBubble);
+
+            boolean hasPerm = appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+            logMicStep(0L, 2, "permission_check", "RECORD_AUDIO=" + hasPerm);
+            if (!hasPerm) {
                 if (callback != null) callback.onError(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS);
                 return;
             }
-            if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-                if (callback != null) callback.onError(SpeechRecognizer.ERROR_CLIENT);
-                return;
-            }
 
-            // User actively pressed Mic or triggered wake session:
-            // Stop wake recognizer cleanly and pause notification TTS (barge-in), preserving unread queue.
+            // Stop active native & JS TTS and abandon AudioFocus cleanly BEFORE checking/opening SpeechRecognizer
             cancelWakeTimeoutOnMain();
             wakeSessionCounter.incrementAndGet();
+            lastWakeNoMatchAtMs = 0L;
+            consecutiveWakeNoMatchCount = 0;
+            if (jsTtsWatchdogRunnable != null) {
+                mainHandler.removeCallbacks(jsTtsWatchdogRunnable);
+                jsTtsWatchdogRunnable = null;
+            }
+            jsTtsSpeaking = false;
             if (nativeTtsSpeaking) {
                 stopCurrentUtteranceOnlyOnMain();
             }
+            abandonAudioFocus();
+            logMicStep(0L, 3, "tts_stopped_and_focus_abandoned", "nativeSpeaking=" + nativeTtsSpeaking);
 
-            // Duck background music/video in other apps while assistant listens
-            requestSpeechAudioFocus();
+            boolean recAvailable = SpeechRecognizer.isRecognitionAvailable(appContext);
+            logMicStep(0L, 4, "recognition_available_check", "available=" + recAvailable);
+            if (!recAvailable) {
+                if (callback != null) callback.onError(SpeechRecognizer.ERROR_CLIENT);
+                scheduleDrainSpeechQueue();
+                return;
+            }
 
             commandMicBusy = true;
             commandOwnedByBackgroundBubble = ownedByBackgroundBubble;
@@ -1333,8 +1454,10 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
 
             try {
                 activeRecognizer = createPlatformSpeechRecognizerOnMain();
+                logMicStep(sessionId, 5, "recognizer_created", "fallback=" + preferDefaultRecognizerFallback);
                 activeRecognizer.setRecognitionListener(new RecognitionListener() {
                     private boolean terminated = false;
+                    private boolean audioReceivedEmitted = false;
 
                     private boolean isStale() {
                         return terminated || commandSessionCounter.get() != sessionId;
@@ -1342,21 +1465,40 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
 
                     @Override
                     public void onReadyForSpeech(Bundle params) {
-                        if (!isStale() && callback != null) {
+                        if (isStale()) return;
+                        logMicStep(sessionId, 7, "onReadyForSpeech", "");
+                        if (callback != null) {
                             callback.onReady();
                         }
                     }
 
                     @Override
                     public void onBeginningOfSpeech() {
-                        if (!isStale() && callback != null) {
+                        if (isStale()) return;
+                        logMicStep(sessionId, 8, "onBeginningOfSpeech", "");
+                        if (!audioReceivedEmitted) {
+                            audioReceivedEmitted = true;
+                            logMicStep(sessionId, 9, "audio_received", "source=beginning_of_speech");
+                            if (callback != null) {
+                                callback.onAudioReceived();
+                            }
+                        }
+                        if (callback != null) {
                             callback.onBeginningOfSpeech();
                         }
                     }
 
                     @Override
                     public void onRmsChanged(float rmsdB) {
-                        if (!isStale() && callback != null) {
+                        if (isStale()) return;
+                        if (!audioReceivedEmitted) {
+                            audioReceivedEmitted = true;
+                            logMicStep(sessionId, 9, "audio_received", "source=rms rms=" + rmsdB);
+                            if (callback != null) {
+                                callback.onAudioReceived();
+                            }
+                        }
+                        if (callback != null) {
                             callback.onRmsChanged(rmsdB);
                         }
                     }
@@ -1371,6 +1513,12 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                     public void onError(int error) {
                         if (isStale()) return;
                         terminated = true;
+                        logMicStep(sessionId, 12, "onError", "code=" + error);
+                        if (error == SpeechRecognizer.ERROR_CLIENT
+                            || error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED
+                            || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                            preferDefaultRecognizerFallback = !preferDefaultRecognizerFallback;
+                        }
                         destroyActiveRecognizerOnMain();
                         commandMicBusy = false;
                         commandOwnedByBackgroundBubble = false;
@@ -1396,6 +1544,7 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                             ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             : null;
                         String text = (matches != null && !matches.isEmpty()) ? matches.get(0) : "";
+                        logMicStep(sessionId, 11, "onResults", "len=" + text.length());
                         if (callback != null) {
                             callback.onResult(text);
                             callback.onEnded();
@@ -1413,7 +1562,11 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                             ? partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             : null;
                         if (matches != null && !matches.isEmpty()) {
-                            callback.onPartial(matches.get(0));
+                            String partial = matches.get(0);
+                            if (partial != null && !partial.trim().isEmpty()) {
+                                logMicStep(sessionId, 10, "onPartialResults", "len=" + partial.trim().length());
+                                callback.onPartial(partial);
+                            }
                         }
                     }
 
@@ -1425,12 +1578,16 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                 recIntent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.getPackageName());
                 recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
                 recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "vi-VN");
+                recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "vi-VN");
                 recIntent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
                 recIntent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
                 recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3200L);
                 recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2600L);
                 activeRecognizer.startListening(recIntent);
+                logMicStep(sessionId, 6, "start_listening_called", "lang=vi-VN partial=true");
             } catch (Exception e) {
+                logMicStep(sessionId, 12, "start_listening_exception", e.getMessage() != null ? e.getMessage() : "exception");
+                preferDefaultRecognizerFallback = !preferDefaultRecognizerFallback;
                 destroyActiveRecognizerOnMain();
                 commandMicBusy = false;
                 commandOwnedByBackgroundBubble = false;
@@ -1457,6 +1614,7 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             if (onlyIfBackgroundBubble && !commandOwnedByBackgroundBubble) {
                 return;
             }
+            long prevSid = commandSessionCounter.get();
             commandSessionCounter.incrementAndGet();
             boolean wasCommand = commandMicBusy || micMode == MicMode.COMMAND_LISTENING;
             commandMicBusy = false;
@@ -1466,6 +1624,7 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                 micMode = MicMode.IDLE;
             }
             if (wasCommand) {
+                logMicStep(prevSid, 12, "stopped_cleanup", "onlyBg=" + onlyIfBackgroundBubble);
                 if (!nativeTtsSpeaking && assistantQueue.isEmpty() && notificationQueue.isEmpty()) {
                     abandonAudioFocus();
                 }
@@ -1717,7 +1876,8 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
 
     /**
      * Resolves an external system RecognitionService component so this app NEVER binds
-     * to its own ViLuongRecognitionService when selected as the Android Default Assistant.
+     * to its own ViLuongRecognitionService when selected as the Android Default Assistant,
+     * while supporting OEM ROM fallback rotation if a preferred package fails to bind.
      */
     private SpeechRecognizer createPlatformSpeechRecognizerOnMain() {
         try {
@@ -1727,7 +1887,9 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                 0
             );
             String myPkg = appContext.getPackageName();
-            ComponentName googleFallback = null;
+            ComponentName gsa = null;
+            ComponentName aiai = null;
+            ComponentName googleTts = null;
             ComponentName firstExternal = null;
 
             if (services != null) {
@@ -1742,15 +1904,35 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                     if (firstExternal == null) {
                         firstExternal = candidate;
                     }
-                    if ("com.google.android.tts".equals(pkg)
-                        || "com.google.android.googlequicksearchbox".equals(pkg)
-                        || "com.google.android.as".equals(pkg)) {
-                        googleFallback = candidate;
-                        break;
+                    if ("com.google.android.googlequicksearchbox".equals(pkg) && gsa == null) {
+                        gsa = candidate;
+                    } else if ("com.google.android.as".equals(pkg) && aiai == null) {
+                        aiai = candidate;
+                    } else if ("com.google.android.tts".equals(pkg) && googleTts == null) {
+                        googleTts = candidate;
                     }
                 }
             }
-            ComponentName chosen = googleFallback != null ? googleFallback : firstExternal;
+
+            if (preferDefaultRecognizerFallback) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    && SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)) {
+                    try {
+                        return SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext);
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (googleTts != null && !googleTts.equals(gsa)) {
+                    return SpeechRecognizer.createSpeechRecognizer(appContext, googleTts);
+                }
+                if (firstExternal != null) {
+                    return SpeechRecognizer.createSpeechRecognizer(appContext, firstExternal);
+                }
+            }
+
+            ComponentName chosen = gsa != null
+                ? gsa
+                : (aiai != null ? aiai : (googleTts != null ? googleTts : firstExternal));
             if (chosen != null) {
                 return SpeechRecognizer.createSpeechRecognizer(appContext, chosen);
             }

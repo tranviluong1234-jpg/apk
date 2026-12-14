@@ -1,9 +1,8 @@
 import { App as CapApp } from '@capacitor/app';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { VIETNAMESE_BANKS } from '../data/banks';
 import {
   AppSettings,
-  AssistantPlaceCard,
   BankAccountSaved,
   ChatMessage,
   Customer,
@@ -42,6 +41,7 @@ import {
   getBrowserSpeechRecCtor,
   isNativeAndroid,
   nativeCallPhone,
+  nativeGetCurrentGps,
   nativeOpenApp,
   nativeOpenZalo,
 } from '../utils/capacitorBridge';
@@ -68,10 +68,8 @@ import {
   updateCustomerInquiryStatus,
 } from '../utils/customerInquiryStore';
 import { Globe } from 'lucide-react';
-import {
-  AssistantMiniBrowser,
-  AssistantMiniBrowserHandle,
-} from './AssistantMiniBrowser';
+import { AssistantMiniBrowserHandle } from './AssistantMiniBrowser';
+import { ActiveEmbedState } from './TabWeb';
 import {
   BrowserAction,
   parseAssistantBrowserAction,
@@ -92,7 +90,13 @@ import {
   subscribeApiKeyManager,
   subscribeLiveAiStatus,
 } from '../services/apiKeyManager';
-import { audioTaskManager } from '../services/audioTaskManager';
+import {
+  audioTaskManager,
+  classifySpeechError,
+  decidePostTtsFollowUp,
+  isGoodbyeTranscript,
+  VOICE_POST_TTS_ECHO_COOLDOWN_MS,
+} from '../services/audioTaskManager';
 import {
   closeAndStopMedia,
   nextTrack,
@@ -151,17 +155,11 @@ interface TabAssistantProps {
   onTogglePauseMic?: () => void;
   onResumeMic?: () => void;
   onTurnOffAllMic?: () => Promise<void> | void;
-}
-
-interface ActiveEmbedState {
-  type: 'maps_search' | 'maps_directions' | 'youtube';
-  title: string;
-  embedUrl: string;
-  externalUrl: string;
-  deepLinkUrl?: string;
-  videoId?: string;
-  placeCards?: AssistantPlaceCard[];
-  expanded: boolean;
+  showMiniBrowser: boolean;
+  onSetShowMiniBrowser: React.Dispatch<React.SetStateAction<boolean>>;
+  miniBrowserRef: React.RefObject<AssistantMiniBrowserHandle | null>;
+  activeEmbed: ActiveEmbedState | null;
+  onSetActiveEmbed: React.Dispatch<React.SetStateAction<ActiveEmbedState | null>>;
 }
 
 interface BrowserSpeechRecognition {
@@ -179,6 +177,34 @@ interface BrowserSpeechRecognition {
   onend: () => void;
   start: () => void;
   stop: () => void;
+}
+
+async function getQuickGpsForMaps(timeoutMs = 3000): Promise<{
+  coords?: { lat: number; lon: number };
+  note: string;
+}> {
+  try {
+    const res = await Promise.race([
+      nativeGetCurrentGps(),
+      new Promise<{ ok: false; message: string }>((resolve) =>
+        window.setTimeout(
+          () => resolve({ ok: false, message: 'Chưa khóa kịp GPS, đang dùng vị trí mặc định.' }),
+          timeoutMs
+        )
+      ),
+    ]);
+    if (res && res.ok && typeof res.lat === 'number' && typeof res.lon === 'number') {
+      return {
+        coords: { lat: Number(res.lat.toFixed(6)), lon: Number(res.lon.toFixed(6)) },
+        note: `GPS thực tế: ${res.lat.toFixed(4)}, ${res.lon.toFixed(4)}`,
+      };
+    }
+    return {
+      note: res?.message || 'Chưa lấy được GPS — mở bản đồ theo vị trí mặc định.',
+    };
+  } catch {
+    return { note: 'Không đọc được GPS — mở bản đồ theo vị trí mặc định.' };
+  }
 }
 
 export const TabAssistant: React.FC<TabAssistantProps> = ({
@@ -212,6 +238,11 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
   onTogglePauseMic,
   onResumeMic,
   onTurnOffAllMic,
+  showMiniBrowser,
+  onSetShowMiniBrowser: setShowMiniBrowser,
+  miniBrowserRef,
+  activeEmbed,
+  onSetActiveEmbed: setActiveEmbed,
 }) => {
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
@@ -219,6 +250,36 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
   const [interimTranscript, setInterimTranscript] = useState('');
   const [speakingGlow, setSpeakingGlow] = useState(false);
   const [showQuickSettings, setShowQuickSettings] = useState(false);
+  const [assistantControlsOpen, setAssistantControlsOpen] = useState(false);
+  const assistantControlsTimerRef = useRef<number | null>(null);
+
+  const clearAssistantControlsTimer = useCallback(() => {
+    if (assistantControlsTimerRef.current !== null) {
+      window.clearTimeout(assistantControlsTimerRef.current);
+      assistantControlsTimerRef.current = null;
+    }
+  }, []);
+
+  const bumpAssistantControlsTimer = useCallback(() => {
+    clearAssistantControlsTimer();
+    assistantControlsTimerRef.current = window.setTimeout(() => {
+      assistantControlsTimerRef.current = null;
+      setAssistantControlsOpen(false);
+    }, 5000);
+  }, [clearAssistantControlsTimer]);
+
+  const toggleAssistantControlsBubble = useCallback(() => {
+    setAssistantControlsOpen((prev) => !prev);
+  }, []);
+
+  useEffect(() => {
+    if (assistantControlsOpen) {
+      bumpAssistantControlsTimer();
+    } else {
+      clearAssistantControlsTimer();
+    }
+    return () => clearAssistantControlsTimer();
+  }, [assistantControlsOpen, bumpAssistantControlsTimer, clearAssistantControlsTimer]);
 
   // Lightweight read-only mirror of global LiquidMediaPlayer for echo filtering
   const [nowPlaying, setNowPlaying] = useState<{
@@ -227,9 +288,6 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     videoId?: string;
   } | null>(null);
   const [musicPlaying, setMusicPlaying] = useState(false);
-  const [activeEmbed, setActiveEmbed] = useState<ActiveEmbedState | null>(null);
-  const [showMiniBrowser, setShowMiniBrowser] = useState(false);
-  const miniBrowserRef = useRef<AssistantMiniBrowserHandle | null>(null);
   const [dismissedActions, setDismissedActions] = useState<Record<string, boolean>>({});
   const [activeOrderDraft, setActiveOrderDraft] = useState<VoiceOrderDraft | null>(null);
   const [draftEditHint, setDraftEditHint] = useState(false);
@@ -246,13 +304,22 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     typeof document !== 'undefined' ? !document.hidden : true
   );
 
-  // Strict single-ting, 10s silence auto-stop, 40dB filter, 2-step media verify & audio ducking refs
+  // Strict single-ting, 10s silence auto-stop, 40dB filter, 2-step media verify & follow-up/audio ducking refs
   const hasPlayedStartTingRef = useRef(false);
   const isActivelyListeningRef = useRef(false);
   const receivedSpeechThisSessionRef = useRef(false);
   const silenceTimerRef = useRef<number | null>(null);
   const listenRestartTimerRef = useRef<number | null>(null);
   const wakeRestartTimerRef = useRef<number | null>(null);
+  const followUpTimerRef = useRef<number | null>(null);
+  const initiatedByVoiceRef = useRef(false);
+  const userManuallyStoppedMicRef = useRef(false);
+  const lastTtsCompletedAtRef = useRef(0);
+  const lastUserTranscriptRef = useRef('');
+  const isTabActiveRef = useRef(isTabActive);
+  const micPausedRef = useRef(micPaused);
+  const musicPlayingRef = useRef(false);
+  const assistantEnabledRef = useRef(settings.assistantEnabled);
   const musicWasPlayingBeforeListenRef = useRef(false);
   const ambientDbRef = useRef(45);
   const falseTriggerCountRef = useRef(0);
@@ -262,6 +329,18 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     timer: null,
   });
   const [wakeHintBanner, setWakeHintBanner] = useState<string | null>(null);
+
+  isTabActiveRef.current = isTabActive;
+  micPausedRef.current = micPaused;
+  musicPlayingRef.current = musicPlaying;
+  assistantEnabledRef.current = settings.assistantEnabled;
+
+  const clearFollowUpTimer = useCallback(() => {
+    if (followUpTimerRef.current !== null) {
+      window.clearTimeout(followUpTimerRef.current);
+      followUpTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     const unsub = subscribeVoiceRuntime(setVoiceRuntime);
@@ -318,6 +397,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
         window.clearTimeout(wakeRestartTimerRef.current);
         wakeRestartTimerRef.current = null;
       }
+      clearFollowUpTimer();
       if (twoStepWindowRef.current.timer) {
         window.clearTimeout(twoStepWindowRef.current.timer);
         twoStepWindowRef.current = { active: false, timer: null };
@@ -393,7 +473,9 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     if (externalCommand && externalCommand.trim()) {
       const cmd = externalCommand;
       onConsumeExternalCommand?.();
-      handleSend(cmd);
+      initiatedByVoiceRef.current = true;
+      userManuallyStoppedMicRef.current = false;
+      void handleSend(cmd, { source: 'voice' });
     }
   }, [externalCommand]);
 
@@ -411,7 +493,11 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     setActiveEmbed(null);
   };
 
-  const stopListening = () => {
+  const stopListening = (opts?: { manual?: boolean }) => {
+    clearFollowUpTimer();
+    if (opts?.manual) {
+      userManuallyStoppedMicRef.current = true;
+    }
     if (silenceTimerRef.current) {
       window.clearTimeout(silenceTimerRef.current);
       silenceTimerRef.current = null;
@@ -432,6 +518,16 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     setInterimTranscript('');
     applyAudioDucking(false);
   };
+
+  // Stop active listening cleanly whenever user leaves TabAssistant (tab stays mounted in background DOM)
+  useEffect(() => {
+    if (!isTabActive) {
+      clearFollowUpTimer();
+      if (isActivelyListeningRef.current) {
+        stopListening();
+      }
+    }
+  }, [isTabActive, clearFollowUpTimer]);
 
   // Passive Wake Word Listener ("OK Trợ lý") — skipped on Native Android (AiForegroundService owns wake mic to avoid OS ting loops)
   useEffect(() => {
@@ -550,7 +646,9 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
                   window.setTimeout(() => {
                     hasPlayedStartTingRef.current = false;
                     applyAudioDucking(false);
-                    handleSend(candidate);
+                    initiatedByVoiceRef.current = true;
+                    userManuallyStoppedMicRef.current = false;
+                    void handleSend(candidate, { source: 'voice' });
                   }, 300);
                   break;
                 }
@@ -632,7 +730,9 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
                 window.setTimeout(() => {
                   hasPlayedStartTingRef.current = false;
                   applyAudioDucking(false);
-                  handleSend(afterWake);
+                  initiatedByVoiceRef.current = true;
+                  userManuallyStoppedMicRef.current = false;
+                  void handleSend(afterWake, { source: 'voice' });
                 }, musicPlaying ? 900 : 100);
               }
             } else {
@@ -723,27 +823,78 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     });
   };
 
-  const speakAndGlow = (text: string, autoFollowUp = false) => {
+  const speakAndGlow = (
+    text: string,
+    autoFollowUp = false,
+    opts?: { isAlert?: boolean }
+  ) => {
+    clearFollowUpTimer();
+    const isAlertCtx = Boolean(opts?.isAlert);
+    const spokenUserText = lastUserTranscriptRef.current;
+
+    const tryReopenAfterCooldown = () => {
+      const now = Date.now();
+      const decision = decidePostTtsFollowUp({
+        ttsCompleted: true,
+        isAlert: isAlertCtx,
+        isAlertTtsSpeaking: audioTaskManager.isAlertSpeaking(),
+        musicPlaying: musicPlayingRef.current,
+        isGoodbye: isGoodbyeTranscript(spokenUserText),
+        userManuallyStoppedMic: userManuallyStoppedMicRef.current,
+        initiatedByVoice: initiatedByVoiceRef.current,
+        autoFollowUpRequested: autoFollowUp,
+        assistantEnabled: assistantEnabledRef.current,
+        micPaused: micPausedRef.current,
+        isAssistantTabActive: isTabActiveRef.current,
+        isAppForeground: isAppForegroundRef.current,
+        isDocumentHidden: typeof document !== 'undefined' ? document.hidden : false,
+        msSinceLastTtsCompleted:
+          lastTtsCompletedAtRef.current > 0 ? now - lastTtsCompletedAtRef.current : 0,
+      });
+
+      if (decision.shouldReopenMic && !isActivelyListeningRef.current) {
+        void startListeningWithAnimation({ continuousFollowUp: decision.skipTing });
+        return;
+      }
+
+      if (decision.cooldownRemainingMs > 0) {
+        clearFollowUpTimer();
+        followUpTimerRef.current = window.setTimeout(async () => {
+          followUpTimerRef.current = null;
+          if (audioTaskManager.isAlertSpeaking()) {
+            await audioTaskManager.waitUntilAlertTtsCompletes(4500);
+          }
+          const finalDecision = decidePostTtsFollowUp({
+            ttsCompleted: true,
+            isAlert: isAlertCtx,
+            isAlertTtsSpeaking: audioTaskManager.isAlertSpeaking(),
+            musicPlaying: musicPlayingRef.current,
+            isGoodbye: isGoodbyeTranscript(spokenUserText),
+            userManuallyStoppedMic: userManuallyStoppedMicRef.current,
+            initiatedByVoice: initiatedByVoiceRef.current,
+            autoFollowUpRequested: autoFollowUp,
+            assistantEnabled: assistantEnabledRef.current,
+            micPaused: micPausedRef.current,
+            isAssistantTabActive: isTabActiveRef.current,
+            isAppForeground: isAppForegroundRef.current,
+            isDocumentHidden: typeof document !== 'undefined' ? document.hidden : false,
+            msSinceLastTtsCompleted:
+              lastTtsCompletedAtRef.current > 0
+                ? Date.now() - lastTtsCompletedAtRef.current
+                : VOICE_POST_TTS_ECHO_COOLDOWN_MS,
+          });
+          if (finalDecision.shouldReopenMic && !isActivelyListeningRef.current) {
+            void startListeningWithAnimation({ continuousFollowUp: finalDecision.skipTing });
+          }
+        }, decision.cooldownRemainingMs + 20);
+      }
+    };
+
     setSpeakingGlow(true);
     onSpeakText(text, () => {
       setSpeakingGlow(false);
-      if (
-        autoFollowUp &&
-        settings.assistantEnabled &&
-        !musicPlaying &&
-        isAppForegroundRef.current &&
-        !document.hidden
-      ) {
-        window.setTimeout(() => {
-          if (
-            !isActivelyListeningRef.current &&
-            isAppForegroundRef.current &&
-            !document.hidden
-          ) {
-            startListeningWithAnimation({ continuousFollowUp: true });
-          }
-        }, 250);
-      }
+      lastTtsCompletedAtRef.current = Date.now();
+      tryReopenAfterCooldown();
     });
     window.setTimeout(() => {
       setSpeakingGlow(false);
@@ -916,12 +1067,22 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     if (settings.assistantReadAloud) speakAndGlow(spoken);
   };
 
-  const handleSend = async (overrideText?: string) => {
+  const handleSend = async (
+    overrideText?: string,
+    sendOpts?: { source?: 'voice' | 'text' }
+  ) => {
     const text = (overrideText ?? input).trim();
     if (!text || loading || !settings.assistantEnabled) return;
     const dedupeSig = stripAccentsLower(text);
     if (inFlightSendKeyRef.current === dedupeSig) return;
     inFlightSendKeyRef.current = dedupeSig;
+    clearFollowUpTimer();
+    lastUserTranscriptRef.current = text;
+    if (sendOpts?.source === 'voice') {
+      initiatedByVoiceRef.current = true;
+    } else if (sendOpts?.source === 'text') {
+      initiatedByVoiceRef.current = false;
+    }
     setInput('');
     try {
 
@@ -934,6 +1095,20 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     onAddMessage(userMsg);
 
     const lowerClean = stripAccentsLower(extractAfterWakeWord(text) || text);
+
+    if (isGoodbyeTranscript(text)) {
+      stopListening({ manual: true });
+      const byeReply = 'Dạ vâng anh Lương, em tắt Micro nghỉ đây ạ. Khi nào cần anh cứ gọi hoặc chạm Mic nhé.';
+      onAddMessage({
+        id: `msg-${Date.now()}-bye`,
+        role: 'assistant',
+        text: byeReply,
+        timestamp: new Date().toISOString(),
+        actionSummary: 'Đã kết thúc phiên thoại',
+      });
+      if (settings.assistantReadAloud) speakAndGlow(byeReply, false);
+      return;
+    }
 
     // Pre-detect high-priority deterministic intents so commands like
     // "Mở bài hát Không Môn Đăng Hộ Đối", clock, weather, notifications, or opening apps
@@ -1195,14 +1370,20 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
       }
     }
 
-    // Helper: dispatch structured browser action directly to embedded AssistantMiniBrowser
+    // Helper: dispatch structured browser action directly to embedded AssistantMiniBrowser (auto-switches to Tab Web)
     const runAssistantBrowserAction = (action: BrowserAction) => {
       if (action.type !== 'close_browser') {
         setShowMiniBrowser(true);
+        onNavigateTab('web');
       } else {
         setShowMiniBrowser(false);
       }
       const outcome = miniBrowserRef.current?.dispatchAction(action);
+      if (!outcome && action.type !== 'close_browser') {
+        window.setTimeout(() => {
+          miniBrowserRef.current?.dispatchAction(action);
+        }, 70);
+      }
       const replyText = outcome?.ok === false && outcome.message ? outcome.message : action.speechReply;
       onAddMessage({
         id: `msg-${Date.now()}-browser`,
@@ -1223,8 +1404,8 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
       customSources: undefined,
     };
 
-    // When the embedded mini browser is currently open, allow natural follow-up AI controls first
-    if (showMiniBrowser) {
+    // When the embedded mini browser is open, allow natural follow-up AI controls without hijacking deterministic non-shopping intents
+    if (showMiniBrowser && (!localIntent || localIntent.kind === 'shopping')) {
       const followUpAction = parseAssistantBrowserAction(text, {
         browserOpen: true,
         currentQuery: browserCtxSnapshot.currentQuery,
@@ -1481,8 +1662,11 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     if (localIntent?.kind === 'play_movie' || localIntent?.kind === 'search_media') {
       setLoading(true);
       try {
+        onNavigateTab('web');
         const mediaKind = localIntent.kind === 'play_movie' ? 'movie' : localIntent.mediaKind;
-        const outcome = await triggerPlayMusic(localIntent.query, '', mediaKind, false);
+        const isSearchOnly =
+          localIntent.kind === 'search_media' ? Boolean(localIntent.searchOnly) : false;
+        const outcome = await triggerPlayMusic(localIntent.query, '', mediaKind, isSearchOnly);
         onAddMessage({
           id: `msg-${Date.now()}-media`,
           role: 'assistant',
@@ -1653,46 +1837,81 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     }
 
     if (localIntent?.kind === 'maps_directions') {
-      const reply = `Đang mở bản đồ chỉ đường tới ${localIntent.destination} ngay bên dưới:`;
-      setActiveEmbed({
-        type: 'maps_directions',
-        title: `Chỉ đường tới ${localIntent.destination}`,
-        embedUrl: localIntent.embedUrl,
-        externalUrl: localIntent.mapsUrl,
-        deepLinkUrl: `comgooglemaps://?daddr=${encodeURIComponent(localIntent.destination)}`,
-        expanded: true,
-      });
-      onAddMessage({
-        id: `msg-${Date.now()}-a`,
-        role: 'assistant',
-        text: reply,
-        timestamp: new Date().toISOString(),
-        embedType: 'maps_directions',
-        embedUrl: localIntent.embedUrl,
-        embedDestination: localIntent.destination,
-      });
-      if (settings.assistantReadAloud) speakAndGlow(reply);
+      setLoading(true);
+      try {
+        const gps = await getQuickGpsForMaps(3000);
+        const destEnc = encodeURIComponent(localIntent.destination);
+        const embedUrl = gps.coords
+          ? `https://maps.google.com/maps?saddr=${gps.coords.lat},${gps.coords.lon}&daddr=${destEnc}&output=embed`
+          : localIntent.embedUrl;
+        const externalUrl = gps.coords
+          ? `https://www.google.com/maps/dir/?api=1&origin=${gps.coords.lat},${gps.coords.lon}&destination=${destEnc}`
+          : localIntent.mapsUrl;
+        const deepLinkUrl = gps.coords
+          ? `comgooglemaps://?saddr=${gps.coords.lat},${gps.coords.lon}&daddr=${destEnc}`
+          : `comgooglemaps://?daddr=${destEnc}`;
+        const reply = `Đang mở bản đồ chỉ đường tới ${localIntent.destination} tại tab Web${gps.coords ? ' (đã định vị GPS)' : ''}:`;
+        setActiveEmbed({
+          type: 'maps_directions',
+          title: `Chỉ đường tới ${localIntent.destination}`,
+          embedUrl,
+          externalUrl,
+          deepLinkUrl,
+          expanded: true,
+          gpsCoords: gps.coords,
+          gpsStatusNote: gps.note,
+        });
+        onNavigateTab('web');
+        onAddMessage({
+          id: `msg-${Date.now()}-a`,
+          role: 'assistant',
+          text: reply,
+          timestamp: new Date().toISOString(),
+          embedType: 'maps_directions',
+          embedUrl,
+          embedDestination: localIntent.destination,
+        });
+        if (settings.assistantReadAloud) speakAndGlow(reply);
+      } finally {
+        setLoading(false);
+      }
       return;
     }
 
     if (localIntent?.kind === 'maps_search') {
       setLoading(true);
       try {
-        const connected = await isNetworkConnected();
+        const [connected, gps] = await Promise.all([
+          isNetworkConnected(),
+          getQuickGpsForMaps(2500),
+        ]);
         const osmPlaces = connected
           ? await searchOpenStreetMapPlaces(localIntent.query)
           : [];
         const cards = buildPlaceCardsFromQuery(localIntent.query, osmPlaces);
-        const reply = `OK, sau đây là những địa điểm gợi ý từ OpenStreetMap cho "${localIntent.query}":`;
+        const qEnc = encodeURIComponent(localIntent.query);
+        const embedUrl = gps.coords
+          ? `https://maps.google.com/maps?q=${qEnc}&ll=${gps.coords.lat},${gps.coords.lon}&z=14&ie=UTF8&output=embed`
+          : localIntent.embedUrl;
+        const externalUrl = gps.coords
+          ? `https://www.google.com/maps/search/?api=1&query=${qEnc}`
+          : localIntent.mapsUrl;
+        const deepLinkUrl = gps.coords
+          ? `geo:${gps.coords.lat},${gps.coords.lon}?q=${qEnc}`
+          : `geo:0,0?q=${qEnc}`;
+        const reply = `OK, đã mở bản đồ & gợi ý cho "${localIntent.query}" trong tab Web${gps.coords ? ' theo GPS hiện tại' : ''}:`;
         setActiveEmbed({
           type: 'maps_search',
           title: `Kết quả: ${localIntent.query}`,
-          embedUrl: localIntent.embedUrl,
-          externalUrl: localIntent.mapsUrl,
-          deepLinkUrl: `geo:0,0?q=${encodeURIComponent(localIntent.query)}`,
+          embedUrl,
+          externalUrl,
+          deepLinkUrl,
           placeCards: cards,
           expanded: true,
+          gpsCoords: gps.coords,
+          gpsStatusNote: gps.note,
         });
+        onNavigateTab('web');
         onAddMessage({
           id: `msg-${Date.now()}-a`,
           role: 'assistant',
@@ -1701,7 +1920,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
           embedType: 'maps_search',
           placeCards: cards,
           webQuery: localIntent.query,
-          actionSummary: 'Tìm địa điểm OpenStreetMap miễn phí (0 tốn API Key)',
+          actionSummary: 'Tìm địa điểm kèm GPS trong tab Web',
         });
         if (settings.assistantReadAloud) speakAndGlow(reply);
       } finally {
@@ -1725,7 +1944,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
         type: 'search',
         query: localIntent.productQuery,
         source: 'all',
-        speechReply: `Đang mở tìm kiếm thực tế cho "${localIntent.productQuery}" ngay trong trình duyệt trợ lý. Anh có thể chuyển tab Shopee, Lazada, TikTok Shop, Sendo, Web hoặc YouTube để xem trực tiếp.`,
+        speechReply: `Đang mở tìm kiếm thực tế cho "${localIntent.productQuery}" tại tab Web. Anh có thể chuyển tab Shopee, TikTok Shop, Lazada, Tiki, Sendo hoặc YouTube để xem trực tiếp.`,
         actionLabel: `Tìm đa sàn: ${localIntent.productQuery}`,
       });
       return;
@@ -1734,6 +1953,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     if (localIntent?.kind === 'play_music') {
       setLoading(true);
       try {
+        onNavigateTab('web');
         const outcome = await triggerPlayMusic(localIntent.songTitle, localIntent.artist, 'music', false);
         onAddMessage({
           id: `msg-${Date.now()}-a`,
@@ -2007,7 +2227,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
               if (res.ok && serverData.ok) {
                 logAiDiagnostic({
                   provider: serverData.provider || 'server:gemini',
-                  model: serverData.model || 'gemini-4-hydrogen',
+                  model: serverData.model || 'gemini-2.5-flash',
                   endpoint: assistantEndpoint,
                   httpStatus: 200,
                   category: 'unknown',
@@ -2051,7 +2271,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
               });
               logAiDiagnostic({
                 provider: serverData.provider || 'server:gemini',
-                model: serverData.model || 'gemini-4-hydrogen',
+                model: serverData.model || 'gemini-2.5-flash',
                 endpoint: assistantEndpoint,
                 httpStatus: lastErr.httpStatus,
                 category: lastErr.category,
@@ -2185,6 +2405,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
       if (action.type === 'play_music') {
         const title = action.songTitle || action.query || text;
         const artist = action.artist || '';
+        onNavigateTab('web');
         const outcome = await triggerPlayMusic(title, artist, 'music', false);
         musicPlaybackStarted = outcome.status === 'playing_in_app';
         musicSpokenReply = outcome.spokenReply;
@@ -2201,7 +2422,22 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
       } else if (action.type === 'shopping') {
         const pq = String(action.productQuery || action.query || text).trim();
         shoppingItems = buildShoppingItemsForProduct(pq);
-        actionSummary = `Gợi ý mua sắm "${pq}" trên Shopee, Lazada, Tiki`;
+        actionSummary = `Gợi ý mua sắm "${pq}" trên Shopee, TikTok, Lazada, Tiki`;
+        const shopAction: BrowserAction = {
+          type: 'search',
+          query: pq,
+          source: 'all',
+          speechReply: `Đang mở tìm mua "${pq}" trong tab Web.`,
+          actionLabel: `Tìm đa sàn: ${pq}`,
+        };
+        setShowMiniBrowser(true);
+        const dispatched = miniBrowserRef.current?.dispatchAction(shopAction);
+        if (!dispatched) {
+          window.setTimeout(() => {
+            miniBrowserRef.current?.dispatchAction(shopAction);
+          }, 70);
+        }
+        onNavigateTab('web');
       } else if (action.type === 'call_contact') {
         const query = action.contactName || text;
         const matched = customers.find((c) => c.name.toLowerCase().includes(query.toLowerCase()));
@@ -2234,16 +2470,23 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
         : undefined;
 
       if (isMapSearch) {
-        const mapUrl = `https://maps.google.com/maps?q=${encodeURIComponent(searchQuery)}&t=&z=14&ie=UTF8&iwloc=&output=embed`;
+        const gps = await getQuickGpsForMaps(2200);
+        const llPart = gps.coords ? `&ll=${gps.coords.lat},${gps.coords.lon}` : '';
+        const mapUrl = `https://maps.google.com/maps?q=${encodeURIComponent(searchQuery)}${llPart}&t=&z=14&ie=UTF8&iwloc=&output=embed`;
         setActiveEmbed({
           type: 'maps_search',
           title: `Kết quả: ${searchQuery}`,
           embedUrl: mapUrl,
           externalUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(searchQuery)}`,
-          deepLinkUrl: `geo:0,0?q=${encodeURIComponent(searchQuery)}`,
+          deepLinkUrl: gps.coords
+            ? `geo:${gps.coords.lat},${gps.coords.lon}?q=${encodeURIComponent(searchQuery)}`
+            : `geo:0,0?q=${encodeURIComponent(searchQuery)}`,
           placeCards,
           expanded: true,
+          gpsCoords: gps.coords,
+          gpsStatusNote: gps.note,
         });
+        onNavigateTab('web');
       }
 
       const rawReply = isMapSearch
@@ -2363,6 +2606,24 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     fromWakeWord?: boolean;
     continuousFollowUp?: boolean;
   }) => {
+    clearFollowUpTimer();
+    if (!opts?.continuousFollowUp) {
+      userManuallyStoppedMicRef.current = false;
+      initiatedByVoiceRef.current = true;
+    } else if (userManuallyStoppedMicRef.current || !initiatedByVoiceRef.current) {
+      return;
+    }
+
+    if (audioTaskManager.isAlertSpeaking()) {
+      await audioTaskManager.waitUntilAlertTtsCompletes(4500);
+      if (audioTaskManager.isAlertSpeaking()) {
+        const alertErr = classifySpeechError({ alertProtected: true });
+        audioTaskManager.recordSpeechError(alertErr);
+        setWakeHintBanner(alertErr.message);
+        return;
+      }
+    }
+
     if (micPaused) {
       onResumeMic?.();
     }
@@ -2391,6 +2652,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
 
     // Central Audio Coordination: pause/duck media & stop active notification TTS while listening
     audioTaskManager.beginListening(Boolean(opts?.fromWakeWord) || true);
+    audioTaskManager.setVoiceMicStage('MIC_STARTED');
 
     // Play start TING strictly ONCE per initial listening session and ONLY when AudioTaskManager allows
     const isBgPassive = document.hidden && !opts?.fromWakeWord;
@@ -2448,6 +2710,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
         }
 
         if (receivedValidSpeech) {
+          audioTaskManager.setVoiceMicStage('SPEECH_RECOGNIZED');
           receivedSpeechThisSessionRef.current = true;
           missCountRef.current = 0;
           setWakeHintBanner(null);
@@ -2464,12 +2727,25 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
             extractAfterWakeWord(finalTranscript) ||
             finalTranscript.trim();
           stopListening();
-          handleSend(cleaned);
+          void handleSend(cleaned, { source: 'voice' });
         }
       };
 
       rec.onerror = (err) => {
-        if (err?.error === 'not-allowed' || err?.error === 'service-not-allowed') {
+        const classified = classifySpeechError({
+          webError: err?.error,
+          unavailable: err?.error === 'unavailable',
+          alertProtected: err?.error === 'alert-protected',
+          message: err?.message,
+        });
+        audioTaskManager.recordSpeechError(classified);
+        if (
+          classified.category === 'RECOGNITION_SERVICE_UNAVAILABLE' ||
+          classified.category === 'AUDIO_ERROR' ||
+          classified.category === 'ALERT_TTS_PROTECTED'
+        ) {
+          setWakeHintBanner(classified.message);
+        } else if (classified.category === 'PERMISSION_DENIED') {
           onReportAppError?.('mic_permission');
         }
         stopListening();
@@ -2496,17 +2772,21 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
         }
       };
 
-      rec.start();
+      try {
+        rec.start();
+      } catch {
+        stopListening();
+      }
     };
 
     launchRecognizer();
   };
 
-  const stopListeningNow = () => {
+  const stopListeningNow = (opts?: { manual?: boolean }) => {
     const pendingCmd = extractAfterWakeWord(interimTranscript) || interimTranscript.trim();
-    stopListening();
-    if (pendingCmd) {
-      handleSend(pendingCmd);
+    stopListening(opts);
+    if (pendingCmd && !opts?.manual) {
+      void handleSend(pendingCmd, { source: 'voice' });
     }
   };
 
@@ -2570,12 +2850,18 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
         : 'off';
 
   return (
-    <div className="space-y-3 relative">
+    <div className="space-y-2.5 relative">
       {/* Compact Top Bar: Small Avatar + Name + Mic + Quick Settings */}
-      <div className="app-card px-4 py-3 space-y-2.5">
+      <div className="app-card px-3.5 sm:px-4 py-2.5">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="relative w-11 h-11 rounded-2xl bubble-3d-purple flex items-center justify-center shrink-0">
+          <button
+            type="button"
+            onClick={toggleAssistantControlsBubble}
+            aria-expanded={assistantControlsOpen}
+            aria-label="Mở hoặc thu gọn bảng điều khiển Micro và kết nối AI"
+            className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer rounded-2xl py-0.5 pr-1 transition-transform duration-200 active:scale-[0.98]"
+          >
+            <div className="relative w-10 h-10 sm:w-11 sm:h-11 rounded-2xl bubble-3d-purple flex items-center justify-center shrink-0">
               <div className="flex items-center gap-0.5 h-5">
                 {[0, 1, 2, 3].map((idx) => (
                   <span
@@ -2590,7 +2876,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
                 ))}
               </div>
             </div>
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <h2 className="text-sm sm:text-base font-extrabold truncate">Trợ lý Vĩ Lương</h2>
               <p className="text-[11px] app-text-muted truncate">
                 {micStatusMode === 'listening'
@@ -2602,7 +2888,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
                       : 'Micro đang tắt — chạm Mic hoặc gõ lệnh bên dưới'}
               </p>
             </div>
-          </div>
+          </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
             <button
@@ -2640,8 +2926,23 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
           </div>
         </div>
 
-        {/* Compact Voice & Online AI Status Strip */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-white/30 text-[11px]">
+        {/* Collapsible Voice & Mic Hub Bubble (toggled by tap, auto-collapses after 5s with smooth animation) */}
+        <div
+          aria-hidden={!assistantControlsOpen}
+          className={`grid transition-[grid-template-rows,opacity,transform,margin,visibility] duration-300 ease-out origin-top ${
+            assistantControlsOpen
+              ? 'grid-rows-[1fr] opacity-100 translate-y-0 scale-100 mt-2.5 visible'
+              : 'grid-rows-[0fr] opacity-0 -translate-y-2 scale-[0.97] mt-0 pointer-events-none invisible'
+          }`}
+        >
+          <div className="overflow-hidden">
+            <div
+              className="space-y-2.5 pt-0.5"
+              onPointerDownCapture={bumpAssistantControlsTimer}
+              onClickCapture={bumpAssistantControlsTimer}
+            >
+              {/* Compact Voice & Online AI Status Strip */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-white/30 text-[11px]">
           <div className="flex items-center gap-2 min-w-0 flex-1">
             <span
               className={`inline-block w-2 h-2 rounded-full shrink-0 ${
@@ -2762,7 +3063,11 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => (listening ? stopListeningNow() : startListeningWithAnimation())}
+              onClick={() =>
+                listening
+                  ? stopListeningNow({ manual: true })
+                  : void startListeningWithAnimation()
+              }
               disabled={!settings.assistantEnabled}
               className={`${
                 listening ? 'btn-glass-3d ring-2 ring-emerald-300/80' : 'btn-glass-3d'
@@ -2790,7 +3095,9 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (listening) stopListening();
+                  clearFollowUpTimer();
+                  userManuallyStoppedMicRef.current = !micPaused;
+                  if (listening) stopListening({ manual: true });
                   onTogglePauseMic();
                 }}
                 className={`${
@@ -2805,7 +3112,9 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (listening) stopListening();
+                  clearFollowUpTimer();
+                  userManuallyStoppedMicRef.current = true;
+                  if (listening) stopListening({ manual: true });
                   void onTurnOffAllMic();
                 }}
                 className="btn-glass-secondary min-h-[32px] px-2.5 text-[11px] font-bold text-rose-700 dark:text-rose-300 cursor-pointer"
@@ -2813,6 +3122,9 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
                 Tắt toàn bộ Micro
               </button>
             )}
+          </div>
+        </div>
+            </div>
           </div>
         </div>
       </div>
@@ -2937,7 +3249,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
 
             <button
               type="button"
-              onClick={stopListeningNow}
+              onClick={() => stopListeningNow()}
               className="relative z-10 w-28 h-28 rounded-full bubble-3d-purple flex flex-col items-center justify-center gap-1.5 cursor-pointer shadow-2xl"
             >
               <div className="flex items-center gap-1 h-7">
@@ -2966,191 +3278,6 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
         </div>
       )}
 
-      {/* Embedded Liquid Glass 3D Mini Browser & Multi-Platform Search Hub */}
-      <AssistantMiniBrowser
-        ref={miniBrowserRef}
-        open={showMiniBrowser}
-        isTabActive={isTabActive}
-        onClose={() => setShowMiniBrowser(false)}
-        onStatusToast={(msg) =>
-          showFloatingToast({
-            severity: 'info',
-            title: 'Trình duyệt trợ lý',
-            message: msg,
-          })
-        }
-      />
-
-      {/* Active Embedded Viewer (Maps Search / Directions / YouTube — expands up to 80% screen!) */}
-      {activeEmbed && (
-        <div
-          className={`app-card overflow-hidden flex flex-col transition-all duration-300 ${
-            activeEmbed.expanded ? 'min-h-[68vh] max-h-[80vh]' : 'min-h-[260px]'
-          }`}
-        >
-          <div className="px-4 py-2.5 border-b border-white/40 flex flex-wrap items-center justify-between gap-2 shrink-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <Icon3D
-                name={activeEmbed.type === 'youtube' ? 'music' : 'address'}
-                size={28}
-              />
-              <span className="text-xs sm:text-sm font-extrabold truncate">
-                {activeEmbed.title}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() =>
-                  openDeepLink(
-                    activeEmbed.deepLinkUrl || activeEmbed.externalUrl,
-                    activeEmbed.externalUrl
-                  )
-                }
-                className="btn-glass-3d min-h-[32px] px-2.5 text-[11px] font-bold cursor-pointer"
-              >
-                {activeEmbed.type === 'youtube'
-                  ? 'Mở bằng app YouTube'
-                  : 'Mở app Google Maps'}
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setActiveEmbed((prev) =>
-                    prev ? { ...prev, expanded: !prev.expanded } : null
-                  )
-                }
-                className="btn-glass-secondary min-h-[32px] px-2.5 text-[11px] font-bold cursor-pointer"
-              >
-                {activeEmbed.expanded ? 'Thu gọn' : 'Phóng to'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveEmbed(null)}
-                className="btn-glass-secondary min-h-[32px] px-2.5 text-[11px] font-bold cursor-pointer"
-              >
-                Đóng
-              </button>
-            </div>
-          </div>
-
-          {/* Embedded Player (Real YouTube IFrame Player API or Maps Iframe) */}
-          <div className={activeEmbed.expanded ? 'flex-1 flex flex-col min-h-0 overflow-y-auto' : ''}>
-            {activeEmbed.type === 'youtube' ? null : (
-              <iframe
-                title={activeEmbed.title}
-                src={activeEmbed.embedUrl}
-                allow="autoplay; encrypted-media; geolocation; picture-in-picture"
-                allowFullScreen
-                className={`w-full border-0 bg-white ${
-                  activeEmbed.placeCards
-                    ? 'h-56 sm:h-64 shrink-0'
-                    : activeEmbed.expanded
-                      ? 'h-[58vh]'
-                      : 'h-56'
-                }`}
-              />
-            )}
-
-            {/* Rich Restaurant / Place List Under Map Embed */}
-            {activeEmbed.placeCards && activeEmbed.placeCards.length > 0 && (
-              <div className="p-3 space-y-2.5 overflow-y-auto">
-                {activeEmbed.placeCards.map((place, idx) => (
-                  <div
-                    key={idx}
-                    className="app-card-muted p-3 flex flex-col sm:flex-row gap-3"
-                  >
-                    <img
-                      src={place.image}
-                      alt={place.name}
-                      className="w-full sm:w-24 h-28 sm:h-24 rounded-2xl object-cover shrink-0 border border-white/70"
-                    />
-                    <div className="flex-1 min-w-0 space-y-1">
-                      <p className="text-sm font-extrabold truncate">{place.name}</p>
-                      <p className="text-xs font-bold text-amber-600 dark:text-amber-300">
-                        ★ {place.rating} · {place.reviews}
-                      </p>
-                      <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
-                        {place.status}
-                      </p>
-                      <p className="text-xs app-text-muted truncate">{place.address}</p>
-
-                      <div className="flex flex-wrap gap-1.5 pt-1.5">
-                        <a
-                          href={`https://www.google.com/search?q=${encodeURIComponent(`menu ${place.name}`)}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="btn-glass-secondary min-h-[30px] px-2.5 text-[11px] font-bold"
-                        >
-                          Menu
-                        </a>
-                        {place.phone && (
-                          <button
-                            type="button"
-                            onClick={() => openDeepLink(`tel:${place.phone}`, `tel:${place.phone}`)}
-                            className="btn-glass-secondary min-h-[30px] px-2.5 text-[11px] font-bold cursor-pointer"
-                          >
-                            Gọi
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const dirUrl = `https://maps.google.com/maps?saddr=Current+Location&daddr=${encodeURIComponent(place.directionsQuery)}&output=embed`;
-                            setActiveEmbed({
-                              type: 'maps_directions',
-                              title: `Chỉ đường tới ${place.name}`,
-                              embedUrl: dirUrl,
-                              externalUrl: `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(place.directionsQuery)}`,
-                              deepLinkUrl: `comgooglemaps://?daddr=${encodeURIComponent(place.directionsQuery)}`,
-                              expanded: true,
-                            });
-                          }}
-                          className="btn-glass-3d min-h-[30px] px-2.5 text-[11px] font-bold cursor-pointer"
-                        >
-                          Đường đi
-                        </button>
-                        {place.website && (
-                          <a
-                            href={place.website}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="btn-glass-secondary min-h-[30px] px-2.5 text-[11px] font-bold"
-                          >
-                            Trang web
-                          </a>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (navigator.share) {
-                              navigator.share({
-                                title: place.name,
-                                text: `${place.name} - ${place.address}`,
-                                url: place.website || activeEmbed.externalUrl,
-                              }).catch(() => {});
-                            } else {
-                              openDeepLink(
-                                'zalo://',
-                                `https://zalo.me/`
-                              );
-                            }
-                          }}
-                          className="btn-glass-secondary min-h-[30px] px-2.5 text-[11px] font-bold cursor-pointer"
-                        >
-                          Chia sẻ
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
       {/* Compact Chat Area + Center Quick Mic */}
       <div className="app-card p-3.5 sm:p-4 space-y-3">
         {/* Quick Prompts Strip */}
@@ -3159,7 +3286,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
             <button
               key={prompt}
               type="button"
-              onClick={() => handleSend(prompt)}
+              onClick={() => void handleSend(prompt, { source: 'text' })}
               className="btn-glass-secondary min-h-[34px] px-3 py-1 text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer"
             >
               {prompt}
@@ -3168,11 +3295,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
         </div>
 
         {/* Messages Feed */}
-        <div
-          className={`space-y-3 overflow-y-auto pr-1 ${
-            activeEmbed ? 'max-h-[240px]' : 'max-h-[360px]'
-          }`}
-        >
+        <div className="space-y-3 overflow-y-auto pr-1 max-h-[420px]">
           {messages.map((msg) => (
             <div
               key={msg.id}
@@ -3560,10 +3683,10 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
                 )}
 
                 {/* Map Search Re-open Button if message had webQuery */}
-                {msg.webQuery && !activeEmbed && (
+                {msg.webQuery && (
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
                       setActiveEmbed({
                         type: 'maps_search',
                         title: `Kết quả: ${msg.webQuery}`,
@@ -3571,11 +3694,12 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
                         externalUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(msg.webQuery!)}`,
                         placeCards: msg.placeCards,
                         expanded: true,
-                      })
-                    }
+                      });
+                      onNavigateTab('web');
+                    }}
                     className="btn-glass-3d min-h-[34px] px-3 text-xs font-bold cursor-pointer"
                   >
-                    Mở lại bản đồ & danh sách quán
+                    Mở lại bản đồ &amp; danh sách quán ở tab Web
                   </button>
                 )}
               </div>
@@ -3612,13 +3736,15 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            handleSend();
+            void handleSend(undefined, { source: 'text' });
           }}
           className="flex items-center gap-2 pt-2 border-t border-white/40"
         >
           <button
             type="button"
-            onClick={() => (listening ? stopListeningNow() : startListeningWithAnimation())}
+            onClick={() =>
+              listening ? stopListeningNow() : void startListeningWithAnimation()
+            }
             disabled={!settings.assistantEnabled}
             className="btn-glass-secondary min-h-[44px] min-w-[44px] px-3 flex items-center justify-center shrink-0 cursor-pointer"
             aria-label="Nói với trợ lý"

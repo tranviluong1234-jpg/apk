@@ -73,6 +73,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -130,6 +131,7 @@ public class ViLuongBridgePlugin extends Plugin {
     private static volatile String pendingVoiceCommand = null;
     private static volatile boolean pendingVoiceLocked = false;
     private static volatile String pendingVoiceTrigger = null;
+    private final AtomicLong speechSessionSeq = new AtomicLong(0L);
     private volatile boolean isSpeechActive = false;
 
     public static void setAppInForeground(boolean foreground) {
@@ -277,6 +279,17 @@ public class ViLuongBridgePlugin extends Plugin {
     }
 
     public static void emitNativeTtsState(boolean speaking, String channel, String token, String text) {
+        emitNativeTtsState(speaking, channel, token, text, false, "");
+    }
+
+    public static void emitNativeTtsState(
+        boolean speaking,
+        String channel,
+        String token,
+        String text,
+        boolean failed,
+        String error
+    ) {
         ViLuongBridgePlugin inst = getLiveBridgeInstance();
         if (inst != null) {
             try {
@@ -285,6 +298,12 @@ public class ViLuongBridgePlugin extends Plugin {
                 data.put("channel", channel != null ? channel : "assistant");
                 data.put("token", token != null ? token : "");
                 data.put("text", text != null ? text : "");
+                if (failed) {
+                    data.put("failed", true);
+                }
+                if (error != null && !error.trim().isEmpty()) {
+                    data.put("error", error.trim());
+                }
                 inst.notifyListeners("nativeTtsState", data);
             } catch (Throwable ignored) {
             }
@@ -655,16 +674,9 @@ public class ViLuongBridgePlugin extends Plugin {
     private void microphonePermissionCallback(PluginCall call) {
         boolean granted = getContext().checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
         if (granted) {
-            try {
-                Intent serviceIntent = new Intent(getContext(), AiForegroundService.class);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    getContext().startForegroundService(serviceIntent);
-                } else {
-                    getContext().startService(serviceIntent);
-                }
-            } catch (Exception ignored) {
-            }
+            AiForegroundService.refreshAfterPermissionGrant(getContext());
         }
+        emitPermissionsMayHaveChanged();
         JSObject ret = new JSObject();
         ret.put("granted", granted);
         call.resolve(ret);
@@ -722,6 +734,12 @@ public class ViLuongBridgePlugin extends Plugin {
         int timeoutMs = call.getInt("silenceTimeoutMs", (int) FloatingBubbleService.DEFAULT_SILENCE_TIMEOUT_MS);
         String customWakeWord = call.getString("customWakeWord", null);
         AiForegroundService.saveConfig(getContext(), enabled, sensitivity, noiseDb, timeoutMs, customWakeWord, wakeMicEnabled);
+        if (wakeMicEnabled
+            && !FloatingBubbleService.isSessionActive()
+            && !isSpeechActive
+            && getContext().checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            AiForegroundService.refreshAfterPermissionGrant(getContext());
+        }
         JSObject ret = new JSObject();
         ret.put("ok", true);
         ret.put("silenceTimeoutMs", AiForegroundService.bubbleSilenceTimeoutMs);
@@ -1752,9 +1770,48 @@ public class ViLuongBridgePlugin extends Plugin {
         call.resolve(ret);
     }
 
+    private void emitSpeechStateEvent(
+        String stage,
+        long sessionId,
+        int code,
+        String text,
+        String message
+    ) {
+        emitSpeechStateEvent(stage, sessionId, code, text, message, false);
+    }
+
+    private void emitSpeechStateEvent(
+        String stage,
+        long sessionId,
+        int code,
+        String text,
+        String message,
+        boolean unavailable
+    ) {
+        try {
+            JSObject data = new JSObject();
+            data.put("stage", stage);
+            data.put("sessionId", sessionId);
+            data.put("timestamp", System.currentTimeMillis());
+            data.put("code", code);
+            if (unavailable) {
+                data.put("unavailable", true);
+            }
+            if (text != null) {
+                data.put("text", text);
+            }
+            if (message != null && !message.isEmpty()) {
+                data.put("message", message);
+            }
+            notifyListeners("nativeSpeechState", data);
+        } catch (Throwable ignored) {
+        }
+    }
+
     @PluginMethod
     public void startNativeSpeechRecognition(PluginCall call) {
         if (getContext().checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            emitSpeechStateEvent("permission", speechSessionSeq.get(), 0, "", "Đang xin quyền micro");
             requestPermissionForAlias("microphone", call, "speechMicPermissionCallback");
             return;
         }
@@ -1763,62 +1820,106 @@ public class ViLuongBridgePlugin extends Plugin {
 
     @PermissionCallback
     private void speechMicPermissionCallback(PluginCall call) {
-        if (getContext().checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+        boolean granted = getContext().checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        emitPermissionsMayHaveChanged();
+        emitSpeechStateEvent(
+            "permission",
+            speechSessionSeq.get(),
+            granted ? 0 : SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS,
+            "",
+            granted ? "Đã cấp quyền micro" : "Người dùng từ chối quyền micro"
+        );
+        if (granted) {
+            AiForegroundService.refreshAfterPermissionGrant(getContext());
             startNativeSpeechInternal(call);
         } else {
             JSObject ret = new JSObject();
             ret.put("started", false);
             ret.put("permissionDenied", true);
+            ret.put("errorMessage", "Ứng dụng chưa được cấp quyền sử dụng Micro.");
             call.resolve(ret);
         }
     }
 
     private void startNativeSpeechInternal(PluginCall call) {
         if (!SpeechRecognizer.isRecognitionAvailable(getContext())) {
+            String unavailableMsg = "Thiết bị chưa cài hoặc chưa bật dịch vụ nhận diện giọng nói Google/Hệ thống.";
+            long failedSid = speechSessionSeq.incrementAndGet();
+            emitSpeechStateEvent("error", failedSid, SpeechRecognizer.ERROR_CLIENT, "", unavailableMsg, true);
             JSObject ret = new JSObject();
             ret.put("started", false);
             ret.put("unavailable", true);
+            ret.put("sessionId", failedSid);
+            ret.put("errorMessage", unavailableMsg);
             call.resolve(ret);
             return;
         }
 
+        final long bridgeSid = speechSessionSeq.incrementAndGet();
+        emitSpeechStateEvent("mic_started", bridgeSid, 0, "", "Đang mở Micro nhận diện giọng nói");
         AiForegroundService.setWakeListenerPaused(true);
         AudioCoordinator.getInstance(getContext()).startCommandRecognition(new AudioCoordinator.CommandSpeechCallback() {
+            private boolean isStaleSession() {
+                return speechSessionSeq.get() != bridgeSid;
+            }
+
             @Override
             public void onReady() {
+                if (isStaleSession()) return;
                 isSpeechActive = true;
+                emitSpeechStateEvent("started", bridgeSid, 0, "", "Micro sẵn sàng lắng nghe");
+            }
+
+            @Override
+            public void onAudioReceived() {
+                if (isStaleSession()) return;
+                emitSpeechStateEvent("audio_received", bridgeSid, 0, "", "Đã nhận tín hiệu âm thanh micro");
             }
 
             @Override
             public void onPartial(String text) {
+                if (isStaleSession()) return;
+                String safeText = text != null ? text : "";
                 JSObject data = new JSObject();
-                data.put("text", text != null ? text : "");
+                data.put("sessionId", bridgeSid);
+                data.put("text", safeText);
                 data.put("isFinal", false);
+                data.put("timestamp", System.currentTimeMillis());
                 notifyListeners("nativeSpeechResult", data);
+                emitSpeechStateEvent("partial", bridgeSid, 0, safeText, "");
             }
 
             @Override
             public void onResult(String text) {
+                if (isStaleSession()) return;
                 isSpeechActive = false;
                 if (!FloatingBubbleService.isSessionActive()) {
                     AiForegroundService.setWakeListenerPaused(false);
                 }
+                String safeText = text != null ? text : "";
                 JSObject data = new JSObject();
-                data.put("text", text != null ? text : "");
+                data.put("sessionId", bridgeSid);
+                data.put("text", safeText);
                 data.put("isFinal", true);
+                data.put("timestamp", System.currentTimeMillis());
                 notifyListeners("nativeSpeechResult", data);
+                emitSpeechStateEvent("final", bridgeSid, 0, safeText, "");
                 notifyListeners("nativeSpeechEnd", new JSObject());
             }
 
             @Override
             public void onError(int errorCode) {
+                if (isStaleSession()) return;
                 isSpeechActive = false;
                 if (!FloatingBubbleService.isSessionActive()) {
                     AiForegroundService.setWakeListenerPaused(false);
                 }
                 JSObject err = new JSObject();
+                err.put("sessionId", bridgeSid);
                 err.put("code", errorCode);
+                err.put("timestamp", System.currentTimeMillis());
                 notifyListeners("nativeSpeechError", err);
+                emitSpeechStateEvent("error", bridgeSid, errorCode, "", "SpeechRecognizer error code " + errorCode);
             }
 
             @Override
@@ -1830,15 +1931,22 @@ public class ViLuongBridgePlugin extends Plugin {
         isSpeechActive = true;
         JSObject ret = new JSObject();
         ret.put("started", true);
+        ret.put("sessionId", bridgeSid);
         call.resolve(ret);
     }
 
     @PluginMethod
     public void stopNativeSpeechRecognition(PluginCall call) {
+        long sid = speechSessionSeq.get();
+        speechSessionSeq.incrementAndGet();
+        boolean wasActive = isSpeechActive;
         isSpeechActive = false;
         AudioCoordinator.getInstance(getContext()).stopCommandRecognition();
         if (!FloatingBubbleService.isSessionActive()) {
             AiForegroundService.setWakeListenerPaused(false);
+        }
+        if (wasActive) {
+            emitSpeechStateEvent("stopped", sid, 0, "", "Đã dừng phiên nghe");
         }
         JSObject ret = new JSObject();
         ret.put("stopped", true);
@@ -2743,12 +2851,39 @@ public class ViLuongBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void pauseEmbeddedBrowserMedia(PluginCall call) {
+        EmbeddedBrowserManager.getInstance().pauseEmbeddedMedia();
+        JSObject ret = new JSObject();
+        ret.put("paused", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void openOfficialAppOrWeb(PluginCall call) {
         String packageName = call.getString("packageName", "");
         String url = call.getString("url", "");
         boolean opened = EmbeddedBrowserManager.openOfficialAppOrWeb(getActivity(), packageName, url);
         JSObject ret = new JSObject();
         ret.put("opened", opened);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void setSystemBarAppearance(PluginCall call) {
+        String statusBarColor = call.getString("statusBarColor", "#EDE9FE");
+        String navigationBarColor = call.getString("navigationBarColor", "#F0F9FF");
+        boolean darkIcons = Boolean.TRUE.equals(call.getBoolean("darkIcons", true));
+        Activity act = getActivity();
+        if (act instanceof MainActivity) {
+            ((MainActivity) act).applySystemBarAppearance(
+                statusBarColor,
+                navigationBarColor,
+                darkIcons,
+                true
+            );
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
         call.resolve(ret);
     }
 }

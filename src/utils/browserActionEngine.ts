@@ -6,6 +6,7 @@ export type BuiltInSearchSourceId =
   | 'shopee'
   | 'lazada'
   | 'tiktok'
+  | 'tiki'
   | 'sendo'
   | 'youtube'
   | 'more';
@@ -45,7 +46,7 @@ export interface RealWebSearchResult {
   url: string;
   domain: string;
   snippet?: string;
-  sourcePlatform?: 'web' | 'shopee' | 'lazada' | 'tiktok' | 'sendo' | 'youtube' | 'other';
+  sourcePlatform?: 'web' | 'shopee' | 'lazada' | 'tiktok' | 'tiki' | 'sendo' | 'youtube' | 'other';
 }
 
 export interface RealYouTubeVideoResult {
@@ -154,16 +155,6 @@ export const BUILTIN_SOURCES: BuiltInSourceMeta[] = [
     accentClass: 'from-sky-500 to-violet-600',
   },
   {
-    id: 'web',
-    label: 'Web',
-    shortLabel: 'Web',
-    domain: 'www.google.com',
-    homeUrl: 'https://www.google.com',
-    isEcommerce: false,
-    blocksWebIframe: true,
-    accentClass: 'from-blue-500 to-cyan-500',
-  },
-  {
     id: 'shopee',
     label: 'Shopee',
     shortLabel: 'Shopee',
@@ -173,17 +164,6 @@ export const BUILTIN_SOURCES: BuiltInSourceMeta[] = [
     isEcommerce: true,
     blocksWebIframe: true,
     accentClass: 'from-orange-500 to-red-500',
-  },
-  {
-    id: 'lazada',
-    label: 'Lazada',
-    shortLabel: 'Lazada',
-    domain: 'www.lazada.vn',
-    packageName: 'com.lazada.android',
-    homeUrl: 'https://www.lazada.vn',
-    isEcommerce: true,
-    blocksWebIframe: true,
-    accentClass: 'from-indigo-600 to-pink-500',
   },
   {
     id: 'tiktok',
@@ -197,6 +177,28 @@ export const BUILTIN_SOURCES: BuiltInSourceMeta[] = [
     accentClass: 'from-slate-900 to-rose-600',
   },
   {
+    id: 'lazada',
+    label: 'Lazada',
+    shortLabel: 'Lazada',
+    domain: 'www.lazada.vn',
+    packageName: 'com.lazada.android',
+    homeUrl: 'https://www.lazada.vn',
+    isEcommerce: true,
+    blocksWebIframe: true,
+    accentClass: 'from-indigo-600 to-pink-500',
+  },
+  {
+    id: 'tiki',
+    label: 'Tiki',
+    shortLabel: 'Tiki',
+    domain: 'tiki.vn',
+    packageName: 'vn.tiki.app.tikiandroid',
+    homeUrl: 'https://tiki.vn',
+    isEcommerce: true,
+    blocksWebIframe: true,
+    accentClass: 'from-sky-500 to-blue-600',
+  },
+  {
     id: 'sendo',
     label: 'Sendo',
     shortLabel: 'Sendo',
@@ -206,6 +208,16 @@ export const BUILTIN_SOURCES: BuiltInSourceMeta[] = [
     isEcommerce: true,
     blocksWebIframe: true,
     accentClass: 'from-red-600 to-rose-500',
+  },
+  {
+    id: 'web',
+    label: 'Web',
+    shortLabel: 'Web',
+    domain: 'www.google.com',
+    homeUrl: 'https://www.google.com',
+    isEcommerce: false,
+    blocksWebIframe: true,
+    accentClass: 'from-blue-500 to-cyan-500',
   },
   {
     id: 'youtube',
@@ -229,15 +241,6 @@ export const BUILTIN_SOURCES: BuiltInSourceMeta[] = [
 ];
 
 export const DEFAULT_CUSTOM_SOURCES: CustomBrowserSource[] = [
-  {
-    id: 'custom:tiki',
-    name: 'Tiki',
-    domain: 'tiki.vn',
-    searchUrlTemplate: 'https://tiki.vn/search?q={query}',
-    packageName: 'vn.tiki.app.tikiandroid',
-    enabled: false,
-    builtin: true,
-  },
   {
     id: 'custom:chotot',
     name: 'Chợ Tốt',
@@ -465,6 +468,28 @@ export function buildPlatformSearchUrl(
         params.set('ltprice', String(Math.round(filters.maxPrice)));
       }
       return `https://www.sendo.vn/tim-kiem?${params.toString()}`;
+    }
+
+    case 'tiki': {
+      if (!query) return 'https://tiki.vn';
+      const params = new URLSearchParams();
+      params.set('q', query);
+      if (filters.sort === 'price_asc') {
+        params.set('sort', 'price,asc');
+      } else if (filters.sort === 'price_desc') {
+        params.set('sort', 'price,desc');
+      } else if (filters.sort === 'sales') {
+        params.set('sort', 'top_seller');
+      }
+      if (filters.mallOnly) {
+        params.set('tiki_now', '1');
+      }
+      if ((filters.minPrice && filters.minPrice > 0) || (filters.maxPrice && filters.maxPrice > 0)) {
+        const minStr = filters.minPrice && filters.minPrice > 0 ? String(Math.round(filters.minPrice)) : '0';
+        const maxStr = filters.maxPrice && filters.maxPrice > 0 ? String(Math.round(filters.maxPrice)) : '';
+        params.set('price', `${minStr},${maxStr}`);
+      }
+      return `https://tiki.vn/search?${params.toString()}`;
     }
 
     case 'youtube': {
@@ -719,10 +744,7 @@ function detectMentionedSource(
   if (norm.includes('tiktok shop') || norm.includes('tiktok')) return 'tiktok';
   if (norm.includes('sendo') || norm.includes('senmall')) return 'sendo';
   if (norm.includes('youtube')) return 'youtube';
-  if (norm.includes('tiki')) {
-    const tiki = customSources.find((c) => c.id === 'custom:tiki');
-    if (tiki) return tiki.id;
-  }
+  if (norm.includes('tiki')) return 'tiki';
   if (norm.includes('cho tot')) {
     const ct = customSources.find((c) => c.id === 'custom:chotot');
     if (ct) return ct.id;
@@ -1139,6 +1161,7 @@ export function parseAssistantBrowserAction(
       targetSource === 'shopee' ||
       targetSource === 'lazada' ||
       targetSource === 'tiktok' ||
+      targetSource === 'tiki' ||
       targetSource === 'sendo' ||
       targetSource.startsWith('custom:');
 
@@ -1148,7 +1171,7 @@ export function parseAssistantBrowserAction(
         : `Đang tìm "${query}" trên Web (Google) ngay trong trình duyệt trợ lý.`
       : isEcommerceTab
         ? `Đang mở trang tìm kiếm công khai của ${sourceLabel} cho "${query}"${filterPhrase} ngay trong trình duyệt nội bộ.`
-        : `Đang tìm "${query}"${filterPhrase} trên ${sourceLabel} ngay trong trình duyệt trợ lý. Anh có thể chuyển từng tab Shopee, Lazada, TikTok Shop, Sendo, Web hoặc YouTube để xem.`;
+        : `Đang tìm "${query}"${filterPhrase} trên ${sourceLabel} ngay trong trình duyệt trợ lý. Anh có thể chuyển từng tab Shopee, TikTok Shop, Lazada, Tiki, Sendo, Web hoặc YouTube để xem.`;
 
     return {
       type: 'search',

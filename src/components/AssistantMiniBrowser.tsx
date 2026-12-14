@@ -78,10 +78,13 @@ import {
   nativeOpenEmbeddedBrowser,
   nativeOpenExternalUrl,
   nativeOpenOfficialAppOrWeb,
+  nativePauseEmbeddedBrowserMedia,
   nativeReloadEmbeddedBrowser,
   nativeSetEmbeddedBrowserBounds,
   supportsNativeEmbeddedBrowser,
 } from '../utils/capacitorBridge';
+import { pauseMusicForExternalWebMedia } from '../services/mediaPlayerStore';
+import { registerBackModalHandler } from '../utils/backNavigation';
 import { showFloatingToast } from '../services/toastBus';
 
 export interface MiniBrowserContextSnapshot {
@@ -103,6 +106,7 @@ export interface AssistantMiniBrowserHandle {
 interface AssistantMiniBrowserProps {
   open: boolean;
   isTabActive?: boolean;
+  fullScreenMode?: boolean;
   onClose: () => void;
   onStatusToast?: (msg: string) => void;
 }
@@ -185,6 +189,7 @@ function isDirectWebViewSource(source: BrowserSourceId): boolean {
     source === 'shopee' ||
     source === 'lazada' ||
     source === 'tiktok' ||
+    source === 'tiki' ||
     source === 'sendo' ||
     source.startsWith('custom:')
   );
@@ -193,7 +198,7 @@ function isDirectWebViewSource(source: BrowserSourceId): boolean {
 export const AssistantMiniBrowser = forwardRef<
   AssistantMiniBrowserHandle,
   AssistantMiniBrowserProps
->(({ open, isTabActive = true, onClose, onStatusToast }, ref) => {
+>(({ open, isTabActive = true, fullScreenMode = false, onClose, onStatusToast }, ref) => {
   const [tabs, setTabs] = useState<BrowserTabState[]>(() => [createEmptyTab('all')]);
   const [activeTabId, setActiveTabId] = useState<string>(() => tabs[0].id);
   const [expanded, setExpanded] = useState(true);
@@ -530,6 +535,9 @@ export const AssistantMiniBrowser = forwardRef<
       const targetUrl = openAsDirectPage
         ? buildPlatformSearchUrl(nextSource, effectiveQuery, nextFilters, customSourcesRef.current)
         : null;
+      if (nextSource === 'tiktok' || (targetUrl && /tiktok\.com|youtube\.com|youtu\.be/i.test(targetUrl))) {
+        pauseMusicForExternalWebMedia();
+      }
       const sourceLabel = getSourceLabel(nextSource, customSourcesRef.current);
 
       const snap: NavSnapshot = {
@@ -586,6 +594,9 @@ export const AssistantMiniBrowser = forwardRef<
       setNativeAlert(null);
 
       const ytId = extractYouTubeVideoId(safe);
+      if (ytId || /tiktok\.com|youtube\.com|youtu\.be|facebook\.com\/(watch|reel)/i.test(safe)) {
+        pauseMusicForExternalWebMedia();
+      }
       const domain = extractDomainFromUrl(safe);
       const label = (title || domain).trim();
       const snap: NavSnapshot = {
@@ -979,10 +990,35 @@ export const AssistantMiniBrowser = forwardRef<
   }, [useNativeWv]);
 
   useEffect(() => {
-    if (!open && useNativeWv) {
+    if ((!open || !isTabActive) && useNativeWv) {
+      nativePauseEmbeddedBrowserMedia();
       nativeSetEmbeddedBrowserBounds({ x: 0, y: 0, width: 0, height: 0, visible: false });
     }
-  }, [open, useNativeWv]);
+  }, [open, isTabActive, useNativeWv]);
+
+  // Ensure Android hardware Back / swipe-back exits fullscreen video cleanly or steps back without black screen
+  useEffect(() => {
+    if (!open || !isTabActive) return;
+    const hasInnerNav =
+      Boolean(activeTab?.videoId) ||
+      nativeCanGoBack ||
+      (activeTab?.navIndex ?? 0) > 0 ||
+      Boolean(showHistory);
+    if (!hasInnerNav) return;
+
+    return registerBackModalHandler('assistant-mini-browser-inner', () => {
+      if (typeof document !== 'undefined' && document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+        return true;
+      }
+      if (showHistory) {
+        setShowHistory(false);
+        return true;
+      }
+      void handleGoBack();
+      return true;
+    });
+  }, [open, isTabActive, activeTab?.videoId, activeTab?.navIndex, nativeCanGoBack, showHistory, handleGoBack]);
 
   // Imperative AI Action Dispatcher API for TabAssistant
   useImperativeHandle(
@@ -1197,7 +1233,7 @@ export const AssistantMiniBrowser = forwardRef<
     { id: 'sales', label: 'Bán chạy' },
   ];
 
-  const groupedWebByPlatform = (['shopee', 'lazada', 'tiktok', 'sendo', 'web'] as const)
+  const groupedWebByPlatform = (['shopee', 'tiktok', 'lazada', 'tiki', 'sendo', 'web'] as const)
     .map((key) => ({
       key,
       label:
@@ -1210,12 +1246,22 @@ export const AssistantMiniBrowser = forwardRef<
     }))
     .filter((g) => g.items.length > 0);
 
+  const activeEcommerceMeta = BUILTIN_SOURCES.find(
+    (s) => s.id === activeTab.source && s.isEcommerce
+  );
+
   return (
     <section
       aria-label="Trình duyệt web và tìm kiếm đa sàn"
       data-no-tab-swipe="true"
       className={`app-card overflow-hidden flex flex-col border border-white/60 shadow-[0_18px_48px_rgba(37,99,235,0.18)] transition-all duration-300 ${
-        expanded ? 'min-h-[66vh] max-h-[80vh]' : 'min-h-[380px] max-h-[54vh]'
+        fullScreenMode
+          ? expanded
+            ? 'min-h-[calc(100dvh-158px)]'
+            : 'min-h-[420px]'
+          : expanded
+            ? 'min-h-[66vh] max-h-[80vh]'
+            : 'min-h-[380px] max-h-[54vh]'
       }`}
     >
       {/* 1. Multi-tab strip + Window actions */}
@@ -1278,19 +1324,21 @@ export const AssistantMiniBrowser = forwardRef<
           >
             {expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              if (useNativeWv) {
-                nativeSetEmbeddedBrowserBounds({ x: 0, y: 0, width: 0, height: 0, visible: false });
-              }
-              onClose();
-            }}
-            aria-label="Đóng trình duyệt thu nhỏ"
-            className="p-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/30 text-rose-700 dark:text-rose-300 border border-rose-300/50 cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
+          {!fullScreenMode && (
+            <button
+              type="button"
+              onClick={() => {
+                if (useNativeWv) {
+                  nativeSetEmbeddedBrowserBounds({ x: 0, y: 0, width: 0, height: 0, visible: false });
+                }
+                onClose();
+              }}
+              aria-label="Đóng trình duyệt thu nhỏ"
+              className="p-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/30 text-rose-700 dark:text-rose-300 border border-rose-300/50 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -1500,6 +1548,34 @@ export const AssistantMiniBrowser = forwardRef<
           Mở rộng
         </button>
       </div>
+
+      {/* Dedicated Open App button for active E-Commerce platform */}
+      {activeEcommerceMeta && (
+        <div className="px-2.5 py-1.5 bg-white/35 dark:bg-slate-900/40 border-b border-white/25 flex items-center justify-between gap-2 shrink-0">
+          <span className="text-[11px] font-bold truncate">
+            Sàn {activeEcommerceMeta.label}
+            {activeTab.query ? `: "${activeTab.query}"` : ''}
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              void nativeOpenOfficialAppOrWeb(
+                buildPlatformSearchUrl(
+                  activeEcommerceMeta.id,
+                  activeTab.query,
+                  activeTab.filters,
+                  customSources
+                ),
+                activeEcommerceMeta.packageName
+              )
+            }
+            className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold text-white bg-gradient-to-r ${activeEcommerceMeta.accentClass} shadow-sm flex items-center gap-1.5 shrink-0 cursor-pointer`}
+          >
+            <Smartphone className="w-3.5 h-3.5" />
+            <span>Mở app {activeEcommerceMeta.label}</span>
+          </button>
+        </div>
+      )}
 
       {/* 5. Quick filter bar when a search query is active */}
       {activeTab.query && activeTab.source !== 'more' && activeTab.source !== 'youtube' && !showHistory && (
@@ -1892,19 +1968,29 @@ export const AssistantMiniBrowser = forwardRef<
               <p className="text-xs font-extrabold min-w-0 flex-1 line-clamp-2">
                 {activeTab.pageTitle}
               </p>
-              <button
-                type="button"
-                onClick={() =>
-                  void nativeOpenOfficialAppOrWeb(
-                    `https://www.youtube.com/watch?v=${activeTab.videoId}`,
-                    'com.google.android.youtube'
-                  )
-                }
-                className="btn-glass-secondary px-2.5 py-1.5 text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
-              >
-                <Smartphone className="w-3.5 h-3.5" />
-                Mở trên YouTube
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleGoBack()}
+                  className="btn-glass-secondary px-2.5 py-1.5 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Đóng video
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void nativeOpenOfficialAppOrWeb(
+                      `https://www.youtube.com/watch?v=${activeTab.videoId}`,
+                      'com.google.android.youtube'
+                    )
+                  }
+                  className="btn-glass-secondary px-2.5 py-1.5 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Smartphone className="w-3.5 h-3.5" />
+                  Mở trên YouTube
+                </button>
+              </div>
             </div>
           </div>
         ) : activeTab.pageUrl ? (
@@ -1958,7 +2044,7 @@ export const AssistantMiniBrowser = forwardRef<
                       className="btn-glass-3d px-3.5 py-2 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
                     >
                       <Smartphone className="w-3.5 h-3.5" />
-                      Mở bằng ứng dụng chính thức
+                      {`Mở app ${getSourceLabel(activeTab.source, customSources)}`}
                     </button>
                   )}
                   <button

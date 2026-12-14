@@ -41,6 +41,9 @@ interface TabNotificationsProps {
   onSpeakText: (text: string) => void;
   onReportAppError?: (kind: 'mic_permission' | 'notif_permission', msg?: string) => void;
   onOpenAssistantTab?: () => void;
+  onMarkAsRead?: (item: NotificationItem) => void;
+  onMarkAllAsRead?: () => void;
+  onOpenHistoryTab?: () => void;
 }
 
 export const TabNotifications: React.FC<TabNotificationsProps> = ({
@@ -58,6 +61,9 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
   onSpeakText,
   onReportAppError,
   onOpenAssistantTab,
+  onMarkAsRead,
+  onMarkAllAsRead,
+  onOpenHistoryTab,
 }) => {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [scanningApps, setScanningApps] = useState(false);
@@ -79,7 +85,9 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
 
   const selectedApps = apps.filter((a) => a.installed && a.selected);
   const selectedPackageSet = new Set(selectedApps.map((a) => a.packageName));
-  const visibleNotifications = notifications.filter((n) => selectedPackageSet.has(n.packageName));
+  const visibleNotifications = notifications.filter(
+    (n) => selectedPackageSet.has(n.packageName) && !n.readAloud
+  );
 
   useEffect(() => {
     setGpsPermanentlyDenied(Boolean(settings.permissions.gpsPermanentlyDenied));
@@ -163,7 +171,7 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
       return;
     }
 
-    if (typeof navigator !== 'undefined' && 'permissions' in navigator) {
+    if (!isNativeAndroid() && typeof navigator !== 'undefined' && 'permissions' in navigator) {
       try {
         const [micPerm, geoPerm, savedGpsPref] = await Promise.all([
           navigator.permissions.query({ name: 'microphone' as PermissionName }).catch(() => null),
@@ -549,19 +557,19 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
                 key={perm.key}
                 className="app-card-muted p-3.5 space-y-2"
               >
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <Icon3D name={perm.icon} size={36} />
-                    <div className="min-w-0">
-                      <p className="text-sm font-bold truncate">{perm.label}</p>
-                      <p className="text-[11px] app-text-muted truncate">{perm.desc}</p>
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <Icon3D name={perm.icon} size={36} className="shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-bold leading-snug">{perm.label}</p>
+                      <p className="text-[11px] app-text-muted leading-snug">{perm.desc}</p>
                     </div>
                   </div>
                   {perm.key === 'microphone' ? (
                     <button
                       type="button"
                       onClick={() => onOpenAssistantTab?.()}
-                      className="btn-glass-secondary px-2.5 py-1.5 text-[11px] font-extrabold cursor-pointer shrink-0"
+                      className="btn-glass-secondary px-2.5 py-1.5 text-[11px] font-extrabold cursor-pointer shrink-0 whitespace-nowrap"
                     >
                       {active ? 'Đã cấp · Tab Trợ lý →' : 'Mở Tab Trợ lý →'}
                     </button>
@@ -574,8 +582,8 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
                   )}
                 </div>
                 {showOpenSettingsBtn && (
-                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/40">
-                    <span className="text-[11px] font-bold text-rose-700 dark:text-rose-300">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/40">
+                    <span className="text-[11px] font-bold text-rose-700 dark:text-rose-300 min-w-0 flex-1">
                       {gpsStatusNote || 'Quyền Vị trí bị từ chối vĩnh viễn.'}
                     </span>
                     <button
@@ -593,8 +601,8 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
           })}
         </div>
 
-        <div className="app-card-muted p-4 rounded-[20px] border border-violet-300/50 dark:border-violet-500/30 flex items-center justify-between gap-3 mt-3">
-          <div className="min-w-0 space-y-0.5">
+        <div className="app-card-muted p-4 rounded-[20px] border border-violet-300/50 dark:border-violet-500/30 flex items-start sm:items-center justify-between gap-3 mt-3">
+          <div className="min-w-0 flex-1 space-y-0.5">
             <p className="text-xs sm:text-sm font-extrabold uppercase tracking-tight">
               ĐỌC THÔNG BÁO KHI BẬT KHÔNG LÀM PHIỀN
             </p>
@@ -689,6 +697,15 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {visibleNotifications.length > 0 && onMarkAllAsRead && (
+                <button
+                  type="button"
+                  onClick={onMarkAllAsRead}
+                  className="btn-glass-secondary min-h-[38px] px-3 text-xs font-extrabold cursor-pointer whitespace-nowrap"
+                >
+                  Đánh dấu tất cả đã đọc ({visibleNotifications.length})
+                </button>
+              )}
               {onReplayLastNotificationTenTimes && (
                 <button
                   type="button"
@@ -742,7 +759,7 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
           <div className="space-y-2.5">
             {visibleNotifications.length === 0 ? (
               <p className="text-sm app-text-muted py-6 text-center">
-                Chưa có thông báo mới từ các ứng dụng đã chọn.
+                Không còn thông báo chưa đọc nào từ các ứng dụng đã chọn.
               </p>
             ) : (
               visibleNotifications.map((item) => (
@@ -764,31 +781,44 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
                     <p className="text-sm font-extrabold mt-0.5">{item.sender}</p>
                     <p className="text-sm mt-0.5">{item.message}</p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onReadNotification(item)}
-                    className="btn-glass-3d min-h-[42px] px-3.5 text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer whitespace-nowrap"
-                  >
-                    <Icon3D name="speaker" size={28} />
-                    <span>Đọc thành tiếng</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {onMarkAsRead && (
+                      <button
+                        type="button"
+                        onClick={() => onMarkAsRead(item)}
+                        className="btn-glass-secondary min-h-[42px] px-3 text-xs font-bold cursor-pointer whitespace-nowrap"
+                      >
+                        Đánh dấu đã đọc
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onReadNotification(item)}
+                      className="btn-glass-3d min-h-[42px] px-3.5 text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <Icon3D name="speaker" size={28} />
+                      <span>Đọc thành tiếng</span>
+                    </button>
+                  </div>
                 </div>
               ))
             )}
           </div>
 
-          {notificationLogs.length > 0 && (
-            <div className="pt-2 border-t border-white/40 space-y-2">
-              <p className="text-xs font-extrabold">Nhật ký vừa nhận:</p>
-              <div className="max-h-32 overflow-y-auto space-y-1.5 pr-1">
-                {notificationLogs.slice(0, 10).map((log) => (
-                  <p key={log.id} className="app-card-muted px-3 py-1.5 text-[11px] font-mono">
-                    {log.logLine}
-                  </p>
-                ))}
-              </div>
-            </div>
-          )}
+          <div className="pt-3 border-t border-white/40 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs app-text-muted">
+              Thông báo đã đọc được chuyển toàn bộ sang tab <strong>Lịch sử</strong> ({notificationLogs.length} mục).
+            </p>
+            {onOpenHistoryTab && (
+              <button
+                type="button"
+                onClick={onOpenHistoryTab}
+                className="btn-glass-secondary min-h-[36px] px-3 text-xs font-extrabold cursor-pointer whitespace-nowrap"
+              >
+                Mở tab Lịch sử ({notificationLogs.length}) →
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -865,14 +895,14 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-3">
-            <p className="text-xs app-text-muted font-semibold">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs app-text-muted font-semibold min-w-0 flex-1">
               {weather ? `${weather.city}: ${weather.tempC}°C · ${weather.condition}` : 'Sẵn sàng kiểm tra thời tiết GPS.'}
             </p>
             <button
               type="button"
               onClick={onTriggerRainAlert}
-              className="btn-glass-3d min-h-[42px] px-4 text-xs font-bold cursor-pointer whitespace-nowrap"
+              className="btn-glass-3d min-h-[42px] px-4 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
             >
               Thử cảnh báo mưa
             </button>

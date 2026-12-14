@@ -182,7 +182,7 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
   } | null>(null);
   const [loadingStructure, setLoadingStructure] = useState(false);
   const [aiProviders, setAiProviders] = useState<AiProviderStatusItem[]>([
-    { id: 'gemini', index: 1, name: 'Google Gemini', tier: 'Free Tier', envVar: 'GEMINI_API_KEY', keyPortalUrl: 'https://aistudio.google.com/apikey', configured: false, model: 'gemini-4-hydrogen' },
+    { id: 'gemini', index: 1, name: 'Google Gemini', tier: 'Free Tier', envVar: 'GEMINI_API_KEY', keyPortalUrl: 'https://aistudio.google.com/apikey', configured: false, model: 'gemini-2.5-flash' },
     { id: 'groq', index: 2, name: 'Groq Free', tier: 'Free Tier', envVar: 'GROQ_API_KEY', keyPortalUrl: 'https://console.groq.com/keys', configured: false, model: 'llama-3.3-70b-versatile' },
     { id: 'openrouter', index: 3, name: 'OpenRouter Free', tier: 'Free Tier', envVar: 'OPENROUTER_API_KEY', keyPortalUrl: 'https://openrouter.ai/keys', configured: false, model: 'meta-llama/llama-3.3-70b-instruct:free' },
     { id: 'huggingface', index: 4, name: 'Hugging Face', tier: 'Free Tier', envVar: 'HUGGINGFACE_API_KEY', keyPortalUrl: 'https://huggingface.co/settings/tokens', configured: false, model: 'Qwen/Qwen2.5-72B-Instruct' },
@@ -1394,10 +1394,10 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
       {/* Row 1: Google Account + Cloud Sync + Server AI Health */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="app-card p-5 space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <Icon3D name="google" size={48} />
-              <div>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0 flex-1">
+              <Icon3D name="google" size={48} className="shrink-0" />
+              <div className="min-w-0 flex-1">
                 <h2 className="text-base font-extrabold">Tài khoản Google & Trạng thái AI</h2>
                 <p className="text-xs app-text-muted">Thông tin chủ cửa hàng & kết nối Gemini máy chủ</p>
               </div>
@@ -1406,7 +1406,7 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
               type="button"
               disabled={aiHealth.checking}
               onClick={() => void checkAiHealth(true)}
-              className="btn-glass-secondary min-h-[40px] px-3.5 text-xs font-bold flex items-center gap-2 cursor-pointer shrink-0 disabled:opacity-60"
+              className="btn-glass-secondary min-h-[40px] px-3.5 text-xs font-bold flex items-center gap-2 cursor-pointer self-start sm:self-auto shrink-0 disabled:opacity-60"
             >
               <Icon3D name="key" size={28} className={aiHealth.checking ? 'animate-pulse' : ''} />
               <span>{aiHealth.checking ? 'Đang thử...' : 'Thử kết nối lại Online'}</span>
@@ -1477,10 +1477,10 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
                 : 'bg-amber-500/18 border-amber-400/50 text-amber-800 dark:text-amber-200'
             }`}
           >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Icon3D name="sparkle" size={28} />
-                <div className="min-w-0">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <Icon3D name="sparkle" size={28} className="shrink-0" />
+                <div className="min-w-0 flex-1">
                   <p>
                     API Key:{' '}
                     {aiHealth.checking
@@ -1494,7 +1494,7 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
                   <p className="text-[11px] font-semibold opacity-85 mt-0.5">{aiHealth.message}</p>
                 </div>
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1.5 self-start sm:self-auto shrink-0">
                 <button
                   type="button"
                   onClick={triggerOpenDiagnosticsDrawer}
@@ -1827,111 +1827,109 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
           </div>
 
           {/* Chinese ROM Battery Optimization */}
-          <div className="app-card-muted p-4 space-y-2">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Icon3D name="battery" size={36} />
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <p className="text-xs font-extrabold">
-                      Tối ưu hóa pin Android → Không được phép
-                    </p>
-                    <span
-                      className={`text-[10px] font-extrabold px-2 py-0.5 rounded-md ${
-                        settings.permissions.batteryUnrestricted
-                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                      }`}
-                    >
-                      {settings.permissions.batteryUnrestricted ? 'Đã miễn tối ưu ✓' : 'Đang bị tối ưu'}
-                    </span>
-                  </div>
-                  <p className="text-[11px] app-text-muted">
-                    Giúp dịch vụ "OK Trợ lý" và Đọc thông báo hạn chế bị Android / HONOR MagicOS / Xiaomi / OPPO / Vivo tạm dừng. Lưu ý: miễn tối ưu pin không đảm bảo chạy nền vĩnh viễn trong chế độ tiết kiệm pin cực đoan.
+          <div className="app-card-muted p-4 space-y-3">
+            <div className="flex items-start gap-3 w-full">
+              <Icon3D name="battery" size={36} className="shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs font-extrabold leading-snug">
+                    Tối ưu hóa pin Android → Không được phép
                   </p>
-                  {batteryStatusNote && (
-                    <p className="text-[11px] font-bold text-sky-700 dark:text-sky-300 pt-0.5">
-                      {batteryStatusNote}
-                    </p>
-                  )}
+                  <span
+                    className={`text-[10px] font-extrabold px-2 py-0.5 rounded-md ${
+                      settings.permissions.batteryUnrestricted
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    {settings.permissions.batteryUnrestricted ? 'Đã miễn tối ưu ✓' : 'Đang bị tối ưu'}
+                  </span>
                 </div>
+                <p className="text-[11px] app-text-muted leading-relaxed">
+                  Giúp dịch vụ "OK Trợ lý" và Đọc thông báo hạn chế bị Android / HONOR MagicOS / Xiaomi / OPPO / Vivo tạm dừng. Lưu ý: miễn tối ưu pin không đảm bảo chạy nền vĩnh viễn trong chế độ tiết kiệm pin cực đoan.
+                </p>
+                {batteryStatusNote && (
+                  <p className="text-[11px] font-bold text-sky-700 dark:text-sky-300 pt-0.5 leading-snug">
+                    {batteryStatusNote}
+                  </p>
+                )}
               </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const bridge = getBridge();
-                    if (!isNativeAndroid() || !bridge?.requestIgnoreBatteryOptimization) {
-                      setBatteryStatusNote('Chỉ hoạt động khi cài đặt bản APK trên thiết bị Android.');
-                      return;
+            </div>
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={async () => {
+                  const bridge = getBridge();
+                  if (!isNativeAndroid() || !bridge?.requestIgnoreBatteryOptimization) {
+                    setBatteryStatusNote('Chỉ hoạt động khi cài đặt bản APK trên thiết bị Android.');
+                    return;
+                  }
+                  try {
+                    const res = await bridge.requestIgnoreBatteryOptimization();
+                    const ignored = Boolean(res?.ignored);
+                    onUpdateSettings({
+                      permissions: {
+                        ...settings.permissions,
+                        background247: ignored,
+                        batteryUnrestricted: ignored,
+                      },
+                    });
+                    if (ignored) {
+                      setBatteryStatusNote('Ứng dụng đã nằm trong mục Không được phép tối ưu hóa pin ✓.');
+                    } else if (res?.opened) {
+                      setBatteryStatusNote(
+                        res.usedFallback
+                          ? 'Đã mở danh sách Tối ưu hóa pin. Anh tìm VĨ LƯƠNG Ai BUSINESS → chọn "Không được phép", trạng thái sẽ tự cập nhật khi quay lại.'
+                          : 'Anh chọn "Cho phép" trong hộp thoại Android vừa mở rồi quay lại để xác nhận.'
+                      );
+                    } else {
+                      setBatteryStatusNote('Không mở được hộp thoại hệ thống. Anh bấm "Cài đặt nền OEM" để mở thủ công.');
                     }
-                    try {
-                      const res = await bridge.requestIgnoreBatteryOptimization();
-                      const ignored = Boolean(res?.ignored);
-                      onUpdateSettings({
-                        permissions: {
-                          ...settings.permissions,
-                          background247: ignored,
-                          batteryUnrestricted: ignored,
-                        },
-                      });
-                      if (ignored) {
-                        setBatteryStatusNote('Ứng dụng đã nằm trong mục Không được phép tối ưu hóa pin ✓.');
-                      } else if (res?.opened) {
-                        setBatteryStatusNote(
-                          res.usedFallback
-                            ? 'Đã mở danh sách Tối ưu hóa pin. Anh tìm VĨ LƯƠNG Ai BUSINESS → chọn "Không được phép", trạng thái sẽ tự cập nhật khi quay lại.'
-                            : 'Anh chọn "Cho phép" trong hộp thoại Android vừa mở rồi quay lại để xác nhận.'
-                        );
-                      } else {
-                        setBatteryStatusNote('Không mở được hộp thoại hệ thống. Anh bấm "Cài đặt pin" để mở thủ công.');
-                      }
-                    } catch {
-                      setBatteryStatusNote('Không thể gọi hộp thoại tối ưu pin. Anh mở Cài đặt Android → Pin → Tối ưu hóa pin.');
-                    }
-                  }}
-                  className="btn-glass-3d min-h-[38px] px-3 text-xs font-bold cursor-pointer whitespace-nowrap"
-                >
-                  {settings.permissions.batteryUnrestricted ? 'Kiểm tra lại' : 'Xin miễn tối ưu'}
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (!isNativeAndroid()) {
-                      setBatteryStatusNote('Mở trên APK Android: Cài đặt → Pin → Khởi chạy ứng dụng → Tắt tự động.');
-                      return;
-                    }
-                    const honor = await nativeOpenHonorBackgroundSettings();
-                    if (!honor?.opened) {
-                      await nativeOpenBatteryOptimizationSettings();
-                    }
-                    setBatteryStatusNote('Trên HONOR/MagicOS: vào Khởi chạy ứng dụng → tắt Quản lý tự động → bật Tự khởi chạy & Chạy nền.');
-                  }}
-                  className="btn-glass-secondary min-h-[38px] px-3 text-xs font-bold cursor-pointer whitespace-nowrap"
-                >
-                  Cài đặt nền OEM
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const bridge = getBridge();
-                    if (!isNativeAndroid() || !bridge?.showFloatingBubble) {
-                      setBatteryStatusNote('Thử bong bóng nổi hệ thống chỉ khả dụng trên APK Android.');
-                      return;
-                    }
-                    const res = await bridge.showFloatingBubble({ visible: true, trigger: 'settings_test' });
-                    if (res?.permissionRequired) {
-                      setBatteryStatusNote('Chưa cấp quyền "Hiển thị trên ứng dụng khác". Đang mở cài đặt...');
-                      await bridge.requestOverlayPermission?.().catch(() => {});
-                    } else if (res?.shown) {
-                      setBatteryStatusNote('Đã bật bong bóng Liquid Glass 3D thật (tự ẩn sau 7 giây nếu không nói).');
-                    }
-                  }}
-                  className="btn-glass-secondary min-h-[38px] px-3 text-xs font-bold cursor-pointer whitespace-nowrap"
-                >
-                  Thử bong bóng 3D
-                </button>
-              </div>
+                  } catch {
+                    setBatteryStatusNote('Không thể gọi hộp thoại tối ưu pin. Anh mở Cài đặt Android → Pin → Tối ưu hóa pin.');
+                  }
+                }}
+                className="btn-glass-3d min-h-[38px] px-3 text-xs font-bold cursor-pointer whitespace-nowrap"
+              >
+                {settings.permissions.batteryUnrestricted ? 'Kiểm tra lại' : 'Xin miễn tối ưu'}
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!isNativeAndroid()) {
+                    setBatteryStatusNote('Mở trên APK Android: Cài đặt → Pin → Khởi chạy ứng dụng → Tắt tự động.');
+                    return;
+                  }
+                  const honor = await nativeOpenHonorBackgroundSettings();
+                  if (!honor?.opened) {
+                    await nativeOpenBatteryOptimizationSettings();
+                  }
+                  setBatteryStatusNote('Trên HONOR/MagicOS: vào Khởi chạy ứng dụng → tắt Quản lý tự động → bật Tự khởi chạy & Chạy nền.');
+                }}
+                className="btn-glass-secondary min-h-[38px] px-3 text-xs font-bold cursor-pointer whitespace-nowrap"
+              >
+                Cài đặt nền OEM
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const bridge = getBridge();
+                  if (!isNativeAndroid() || !bridge?.showFloatingBubble) {
+                    setBatteryStatusNote('Thử bong bóng nổi hệ thống chỉ khả dụng trên APK Android.');
+                    return;
+                  }
+                  const res = await bridge.showFloatingBubble({ visible: true, trigger: 'settings_test' });
+                  if (res?.permissionRequired) {
+                    setBatteryStatusNote('Chưa cấp quyền "Hiển thị trên ứng dụng khác". Đang mở cài đặt...');
+                    await bridge.requestOverlayPermission?.().catch(() => {});
+                  } else if (res?.shown) {
+                    setBatteryStatusNote('Đã bật bong bóng Liquid Glass 3D thật (tự ẩn sau 7 giây nếu không nói).');
+                  }
+                }}
+                className="btn-glass-secondary min-h-[38px] px-3 text-xs font-bold cursor-pointer whitespace-nowrap"
+              >
+                Thử bong bóng 3D
+              </button>
             </div>
           </div>
         </div>
@@ -2359,8 +2357,8 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-            <div className="p-3 rounded-2xl bg-white/45 dark:bg-white/5 border border-white/60 flex items-center justify-between gap-2">
-              <div className="min-w-0">
+            <div className="p-3 rounded-2xl bg-white/45 dark:bg-white/5 border border-white/60 flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
                 <p className="text-xs font-extrabold">Lắc 2 cái / Giữ nút nguồn 2s</p>
                 <p className="text-[11px] app-text-muted">
                   Phương án dự phòng gọi nhanh trợ lý khi đang ồn
@@ -2830,9 +2828,9 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
           </div>
 
           <div className="space-y-2.5 pt-1">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="text-xs font-bold">Hoặc ký tay trực tiếp vào khung dưới đây:</label>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={handleClearDrawnSignature}

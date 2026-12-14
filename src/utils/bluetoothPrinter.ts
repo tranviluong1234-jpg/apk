@@ -8,8 +8,127 @@ import {
 import { formatVND } from './format';
 
 export const SAVED_BT_PRINTER_KEY = 'vl_saved_bt_printer';
+export const INVOICE_TEMPLATE_STORAGE_KEY = 'vl_invoice_template_v1';
+export const INVOICE_FIELDS_STORAGE_KEY = 'vl_invoice_fields_v1';
 
 export type PrintPaperSize = '58mm' | '80mm' | 'A4' | 'A5' | '100x150mm' | 'custom';
+
+export interface PrintFieldsSelection {
+  showWarranty: boolean;
+  showMachinePrice: boolean;
+  showDeposit: boolean;
+  showRemaining: boolean;
+  showSalesHeader: boolean;
+  showFragileNotice: boolean;
+}
+
+export const DEFAULT_PRINT_FIELDS: PrintFieldsSelection = {
+  showWarranty: true,
+  showMachinePrice: true,
+  showDeposit: true,
+  showRemaining: true,
+  showSalesHeader: true,
+  showFragileNotice: true,
+};
+
+export function getSavedPrintFields(): PrintFieldsSelection {
+  try {
+    const raw = localStorage.getItem(INVOICE_FIELDS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_PRINT_FIELDS };
+    const parsed = JSON.parse(raw) as Partial<PrintFieldsSelection>;
+    return {
+      showWarranty: parsed.showWarranty !== false,
+      showMachinePrice: parsed.showMachinePrice !== false,
+      showDeposit: parsed.showDeposit !== false,
+      showRemaining: parsed.showRemaining !== false,
+      showSalesHeader: parsed.showSalesHeader !== false,
+      showFragileNotice: parsed.showFragileNotice !== false,
+    };
+  } catch {
+    return { ...DEFAULT_PRINT_FIELDS };
+  }
+}
+
+export function savePrintFields(fields: PrintFieldsSelection): void {
+  try {
+    localStorage.setItem(INVOICE_FIELDS_STORAGE_KEY, JSON.stringify(fields));
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export type InvoiceTemplateId =
+  | 'standard'
+  | 'classic_table'
+  | 'thermal_k80'
+  | 'warranty_handover'
+  | 'minimal_vip';
+
+export interface InvoiceTemplateMeta {
+  id: InvoiceTemplateId;
+  name: string;
+  shortLabel: string;
+  description: string;
+  accentHex: string;
+}
+
+export const INVOICE_TEMPLATES: InvoiceTemplateMeta[] = [
+  {
+    id: 'standard',
+    name: 'Mẫu 1 · Chuẩn Vĩ Lương',
+    shortLabel: 'Chuẩn Vĩ Lương',
+    description: 'Bố cục hiện đại quen thuộc, rõ nét, chữ ký góc phải',
+    accentHex: '#7c3aed',
+  },
+  {
+    id: 'classic_table',
+    name: 'Mẫu 2 · Bảng Đóng Khung',
+    shortLabel: 'Bảng Đóng Khung',
+    description: 'Bảng kẻ ô trang trọng, 2 cột chữ ký Khách & Người bán',
+    accentHex: '#1d4ed8',
+  },
+  {
+    id: 'thermal_k80',
+    name: 'Mẫu 3 · Bill Khổ Nhiệt K80',
+    shortLabel: 'Bill Nhiệt K80',
+    description: 'Biên nhận thu gọn nét đứt, tối ưu in nhanh & gửi gọn',
+    accentHex: '#0f172a',
+  },
+  {
+    id: 'warranty_handover',
+    name: 'Mẫu 4 · Bàn Giao & Bảo Hành',
+    shortLabel: 'Phiếu Bảo Hành',
+    description: 'Nhấn mạnh thông số máy, bảo hành & điều khoản kiểm tra',
+    accentHex: '#0d9488',
+  },
+  {
+    id: 'minimal_vip',
+    name: 'Mẫu 5 · Tối Giản VIP',
+    shortLabel: 'Tối Giản VIP',
+    description: 'Phong cách studio sang trọng, chia 2 cột thanh lịch',
+    accentHex: '#be185d',
+  },
+];
+
+export function getSavedInvoiceTemplateId(): InvoiceTemplateId {
+  try {
+    const raw = localStorage.getItem(INVOICE_TEMPLATE_STORAGE_KEY) as InvoiceTemplateId | null;
+    if (raw && INVOICE_TEMPLATES.some((t) => t.id === raw)) {
+      return raw;
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+  return 'standard';
+}
+
+export function saveInvoiceTemplateId(templateId: InvoiceTemplateId): void {
+  try {
+    localStorage.setItem(INVOICE_TEMPLATE_STORAGE_KEY, templateId);
+  } catch {
+    // Ignore storage unavailability
+  }
+}
 
 export interface SavedBluetoothPrinter {
   id: string;
@@ -27,6 +146,8 @@ export interface PrintOptionsConfig {
   includeImage: boolean;
   includeSignature: boolean;
   includeBankLogo: boolean;
+  templateId?: InvoiceTemplateId;
+  fields?: PrintFieldsSelection;
 }
 
 export const THERMAL_PRINTER_SERVICE_UUIDS = [
@@ -274,7 +395,7 @@ function stripVietnameseForThermal(str: string): string {
     .replace(/Đ/g, 'D');
 }
 
-function buildOrderLinesForEscPos(
+export function buildOrderLinesForEscPos(
   order: Order,
   ownerName: string,
   options: PrintOptionsConfig
@@ -287,12 +408,29 @@ function buildOrderLinesForEscPos(
         : options.paperSize === 'custom' && options.customWidthMm < 68
           ? 32
           : 48;
-  const divider = '-'.repeat(lineWidth);
+  const divider = options.templateId === 'classic_table' ? '='.repeat(lineWidth) : '-'.repeat(lineWidth);
+  const fields: PrintFieldsSelection = { ...DEFAULT_PRINT_FIELDS, ...(options.fields || {}) };
   const lines: string[] = [];
 
-  lines.push('PHIEU BAN HANG');
-  lines.push('VI LUONG BUSINESS');
-  lines.push(divider);
+  if (fields.showSalesHeader) {
+    if (options.templateId === 'warranty_handover') {
+      lines.push('PHIEU BAN GIAO & BAO HANH MAY');
+      lines.push('VI LUONG BUSINESS');
+    } else if (options.templateId === 'classic_table') {
+      lines.push('HOA DON BAN HANG');
+      lines.push('VI LUONG BUSINESS');
+    } else if (options.templateId === 'thermal_k80') {
+      lines.push('BIEN NHAN BAN HANG');
+      lines.push('VI LUONG BUSINESS');
+    } else if (options.templateId === 'minimal_vip') {
+      lines.push('PHIEU XAC NHAN DON HANG VIP');
+      lines.push('VI LUONG BUSINESS');
+    } else {
+      lines.push('PHIEU BAN HANG');
+      lines.push('VI LUONG BUSINESS');
+    }
+    lines.push(divider);
+  }
 
   const codePart = order.orderCode?.trim()
     ? `Ma don: ${order.orderCode.startsWith('#') ? order.orderCode : '#' + order.orderCode}`
@@ -312,30 +450,30 @@ function buildOrderLinesForEscPos(
   if (order.productName?.trim()) {
     lines.push(`May: ${order.productName.trim()}`);
   }
-  if (order.warranty?.trim()) {
+  if (fields.showWarranty && order.warranty?.trim()) {
     lines.push(`Bao hanh: ${order.warranty.trim()}`);
   }
 
   const depositAmt = order.paymentDeposit ? order.paymentDeposit.amount : order.depositAmount;
   const remainingAmt = order.paymentRemaining ? order.paymentRemaining.amount : order.remainingAmount;
-  const hasAnyPrice =
-    order.totalPrice > 0 ||
-    (order.shippingFee || 0) > 0 ||
-    depositAmt > 0 ||
-    remainingAmt > 0;
+  const showShippingLine = fields.showMachinePrice && (order.shippingFee || 0) > 0;
+  const showPriceLine = fields.showMachinePrice && order.totalPrice > 0;
+  const showDepositLine = fields.showDeposit && depositAmt > 0;
+  const showRemainingLine = fields.showRemaining && remainingAmt > 0;
+  const hasAnyPrice = showShippingLine || showPriceLine || showDepositLine || showRemainingLine;
 
   if (hasAnyPrice) {
     lines.push(divider);
   }
 
-  if (order.shippingFee > 0) {
+  if (showShippingLine) {
     lines.push(`Phi van chuyen: ${formatVND(order.shippingFee).replace('₫', 'd')}`);
   }
-  if (order.totalPrice > 0) {
+  if (showPriceLine) {
     lines.push(`Tong tien: ${formatVND(order.totalPrice).replace('₫', 'd')}`);
   }
 
-  if (depositAmt > 0) {
+  if (showDepositLine) {
     if (order.paymentDeposit?.method === 'transfer') {
       const bankParts = [
         order.paymentDeposit.bankName?.trim(),
@@ -352,7 +490,7 @@ function buildOrderLinesForEscPos(
     }
   }
 
-  if (remainingAmt > 0) {
+  if (showRemainingLine) {
     if (order.paymentRemaining?.method === 'transfer') {
       const bankParts = [
         order.paymentRemaining.bankName?.trim(),
@@ -375,11 +513,24 @@ function buildOrderLinesForEscPos(
   }
 
   lines.push(divider);
+  if (options.templateId === 'warranty_handover' && fields.showWarranty) {
+    lines.push('Luu y: Kiem tra may day du truoc khi nhan.');
+    lines.push(divider);
+  }
   if (options.includeSignature) {
-    lines.push('Nguoi lap phieu / Xac nhan');
+    lines.push(
+      options.templateId === 'classic_table'
+        ? 'Khach hang ky          Nguoi lap phieu'
+        : 'Nguoi lap phieu / Xac nhan'
+    );
     lines.push('');
   }
   lines.push(ownerName || 'Tran Vi Luong');
+  if (fields.showFragileNotice) {
+    lines.push('='.repeat(lineWidth));
+    lines.push('LUU Y: HANG DE VO!!! XIN NHE TAY');
+    lines.push('='.repeat(lineWidth));
+  }
   lines.push('');
   lines.push('');
 

@@ -4,20 +4,27 @@ import {
   checkBluetoothAvailability,
   clearSavedBluetoothPrinter,
   connectToBluetoothPrinter,
+  DEFAULT_PRINT_FIELDS,
   getSavedBluetoothPrinter,
+  INVOICE_TEMPLATES,
+  InvoiceTemplateId,
   isWebBluetoothSupported,
   openSystemBluetoothSettings,
   printOrderViaBluetooth,
+  PrintFieldsSelection,
   PrintOptionsConfig,
   PrintPaperSize,
   requestEnableSystemBluetooth,
   SavedBluetoothPrinter,
+  saveInvoiceTemplateId,
+  savePrintFields,
   scanNearbyPrinters,
   SUPPORTED_THERMAL_BRANDS,
 } from '../utils/bluetoothPrinter';
 import { Icon3D } from './Icon3D';
 import { LiquidToggle } from './LiquidControls';
 import { audioTaskManager } from '../services/audioTaskManager';
+import { createUnifiedSpeechRecCtor } from '../utils/capacitorBridge';
 
 interface BluetoothPrintModalProps {
   isOpen: boolean;
@@ -228,21 +235,10 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
   };
 
   const handleListenBtYesNo = () => {
-    const SpeechRec =
-      (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown })
-        .SpeechRecognition ||
-      (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
+    const SpeechRec = createUnifiedSpeechRecCtor();
     if (!SpeechRec) return;
     try {
-      const rec = new SpeechRec() as {
-        lang: string;
-        interimResults: boolean;
-        onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-        onerror: () => void;
-        onend: () => void;
-        start: () => void;
-        stop: () => void;
-      };
+      const rec = new SpeechRec();
       rec.lang = 'vi-VN';
       rec.interimResults = false;
       btRecRef.current = rec;
@@ -534,16 +530,16 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
           {/* STEP IN 2: SCAN & CONNECT PRINTERS */}
           {step === 2 && (
             <div className="space-y-3">
-              <div className="app-card-muted p-4 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
+              <div className="app-card-muted p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0 flex-1">
                   <div
-                    className={`w-9 h-9 rounded-full flex items-center justify-center bg-white/60 border border-white ${
+                    className={`w-9 h-9 rounded-full flex items-center justify-center bg-white/60 border border-white shrink-0 ${
                       scanning ? 'animate-spin' : ''
                     }`}
                   >
                     <Icon3D name="sync" size={28} />
                   </div>
-                  <div>
+                  <div className="min-w-0 flex-1">
                     <p className="text-sm font-extrabold">
                       {scanning ? 'Đang quét tìm máy in...' : 'Danh sách máy in Bluetooth'}
                     </p>
@@ -594,9 +590,9 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
                         key={printer.address}
                         className="app-card-muted p-3 flex items-center justify-between gap-3"
                       >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <Icon3D name="print" size={36} />
-                          <div className="min-w-0">
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <Icon3D name="print" size={36} className="shrink-0" />
+                          <div className="min-w-0 flex-1">
                             <p className="text-sm font-extrabold truncate">{printer.name}</p>
                             <p className="text-[11px] font-mono app-text-muted truncate">
                               MAC: {printer.address} · Sóng {printer.signal || 90}%
@@ -625,8 +621,8 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
           {step === 3 && (
             <div className="space-y-4">
               {/* Connected Printer Status Banner */}
-              <div className="app-card-muted p-3 flex items-center justify-between gap-2">
-                <div className="min-w-0">
+              <div className="app-card-muted p-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">
                   <p className="text-xs font-extrabold truncate">
                     {connectedPrinter
                       ? `Đã kết nối với ${connectedPrinter.name} ✓`
@@ -664,6 +660,130 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
                   )}
                 </div>
               </div>
+
+              {/* Selectable Invoice Templates */}
+              <div className="app-card-muted p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold">Mẫu phiếu in:</span>
+                  <span className="text-[11px] font-bold app-text-muted">
+                    {INVOICE_TEMPLATES.find(
+                      (t) => t.id === (printOptions.templateId || 'standard')
+                    )?.shortLabel || 'Chuẩn Vĩ Lương'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {INVOICE_TEMPLATES.map((tpl) => {
+                    const activeTpl = (printOptions.templateId || 'standard') === tpl.id;
+                    return (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => {
+                          saveInvoiceTemplateId(tpl.id as InvoiceTemplateId);
+                          onChangePrintOptions({ ...printOptions, templateId: tpl.id });
+                        }}
+                        className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                          activeTpl
+                            ? 'bg-gradient-to-r from-indigo-500/20 via-purple-500/20 to-pink-500/20 border-white ring-2 ring-purple-400/60 shadow-sm'
+                            : 'bg-white/45 dark:bg-white/10 border-white/60 hover:bg-white/65'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: tpl.accentHex }}
+                          />
+                          <p className="text-xs font-extrabold truncate">{tpl.name}</p>
+                        </div>
+                        <p className="text-[11px] app-text-muted leading-snug mt-0.5 line-clamp-2">
+                          {tpl.description}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 6 Checkboxes: Selectable Printable Lines */}
+              {(() => {
+                const activeFields: PrintFieldsSelection = {
+                  ...DEFAULT_PRINT_FIELDS,
+                  ...(printOptions.fields || {}),
+                };
+                const setFields = (nextFields: PrintFieldsSelection) => {
+                  savePrintFields(nextFields);
+                  onChangePrintOptions({ ...printOptions, fields: nextFields });
+                };
+                const items: Array<{ key: keyof PrintFieldsSelection; label: string }> = [
+                  { key: 'showWarranty', label: 'Bảo hành' },
+                  { key: 'showMachinePrice', label: 'Giá máy' },
+                  { key: 'showDeposit', label: 'Tiền cọc' },
+                  { key: 'showRemaining', label: 'Thanh toán' },
+                  { key: 'showSalesHeader', label: 'Phiếu bán hàng' },
+                  { key: 'showFragileNotice', label: 'LƯU Ý: HÀNG DỄ VỠ!!! XIN NHẸ TAY' },
+                ];
+                return (
+                  <div className="app-card-muted p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold">Chọn nội dung in trong phiếu:</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setFields({
+                              showWarranty: true,
+                              showMachinePrice: true,
+                              showDeposit: true,
+                              showRemaining: true,
+                              showSalesHeader: true,
+                              showFragileNotice: true,
+                            })
+                          }
+                          className="btn-glass-secondary px-2 py-1 text-[11px] font-bold cursor-pointer"
+                        >
+                          Chọn tất cả
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setFields({
+                              showWarranty: false,
+                              showMachinePrice: false,
+                              showDeposit: false,
+                              showRemaining: false,
+                              showSalesHeader: false,
+                              showFragileNotice: false,
+                            })
+                          }
+                          className="btn-glass-secondary px-2 py-1 text-[11px] font-bold cursor-pointer"
+                        >
+                          Bỏ chọn tất cả
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {items.map((item) => (
+                        <label
+                          key={item.key}
+                          className={`flex items-center gap-2 p-2 rounded-xl border border-white/60 bg-white/50 dark:bg-white/10 text-xs font-bold cursor-pointer ${
+                            item.key === 'showFragileNotice' ? 'col-span-2 text-rose-700 dark:text-rose-200' : ''
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={activeFields[item.key]}
+                            onChange={(e) =>
+                              setFields({ ...activeFields, [item.key]: e.target.checked })
+                            }
+                            className="w-4 h-4 accent-purple-600 rounded shrink-0 cursor-pointer"
+                          />
+                          <span className="leading-snug">{item.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* 6 Paper Size 3D Cards */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">

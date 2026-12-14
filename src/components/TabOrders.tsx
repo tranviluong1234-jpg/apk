@@ -25,6 +25,7 @@ import {
   parseMoneyInput,
 } from '../utils/format';
 import { formatVNMoneySpeech } from '../utils/tts';
+import { createUnifiedSpeechRecCtor } from '../utils/capacitorBridge';
 import {
   matchCustomerDetails,
   parseVoiceOrderDraft,
@@ -1019,25 +1020,14 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
   };
 
   const handleVoiceOrder = () => {
-    const SpeechRec =
-      (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown })
-        .SpeechRecognition ||
-      (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
+    const SpeechRec = createUnifiedSpeechRecCtor();
 
     if (!SpeechRec) {
       setAiError('Trình duyệt này chưa hỗ trợ thu âm trực tiếp. Anh hãy dán chữ hoặc dùng trên Android APK.');
       return;
     }
 
-    const recognition = new SpeechRec() as {
-      lang: string;
-      interimResults: boolean;
-      onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void;
-      onerror: (ev?: { error?: string }) => void;
-      onend: () => void;
-      start: () => void;
-      stop?: () => void;
-    };
+    const recognition = new SpeechRec();
     recognition.lang = 'vi-VN';
     recognition.interimResults = false;
     setIsListeningVoice(true);
