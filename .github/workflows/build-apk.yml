@@ -145,6 +145,17 @@ jobs:
           test -f android/gradle/wrapper/gradle-wrapper.jar
           chmod +x android/gradlew
 
+      - name: Print APK / Keystore SHA-1 and SHA-256
+        run: |
+          KEYSTORE_PATH="$HOME/.android/debug.keystore"
+          if [ ! -f "$KEYSTORE_PATH" ]; then
+            keytool -genkeypair -v -keystore "$KEYSTORE_PATH" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          keytool -list -v -keystore "$KEYSTORE_PATH" -alias androiddebugkey -storepass android -keypass android | grep -E "SHA1:|SHA256:" || true
+
       - name: Clean & Build Debug APK
         working-directory: android
         run: ./gradlew clean assembleDebug --no-daemon --stacktrace
@@ -161,3 +172,4 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
+          
