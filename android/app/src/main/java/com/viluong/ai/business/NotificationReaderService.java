@@ -593,7 +593,8 @@ public class NotificationReaderService extends NotificationListenerService {
         }
 
         Bundle extras = notification.extras;
-        if (extras != null && extras.getBoolean(Notification.EXTRA_USES_CHRONOMETER, false)) {
+        // Đã sửa: dùng key chuẩn "android.showChronometer" thay cho hằng số không tồn tại EXTRA_USES_CHRONOMETER
+        if (extras != null && extras.getBoolean("android.showChronometer", false)) {
             AudioCoordinator.getInstance(this).stopIncomingCallAnnouncement();
             return;
         }
