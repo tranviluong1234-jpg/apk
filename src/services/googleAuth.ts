@@ -17,6 +17,9 @@ const PROFILE_STORAGE_KEY = 'vl_google_profile_v1';
 const TOKEN_STORAGE_KEY = 'vl_google_access_token_v1';
 const TOKEN_EXPIRY_KEY = 'vl_google_token_expiry_v1';
 
+const WEB_CLIENT_ID =
+  '540206566071-4b8afuee0ncj7mf30rrg5uge6aqcd94a.apps.googleusercontent.com';
+
 const SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
   'https://www.googleapis.com/auth/calendar.events',
@@ -265,7 +268,7 @@ async function signInNativeAndroid(): Promise<{
   }
 
   const primaryOptions: SignInWithGoogleOptions = {
-    useCredentialManager: false,
+    serverClientId: WEB_CLIENT_ID,
   };
 
   let nativeResult;
@@ -292,10 +295,9 @@ async function signInNativeAndroid(): Promise<{
       throw primaryErr;
     }
 
-    const fallbackOptions: SignInWithGoogleOptions = {
-      useCredentialManager: false,
-    };
-    nativeResult = await FirebaseAuthentication.signInWithGoogle(fallbackOptions);
+    nativeResult = await FirebaseAuthentication.signInWithGoogle({
+      serverClientId: WEB_CLIENT_ID,
+    });
   }
 
   const accessToken = nativeResult.credential?.accessToken || null;
