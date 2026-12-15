@@ -11,6 +11,7 @@ import {
   InventoryItem,
   LearnedHabits,
   Order,
+  ParsedTransferAlert,
   PaymentDetail,
   PaymentMethod,
   RemainingMethod,
@@ -24,6 +25,15 @@ import {
   normalizeVNPhoneInput,
   parseMoneyInput,
 } from '../utils/format';
+import {
+  buildTransferPairKey,
+  compareTransferAmountMismatch,
+  computeOrderRemaining,
+  OrderFieldIssue,
+  OrderValidationField,
+  TransferMismatchWarning,
+  validateOrderAmountRules,
+} from '../utils/orderFormLogic';
 import { formatVNMoneySpeech } from '../utils/tts';
 import { createUnifiedSpeechRecCtor } from '../utils/capacitorBridge';
 import {
@@ -60,6 +70,8 @@ interface OrderDraftState {
   depositStr: string;
   depositMethod: PaymentMethod;
   shippingStr: string;
+  remainingStr: string;
+  isRemainingManuallyEdited: boolean;
   remainingMethod: RemainingMethod;
   deliveryDate: string;
   notes: string;
@@ -150,20 +162,11 @@ export interface OrderPrefill {
   autoFillNotice?: string;
 }
 
-type ValidationField =
-  | 'customerName'
-  | 'phone'
-  | 'productName'
-  | 'totalPrice'
-  | 'depositAmount'
-  | 'paymentSplit'
-  | 'deliveryDate';
+type ValidationField = OrderValidationField | 'remainingAmount';
 
-interface FieldValidationIssue {
+type FieldValidationIssue = Omit<OrderFieldIssue, 'field'> & {
   field: ValidationField;
-  message: string;
-  speech: string;
-}
+};
 
 interface TabOrdersProps {
   orders: Order[];
@@ -192,6 +195,7 @@ interface TabOrdersProps {
   onAfterSaveOrder?: (savedOrder: Order, isEdit: boolean) => void;
   onReportAppError?: (kind: GlobalErrorAlert['kind'], customMsg?: string) => void;
   onOpenShopSettings?: () => void;
+  recentTransferAlert?: ParsedTransferAlert | null;
 }
 
 export const TabOrders: React.FC<TabOrdersProps> = ({
@@ -214,6 +218,7 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
   onAfterSaveOrder,
   onReportAppError,
   onOpenShopSettings,
+  recentTransferAlert,
 }) => {
   const initialDraftRef = useRef<Partial<OrderDraftState> | null>(undefined);
   if (initialDraftRef.current === undefined) {
@@ -245,6 +250,10 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     initialDraft?.depositMethod ?? 'cash'
   );
   const [shippingStr, setShippingStr] = useState(initialDraft?.shippingStr ?? '');
+  const [remainingStr, setRemainingStr] = useState(initialDraft?.remainingStr ?? '');
+  const [isRemainingManuallyEdited, setIsRemainingManuallyEdited] = useState<boolean>(
+    Boolean(initialDraft?.isRemainingManuallyEdited)
+  );
   const [remainingMethod, setRemainingMethod] = useState<RemainingMethod>(
     initialDraft?.remainingMethod ?? 'cash'
   );
@@ -395,8 +404,12 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
   // Real-time & submit validation state
   const [fieldIssues, setFieldIssues] = useState<Partial<Record<ValidationField, FieldValidationIssue>>>({});
   const [bypassedValidation, setBypassedValidation] = useState(false);
+  const [acknowledgedTransferPairs, setAcknowledgedTransferPairs] = useState<string[]>([]);
+  const [transferMismatch, setTransferMismatch] = useState<TransferMismatchWarning | null>(null);
 
   const lastSpokenIssueSigRef = useRef<string>('');
+  const lastSpokenTransferSigRef = useRef<string>('');
+  const pendingSubmitAfterTransferAckRef = useRef<boolean>(false);
   const liveDebounceRef = useRef<number | null>(null);
   const habitAutoPricedRef = useRef<string>('');
   const formRef = useRef<HTMLFormElement | null>(null);
@@ -418,6 +431,7 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     productName: null,
     totalPrice: null,
     depositAmount: null,
+    remainingAmount: null,
     paymentSplit: null,
     deliveryDate: null,
   });
@@ -459,6 +473,8 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
       depositStr,
       depositMethod,
       shippingStr,
+      remainingStr,
+      isRemainingManuallyEdited,
       remainingMethod,
       deliveryDate,
       notes,
@@ -484,6 +500,8 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     depositStr,
     depositMethod,
     shippingStr,
+    remainingStr,
+    isRemainingManuallyEdited,
     remainingMethod,
     deliveryDate,
     notes,
@@ -502,6 +520,8 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     setHabitFillNotice('');
     setFieldIssues({});
     setBypassedValidation(false);
+    setTransferMismatch(null);
+    pendingSubmitAfterTransferAckRef.current = false;
     habitAutoPricedRef.current = '';
     setCustomerName('');
     setPhone('');
@@ -511,6 +531,8 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     setTotalPriceStr('');
     setDepositStr('');
     setShippingStr('');
+    setRemainingStr('');
+    setIsRemainingManuallyEdited(false);
     setDepositMethod('cash');
     setRemainingMethod('cash');
     setDeliveryDate(new Date().toISOString().slice(0, 10));
@@ -609,6 +631,23 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
       } else if (isEditingTarget) {
         setPaymentRemaining(undefined);
       }
+
+      const initTotal = prefill.totalPrice ?? 0;
+      const initShip = prefill.shippingFee ?? 0;
+      const initDep = prefill.depositAmount ?? 0;
+      const autoRem = computeOrderRemaining(initTotal, initShip, initDep);
+      if (prefill.paymentRemaining && prefill.paymentRemaining.amount !== autoRem) {
+        setIsRemainingManuallyEdited(true);
+        setRemainingStr(
+          prefill.paymentRemaining.amount > 0
+            ? formatMoneyInput(prefill.paymentRemaining.amount)
+            : '0'
+        );
+      } else {
+        setIsRemainingManuallyEdited(false);
+        setRemainingStr(autoRem > 0 ? formatMoneyInput(autoRem) : initTotal > 0 ? '0' : '');
+      }
+      setTransferMismatch(null);
       onClearPrefill();
     }
   }, [prefill, onClearPrefill, savedBank]);
@@ -622,6 +661,7 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     setHabitFillNotice('');
     setBypassedValidation(false);
     setFieldIssues({});
+    setTransferMismatch(null);
 
     setCustomerName(order.customerName || '');
     setPhone(order.phone || '');
@@ -671,6 +711,20 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     }
 
     setPaymentRemaining(order.paymentRemaining);
+    const autoRem = computeOrderRemaining(
+      order.totalPrice || 0,
+      order.shippingFee || 0,
+      order.depositAmount || 0
+    );
+    const orderRem = order.paymentRemaining ? order.paymentRemaining.amount : order.remainingAmount;
+    if (typeof orderRem === 'number' && orderRem !== autoRem) {
+      setIsRemainingManuallyEdited(true);
+      setRemainingStr(orderRem > 0 ? formatMoneyInput(orderRem) : '0');
+    } else {
+      setIsRemainingManuallyEdited(false);
+      setRemainingStr(autoRem > 0 ? formatMoneyInput(autoRem) : order.totalPrice > 0 ? '0' : '');
+    }
+
     onSpeakAction(`Mở sửa đơn ${order.orderCode} của ${order.customerName}`);
     window.setTimeout(() => {
       formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -680,33 +734,37 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
   const totalPrice = parseMoneyInput(totalPriceStr);
   const depositAmount = parseMoneyInput(depositStr);
   const shippingFee = parseMoneyInput(shippingStr);
-  const remainingAmount = Math.max(0, totalPrice + shippingFee - depositAmount);
+  const autoRemainingAmount = computeOrderRemaining(totalPrice, shippingFee, depositAmount);
+  const manualRemainingAmount = parseMoneyInput(remainingStr);
+  const remainingAmount = isRemainingManuallyEdited ? manualRemainingAmount : autoRemainingAmount;
+
+  useEffect(() => {
+    if (isRemainingManuallyEdited) return;
+    const nextAuto = computeOrderRemaining(totalPrice, shippingFee, depositAmount);
+    const nextStr = nextAuto > 0 ? formatMoneyInput(nextAuto) : totalPrice > 0 ? '0' : '';
+    setRemainingStr(nextStr);
+    setPaymentRemaining((prev) => (prev ? { ...prev, amount: nextAuto } : prev));
+  }, [totalPrice, shippingFee, depositAmount, isRemainingManuallyEdited]);
 
   const selectedBank = VIETNAMESE_BANKS.find((b) => b.id === selectedBankId) || VIETNAMESE_BANKS[0];
   const usesTransfer = depositMethod === 'transfer' || remainingMethod === 'transfer';
 
   const validateLiveRules = (): Partial<Record<ValidationField, FieldValidationIssue>> => {
     const issues: Partial<Record<ValidationField, FieldValidationIssue>> = {};
-    const expectedTotal = totalPrice + shippingFee;
-    const effectiveDep = paymentDeposit ? paymentDeposit.amount : depositAmount;
-    const effectiveRem = paymentRemaining ? paymentRemaining.amount : remainingAmount;
-
-    if (totalPrice > 0 && effectiveDep > expectedTotal) {
-      issues.depositAmount = {
-        field: 'depositAmount',
-        message: `Tiền cọc (${formatVND(effectiveDep)}) đang lớn hơn giá máy (${formatVND(totalPrice)}).`,
-        speech: `Anh Lương ơi, tiền cọc ${formatVNMoneySpeech(effectiveDep)} lớn hơn giá máy ${formatVNMoneySpeech(totalPrice)} rồi anh, anh kiểm tra lại đi, cọc không được lớn hơn giá máy đâu`,
-      };
-    } else if (
-      totalPrice > 0 &&
-      (paymentDeposit || paymentRemaining) &&
-      effectiveDep + effectiveRem !== expectedTotal
-    ) {
-      issues.paymentSplit = {
-        field: 'paymentSplit',
-        message: `Cọc ${formatVND(effectiveDep)} + Còn lại ${formatVND(effectiveRem)} = ${formatVND(effectiveDep + effectiveRem)} ≠ Tổng ${formatVND(expectedTotal)}`,
-        speech: `Anh ơi, cọc ${formatVNMoneySpeech(effectiveDep)} cộng còn lại ${formatVNMoneySpeech(effectiveRem)} bằng ${formatVNMoneySpeech(effectiveDep + effectiveRem)}, không bằng tổng tiền ${formatVNMoneySpeech(expectedTotal)}, anh nhập sai rồi`,
-      };
+    const amountIssues = validateOrderAmountRules({
+      totalPrice,
+      shippingFee,
+      depositAmount,
+      manualRemainingAmount,
+      isRemainingManuallyEdited,
+      paymentDeposit,
+      paymentRemaining,
+    });
+    if (amountIssues.depositAmount) {
+      issues.depositAmount = amountIssues.depositAmount;
+    }
+    if (amountIssues.paymentSplit) {
+      issues.paymentSplit = amountIssues.paymentSplit;
     }
 
     if (phone.trim()) {
@@ -732,7 +790,78 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     return issues;
   };
 
-  // Real-time check while typing (never waits for Lưu đơn!)
+  const evaluateTransferMismatch = (): TransferMismatchWarning | null => {
+    if (editingOrderId || !recentTransferAlert || recentTransferAlert.amount <= 0) {
+      return null;
+    }
+    const ackSet = new Set(acknowledgedTransferPairs);
+    const effectiveDep = paymentDeposit ? paymentDeposit.amount : depositAmount;
+    const effectiveRem = paymentRemaining ? paymentRemaining.amount : remainingAmount;
+
+    if (
+      effectiveDep > 0 &&
+      (depositMethod === 'transfer' || paymentDeposit?.method === 'transfer' || Boolean(recentTransferAlert))
+    ) {
+      return compareTransferAmountMismatch({
+        enteredAmount: effectiveDep,
+        notifAmount: recentTransferAlert.amount,
+        field: 'deposit',
+        acknowledgedPairs: ackSet,
+      });
+    }
+    if (
+      effectiveRem > 0 &&
+      (remainingMethod === 'transfer' || paymentRemaining?.method === 'transfer')
+    ) {
+      return compareTransferAmountMismatch({
+        enteredAmount: effectiveRem,
+        notifAmount: recentTransferAlert.amount,
+        field: 'remaining',
+        acknowledgedPairs: ackSet,
+      });
+    }
+    return null;
+  };
+
+  const runDeferredValidation = (fromBlur = false) => {
+    const liveIssues = validateLiveRules();
+    setFieldIssues((prev) => {
+      const merged: Partial<Record<ValidationField, FieldValidationIssue>> = { ...liveIssues };
+      if (prev.customerName && !customerName.trim()) merged.customerName = prev.customerName;
+      if (prev.productName && !productName.trim()) merged.productName = prev.productName;
+      if (prev.totalPrice && totalPrice <= 0) merged.totalPrice = prev.totalPrice;
+      return merged;
+    });
+
+    const firstLive =
+      liveIssues.depositAmount ||
+      liveIssues.paymentSplit ||
+      liveIssues.phone ||
+      liveIssues.deliveryDate;
+
+    if (firstLive) {
+      const sig = `${firstLive.field}:${firstLive.message}`;
+      if (lastSpokenIssueSigRef.current !== sig && (!bypassedValidation || firstLive.blocking)) {
+        lastSpokenIssueSigRef.current = sig;
+        onSpeakUrgent(firstLive.speech);
+      }
+    } else {
+      lastSpokenIssueSigRef.current = '';
+    }
+
+    const mismatch = evaluateTransferMismatch();
+    setTransferMismatch(mismatch);
+    if (mismatch && (fromBlur || lastSpokenTransferSigRef.current !== mismatch.key)) {
+      if (lastSpokenTransferSigRef.current !== mismatch.key) {
+        lastSpokenTransferSigRef.current = mismatch.key;
+        onSpeakUrgent(mismatch.message);
+      }
+    } else if (!mismatch) {
+      lastSpokenTransferSigRef.current = '';
+    }
+  };
+
+  // Deferred check: ONLY runs after >=1000ms typing pause (1150ms) or explicit field blur — never shakes/alerts mid-typing
   useEffect(() => {
     if (!isActive) return;
     if (skipInitialLiveSpeechRef.current) {
@@ -742,31 +871,8 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     if (liveDebounceRef.current) window.clearTimeout(liveDebounceRef.current);
 
     liveDebounceRef.current = window.setTimeout(() => {
-      const liveIssues = validateLiveRules();
-      setFieldIssues((prev) => {
-        const merged: Partial<Record<ValidationField, FieldValidationIssue>> = { ...liveIssues };
-        if (prev.customerName && !customerName.trim()) merged.customerName = prev.customerName;
-        if (prev.productName && !productName.trim()) merged.productName = prev.productName;
-        if (prev.totalPrice && totalPrice <= 0) merged.totalPrice = prev.totalPrice;
-        return merged;
-      });
-
-      const firstLive =
-        liveIssues.depositAmount ||
-        liveIssues.paymentSplit ||
-        liveIssues.phone ||
-        liveIssues.deliveryDate;
-
-      if (firstLive) {
-        const sig = `${firstLive.field}:${firstLive.message}`;
-        if (lastSpokenIssueSigRef.current !== sig && !bypassedValidation) {
-          lastSpokenIssueSigRef.current = sig;
-          onSpeakUrgent(firstLive.speech);
-        }
-      } else {
-        lastSpokenIssueSigRef.current = '';
-      }
-    }, 550);
+      runDeferredValidation(false);
+    }, 1150);
 
     return () => {
       if (liveDebounceRef.current) window.clearTimeout(liveDebounceRef.current);
@@ -776,12 +882,18 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     totalPrice,
     depositAmount,
     shippingFee,
+    remainingAmount,
+    isRemainingManuallyEdited,
+    depositMethod,
+    remainingMethod,
     paymentDeposit,
     paymentRemaining,
     phone,
     deliveryDate,
     editingOrderId,
     bypassedValidation,
+    recentTransferAlert,
+    acknowledgedTransferPairs,
   ]);
 
   // Habit Learning: Auto-fill price for top-sold machine if price is currently blank
@@ -1203,11 +1315,27 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     const issues = collectSubmitIssues();
     const issueList = Object.values(issues).filter((x): x is FieldValidationIssue => Boolean(x));
 
+    // Strictly block saving if deposit > total + shipping (NEVER allow bypass)
+    if (issues.depositAmount) {
+      setFieldIssues(issues);
+      onSpeakUrgent(issues.depositAmount.speech);
+      focusField('depositAmount');
+      return;
+    }
+
     if (issueList.length > 0 && !bypassedValidation) {
       setFieldIssues(issues);
       const firstIssue = issueList[0];
       onSpeakUrgent(firstIssue.speech);
       focusField(firstIssue.field);
+      return;
+    }
+
+    const mismatch = evaluateTransferMismatch();
+    if (mismatch) {
+      pendingSubmitAfterTransferAckRef.current = true;
+      setTransferMismatch(mismatch);
+      onSpeakUrgent(mismatch.message);
       return;
     }
 
@@ -1217,6 +1345,7 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
   const renderFieldErrorBubble = (field: ValidationField) => {
     const issue = fieldIssues[field];
     if (!issue) return null;
+    const isStrictBlock = Boolean(issue.blocking) || field === 'depositAmount';
     return (
       <div className="mt-1.5 p-2.5 rounded-2xl bg-red-500/20 border border-red-400/80 text-red-900 dark:text-red-100 text-[11px] font-extrabold space-y-2 shadow-lg backdrop-blur-md">
         <p>⚠️ {issue.message}</p>
@@ -1231,17 +1360,19 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
           >
             Sửa ngay
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setBypassedValidation(true);
-              setFieldIssues({});
-              executeOrderSave();
-            }}
-            className="btn-glass-3d px-2.5 py-1 text-[11px] font-extrabold cursor-pointer"
-          >
-            Vẫn lưu - Tôi biết rồi
-          </button>
+          {!isStrictBlock && (
+            <button
+              type="button"
+              onClick={() => {
+                setBypassedValidation(true);
+                setFieldIssues({});
+                executeOrderSave();
+              }}
+              className="btn-glass-3d px-2.5 py-1 text-[11px] font-extrabold cursor-pointer"
+            >
+              Vẫn lưu - Tôi biết rồi
+            </button>
+          )}
         </div>
       </div>
     );
@@ -1373,8 +1504,8 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-1.5 relative">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
+            <div className="space-y-1.5">
               <label className="text-xs font-bold">Tên khách hàng</label>
               <input
                 ref={(el) => {
@@ -1390,27 +1521,28 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                   setBypassedValidation(false);
                 }}
                 placeholder="Nhập tên khách..."
-                className={`w-full min-h-[44px] px-3.5 text-sm app-input ${
+                className={`w-full min-h-[44px] px-3.5 text-sm app-input scroll-mt-16 ${
                   fieldIssues.customerName ? 'input-error-shake' : ''
                 }`}
               />
               {renderFieldErrorBubble('customerName')}
               {showNameSug && matchingCustomers.length > 0 && (
-                <div className="absolute z-20 left-0 right-0 top-full mt-1 app-card overflow-hidden">
+                <div className="w-full mt-1.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-lg overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
                   {matchingCustomers.slice(0, 4).map((c) => (
                     <button
                       key={c.id}
                       type="button"
-                      onClick={() => {
+                      onMouseDown={(e) => {
+                        e.preventDefault();
                         setCustomerName(c.name);
                         setPhone(c.phone);
                         if (c.address) setAddress(c.address);
                         setShowNameSug(false);
                       }}
-                      className="w-full px-3.5 py-2.5 text-left text-xs hover:bg-white/30 flex items-center justify-between cursor-pointer"
+                      className="w-full px-3.5 py-2.5 text-left text-xs hover:bg-violet-50 dark:hover:bg-slate-800 flex items-center justify-between gap-2 cursor-pointer"
                     >
-                      <span className="font-bold">{c.name}</span>
-                      <span className="font-mono app-text-muted">{c.phone}</span>
+                      <span className="font-bold truncate">{c.name}</span>
+                      <span className="font-mono app-text-muted shrink-0">{c.phone}</span>
                     </button>
                   ))}
                 </div>
@@ -1429,14 +1561,18 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                   onChange={(e) => {
                     setPhone(normalizeVNPhoneInput(e.target.value));
                     setBypassedValidation(false);
+                    if (fieldIssues.phone) {
+                      setFieldIssues((prev) => ({ ...prev, phone: undefined }));
+                    }
                   }}
                   onBlur={() => {
                     if (phone.trim()) {
                       setPhone((prev) => normalizeVNPhoneInput(prev));
                     }
+                    runDeferredValidation(true);
                   }}
                   placeholder="+84909xxxxxx hoặc 0909xxxxxx"
-                  className={`flex-1 min-w-0 min-h-[44px] px-3.5 text-sm font-mono app-input ${
+                  className={`flex-1 min-w-0 min-h-[44px] px-3.5 text-sm font-mono app-input scroll-mt-16 ${
                     fieldIssues.phone ? 'input-error-shake' : ''
                   }`}
                 />
@@ -1455,7 +1591,7 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
             </div>
           </div>
 
-          <div className="space-y-1.5 relative">
+          <div className="space-y-1.5">
             <label className="text-xs font-bold">Địa chỉ giao máy</label>
             <div className="flex gap-2">
               <input
@@ -1468,7 +1604,7 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                   setShowAddressSug(true);
                 }}
                 placeholder="Số nhà, đường, quận/huyện..."
-                className="flex-1 min-h-[44px] px-3.5 text-sm app-input"
+                className="flex-1 min-h-[44px] px-3.5 text-sm app-input scroll-mt-16"
               />
               <button
                 type="button"
@@ -1484,16 +1620,17 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
               </button>
             </div>
             {showAddressSug && uniqueAddresses.length > 0 && (
-              <div className="absolute z-20 left-0 right-16 top-full mt-1 app-card overflow-hidden">
+              <div className="w-full mt-1.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-lg overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
                 {uniqueAddresses.slice(0, 4).map((addr) => (
                   <button
                     key={addr}
                     type="button"
-                    onClick={() => {
+                    onMouseDown={(e) => {
+                      e.preventDefault();
                       setAddress(addr);
                       setShowAddressSug(false);
                     }}
-                    className="w-full px-3.5 py-2.5 text-left text-xs hover:bg-white/30 cursor-pointer"
+                    className="w-full px-3.5 py-2.5 text-left text-xs hover:bg-violet-50 dark:hover:bg-slate-800 cursor-pointer"
                   >
                     {addr}
                   </button>
@@ -1574,7 +1711,7 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
             <div className="space-y-1.5">
               <label className="text-xs font-bold">Giá bán máy (₫)</label>
               <input
@@ -1587,9 +1724,13 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                 onChange={(e) => {
                   setTotalPriceStr(formatMoneyInput(e.target.value));
                   setBypassedValidation(false);
+                  if (fieldIssues.totalPrice) {
+                    setFieldIssues((prev) => ({ ...prev, totalPrice: undefined }));
+                  }
                 }}
+                onBlur={() => runDeferredValidation(true)}
                 placeholder="5.000.000"
-                className={`w-full min-h-[44px] px-3.5 text-sm font-mono font-bold tabular-nums app-input ${
+                className={`w-full min-h-[44px] px-3.5 text-sm font-mono font-bold tabular-nums app-input scroll-mt-16 ${
                   fieldIssues.totalPrice ? 'input-error-shake' : ''
                 }`}
               />
@@ -1614,6 +1755,13 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                   const formatted = formatMoneyInput(e.target.value);
                   setDepositStr(formatted);
                   setBypassedValidation(false);
+                  pendingSubmitAfterTransferAckRef.current = false;
+                  if (fieldIssues.depositAmount) {
+                    setFieldIssues((prev) => ({ ...prev, depositAmount: undefined }));
+                  }
+                  if (transferMismatch?.field === 'deposit') {
+                    setTransferMismatch(null);
+                  }
                   if (paymentDeposit) {
                     setPaymentDeposit({
                       ...paymentDeposit,
@@ -1621,8 +1769,9 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                     });
                   }
                 }}
+                onBlur={() => runDeferredValidation(true)}
                 placeholder="500.000"
-                className={`w-full min-h-[44px] px-3.5 text-sm font-mono font-bold tabular-nums app-input ${
+                className={`w-full min-h-[44px] px-3.5 text-sm font-mono font-bold tabular-nums app-input scroll-mt-16 ${
                   fieldIssues.depositAmount ? 'input-error-shake' : ''
                 }`}
               />
@@ -1638,15 +1787,122 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                 type="text"
                 inputMode="numeric"
                 value={shippingStr}
-                onChange={(e) => setShippingStr(formatMoneyInput(e.target.value))}
+                onChange={(e) => {
+                  setShippingStr(formatMoneyInput(e.target.value));
+                  setBypassedValidation(false);
+                }}
+                onBlur={() => runDeferredValidation(true)}
                 placeholder="30.000"
-                className="w-full min-h-[44px] px-3.5 text-sm font-mono font-bold tabular-nums app-input"
+                className="w-full min-h-[44px] px-3.5 text-sm font-mono font-bold tabular-nums app-input scroll-mt-16"
               />
               {shippingFee > 0 && (
                 <p className="text-xs font-mono app-text-muted">= {formatVND(shippingFee)}</p>
               )}
             </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-bold">Thanh toán còn lại (₫)</label>
+                {isRemainingManuallyEdited && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsRemainingManuallyEdited(false);
+                      setBypassedValidation(false);
+                      const nextAuto = computeOrderRemaining(totalPrice, shippingFee, depositAmount);
+                      setRemainingStr(nextAuto > 0 ? formatMoneyInput(nextAuto) : totalPrice > 0 ? '0' : '');
+                      setPaymentRemaining((prev) => (prev ? { ...prev, amount: nextAuto } : prev));
+                      setFieldIssues((prev) => ({ ...prev, paymentSplit: undefined }));
+                    }}
+                    className="text-[11px] font-extrabold text-violet-700 dark:text-violet-300 underline cursor-pointer"
+                  >
+                    Tự tính lại
+                  </button>
+                )}
+              </div>
+              <input
+                ref={(el) => {
+                  fieldRefs.current.remainingAmount = el;
+                }}
+                type="text"
+                inputMode="numeric"
+                value={remainingStr}
+                onChange={(e) => {
+                  const formatted = formatMoneyInput(e.target.value);
+                  setIsRemainingManuallyEdited(true);
+                  setRemainingStr(formatted);
+                  setBypassedValidation(false);
+                  pendingSubmitAfterTransferAckRef.current = false;
+                  if (fieldIssues.paymentSplit) {
+                    setFieldIssues((prev) => ({ ...prev, paymentSplit: undefined }));
+                  }
+                  if (transferMismatch?.field === 'remaining') {
+                    setTransferMismatch(null);
+                  }
+                  if (paymentRemaining) {
+                    setPaymentRemaining({
+                      ...paymentRemaining,
+                      amount: parseMoneyInput(formatted),
+                    });
+                  }
+                }}
+                onBlur={() => runDeferredValidation(true)}
+                placeholder={autoRemainingAmount > 0 ? formatMoneyInput(autoRemainingAmount) : '0'}
+                className={`w-full min-h-[44px] px-3.5 text-sm font-mono font-bold tabular-nums app-input scroll-mt-16 ${
+                  fieldIssues.paymentSplit ? 'input-error-shake' : ''
+                }`}
+              />
+              {remainingAmount > 0 && (
+                <p className="text-xs font-mono app-text-muted">
+                  = {formatVND(remainingAmount)}{isRemainingManuallyEdited ? ' (đã sửa tay)' : ' (tự tính)'}
+                </p>
+              )}
+            </div>
           </div>
+
+          {transferMismatch && (
+            <div className="p-3 rounded-2xl bg-amber-500/20 border border-amber-400/80 text-amber-950 dark:text-amber-100 text-xs font-extrabold space-y-2 shadow-lg">
+              <p>⚠️ {transferMismatch.message}</p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    pendingSubmitAfterTransferAckRef.current = false;
+                    focusField(
+                      transferMismatch.field === 'deposit' ? 'depositAmount' : 'remainingAmount'
+                    );
+                  }}
+                  className="btn-glass-secondary px-3 py-1.5 text-xs font-extrabold cursor-pointer"
+                >
+                  Sửa lại
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const key = buildTransferPairKey(
+                      transferMismatch.enteredAmount,
+                      transferMismatch.notifAmount,
+                      transferMismatch.field
+                    );
+                    setAcknowledgedTransferPairs((prev) =>
+                      prev.includes(key) ? prev : [...prev, key]
+                    );
+                    setTransferMismatch(null);
+                    if (pendingSubmitAfterTransferAckRef.current) {
+                      pendingSubmitAfterTransferAckRef.current = false;
+                      const currentIssues = collectSubmitIssues();
+                      if (!currentIssues.depositAmount) {
+                        executeOrderSave();
+                      }
+                    }
+                  }}
+                  className="btn-glass-3d px-3 py-1.5 text-xs font-extrabold cursor-pointer"
+                >
+                  Giữ nguyên - Tôi biết rồi
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* 2 Ô Hình thức nhận cọc & Thanh toán còn lại */}
           <div
@@ -1905,6 +2161,18 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
           } else {
             setPaymentRemaining(detail);
             setRemainingMethod(detail.method);
+            const expectedAuto = computeOrderRemaining(
+              totalPrice,
+              shippingFee,
+              paymentDeposit ? paymentDeposit.amount : depositAmount
+            );
+            if (detail.amount !== expectedAuto) {
+              setIsRemainingManuallyEdited(true);
+              setRemainingStr(detail.amount > 0 ? formatMoneyInput(detail.amount) : '0');
+            } else {
+              setIsRemainingManuallyEdited(false);
+              setRemainingStr(expectedAuto > 0 ? formatMoneyInput(expectedAuto) : totalPrice > 0 ? '0' : '');
+            }
           }
 
           if (detail.method === 'transfer' && detail.accountNumber) {

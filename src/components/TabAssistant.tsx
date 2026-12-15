@@ -2918,6 +2918,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
             <button
               type="button"
               onClick={() => setShowQuickSettings((v) => !v)}
+              aria-expanded={showQuickSettings}
               className="btn-glass-secondary min-h-[36px] px-2.5 text-xs font-bold flex items-center gap-1 cursor-pointer"
               aria-label="Cài đặt nhanh trợ lý"
             >
@@ -3127,6 +3128,70 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Compact Quick Settings Toggle Row at Bottom of Top Card */}
+        <div className="mt-2 pt-1.5 border-t border-white/25">
+          <button
+            type="button"
+            onClick={() => setShowQuickSettings((v) => !v)}
+            aria-expanded={showQuickSettings}
+            aria-controls="assistant-quick-settings-panel"
+            className="w-full py-1 px-2.5 rounded-xl text-[11px] font-bold app-text-muted hover:text-inherit hover:bg-white/15 active:scale-[0.99] transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <span>⚙️ Cài đặt nhanh {showQuickSettings ? '▴' : '▾'}</span>
+          </button>
+        </div>
+
+        {/* Merged Quick Settings Controls (default hidden, smooth expand/collapse inside top card) */}
+        <div
+          id="assistant-quick-settings-panel"
+          aria-hidden={!showQuickSettings}
+          className={`grid transition-[grid-template-rows,opacity,margin,visibility] duration-300 ease-out ${
+            showQuickSettings
+              ? 'grid-rows-[1fr] opacity-100 mt-2 visible'
+              : 'grid-rows-[0fr] opacity-0 mt-0 pointer-events-none invisible'
+          }`}
+        >
+          <div className="overflow-hidden">
+            <div className="pt-2 border-t border-white/25 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold">Trợ lý</span>
+                <LiquidToggle
+                  checked={settings.assistantEnabled}
+                  onChange={() =>
+                    onUpdateSettings({ assistantEnabled: !settings.assistantEnabled })
+                  }
+                  ariaLabel="Bật tắt trợ lý"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold">Đọc tiếng</span>
+                <LiquidToggle
+                  checked={settings.assistantReadAloud}
+                  onChange={() =>
+                    onUpdateSettings({ assistantReadAloud: !settings.assistantReadAloud })
+                  }
+                  ariaLabel="Đọc thành tiếng"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('settings')}
+                className="btn-glass-secondary min-h-[34px] px-3 text-xs font-bold cursor-pointer"
+              >
+                Cài đặt đầy đủ →
+              </button>
+              <button
+                type="button"
+                onClick={onClearChat}
+                className="btn-glass-secondary min-h-[36px] px-3 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Icon3D name="trash" size={28} />
+                <span>Xóa chat</span>
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* Wake Word Miss / Sensitivity Adjustment Hint Bubble */}
@@ -3169,47 +3234,6 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
             className="btn-glass-3d min-h-[36px] px-3 text-xs font-extrabold cursor-pointer shrink-0"
           >
             Bấm để bật tiếng
-          </button>
-        </div>
-      )}
-
-      {/* Collapsible Quick Settings Drawer */}
-      {showQuickSettings && (
-        <div className="app-card p-3.5 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold">Trợ lý</span>
-            <LiquidToggle
-              checked={settings.assistantEnabled}
-              onChange={() =>
-                onUpdateSettings({ assistantEnabled: !settings.assistantEnabled })
-              }
-              ariaLabel="Bật tắt trợ lý"
-            />
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold">Đọc tiếng</span>
-            <LiquidToggle
-              checked={settings.assistantReadAloud}
-              onChange={() =>
-                onUpdateSettings({ assistantReadAloud: !settings.assistantReadAloud })
-              }
-              ariaLabel="Đọc thành tiếng"
-            />
-          </div>
-          <button
-            type="button"
-            onClick={() => onNavigateTab('settings')}
-            className="btn-glass-secondary min-h-[34px] px-3 text-xs font-bold cursor-pointer"
-          >
-            Cài đặt đầy đủ →
-          </button>
-          <button
-            type="button"
-            onClick={onClearChat}
-            className="btn-glass-secondary min-h-[36px] px-3 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-          >
-            <Icon3D name="trash" size={28} />
-            <span>Xóa chat</span>
           </button>
         </div>
       )}

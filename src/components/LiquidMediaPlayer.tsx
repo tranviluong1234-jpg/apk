@@ -16,14 +16,24 @@ import {
 import { audioTaskManager, MediaPlaybackController } from '../services/audioTaskManager';
 import {
   _updateChannelTelemetry,
+  closeAndStopMedia,
   getMediaPlayerState,
   markChannelPlaybackEnded,
   MediaPlayerState,
   nextMusicTrack,
+  nextTrack,
+  nextVideoTrack,
   openChannelInExternal,
+  pauseMedia,
   pauseVideo,
   prevMusicTrack,
+  prevTrack,
+  prevVideoTrack,
+  resumeMedia,
+  resumeMusic,
+  resumeVideo,
   seekMusicTo,
+  seekTo,
   setMediaViewMode,
   stopMusic,
   stopVideo,
@@ -35,6 +45,7 @@ import {
 import { openMediaExternalOption } from '../services/mediaSearchService';
 import { showFloatingToast } from '../services/toastBus';
 import { registerBackModalHandler } from '../utils/backNavigation';
+import { getBridge } from '../utils/capacitorBridge';
 import { TabId } from '../types/app';
 
 export interface YTPlayerInstance {
@@ -171,9 +182,80 @@ export const LiquidMediaPlayer: React.FC<LiquidMediaPlayerProps> = ({
       setSavedVolume(snap.savedMediaVolume);
       setIsDucked(snap.isDucked);
     });
+
+    const handleNativeAction = (action: string, channelKind?: string, seekMs?: number) => {
+      if (action === 'play') {
+        if (channelKind === 'video' && getMediaPlayerState().video.currentTrack) {
+          resumeVideo(true);
+        } else if (channelKind === 'music' && getMediaPlayerState().music.currentTrack) {
+          resumeMusic(true);
+        } else {
+          resumeMedia(true);
+        }
+      } else if (action === 'pause') {
+        pauseMedia(true);
+      } else if (action === 'next') {
+        if (channelKind === 'video' && getMediaPlayerState().video.currentTrack) {
+          nextVideoTrack();
+        } else if (channelKind === 'music' && getMediaPlayerState().music.currentTrack) {
+          nextMusicTrack();
+        } else {
+          nextTrack();
+        }
+      } else if (action === 'previous') {
+        if (channelKind === 'video' && getMediaPlayerState().video.currentTrack) {
+          prevVideoTrack();
+        } else if (channelKind === 'music' && getMediaPlayerState().music.currentTrack) {
+          prevMusicTrack();
+        } else {
+          prevTrack();
+        }
+      } else if (action === 'seek' && typeof seekMs === 'number' && Number.isFinite(seekMs)) {
+        seekTo(Math.max(0, seekMs / 1000));
+      } else if (action === 'stop') {
+        closeAndStopMedia();
+      }
+    };
+
+    let mediaActionHandle: { remove: () => Promise<void> } | null = null;
+    const bridge = getBridge();
+    if (bridge?.addListener) {
+      void bridge
+        .addListener('nativeMediaAction', (payload) => {
+          const action = String(payload?.action || '').trim();
+          const channelKind = typeof payload?.channelKind === 'string' ? payload.channelKind : undefined;
+          const seekMs = typeof payload?.seekMs === 'number' ? payload.seekMs : undefined;
+          if (action) {
+            handleNativeAction(action, channelKind, seekMs);
+          }
+        })
+        .then((h) => {
+          mediaActionHandle = h;
+        })
+        .catch(() => {});
+    }
+
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.setActionHandler('play', () => resumeMedia(true));
+        navigator.mediaSession.setActionHandler('pause', () => pauseMedia(true));
+        navigator.mediaSession.setActionHandler('previoustrack', () => prevTrack());
+        navigator.mediaSession.setActionHandler('nexttrack', () => nextTrack());
+        navigator.mediaSession.setActionHandler('stop', () => closeAndStopMedia());
+        navigator.mediaSession.setActionHandler('seekto', (details) => {
+          if (typeof details.seekTime === 'number') {
+            seekTo(details.seekTime);
+          }
+        });
+      } catch {
+        // Ignore unsupported browser MediaSession action handlers
+      }
+    }
+
     return () => {
       unsubState();
       unsubAudio();
+      mediaActionHandle?.remove().catch(() => {});
     };
   }, []);
 

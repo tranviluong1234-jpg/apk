@@ -9,7 +9,12 @@ import {
 } from './mediaSearchService';
 import { showFloatingToast } from './toastBus';
 import { setGlobalSelfAudioState } from '../utils/assistantEngine';
-import { nativePauseEmbeddedBrowserMedia } from '../utils/capacitorBridge';
+import {
+  nativeClearMediaSession,
+  nativePauseEmbeddedBrowserMedia,
+  nativeUpdateMediaMetadata,
+  nativeUpdateMediaPlaybackState,
+} from '../utils/capacitorBridge';
 
 export type MediaPlayerViewMode = 'closed' | 'mini' | 'hidden' | 'full';
 export type ActiveMediaChannel = 'music' | 'video' | null;
@@ -123,12 +128,111 @@ let state: MediaPlayerState = withProjection(emptyChannel(), emptyChannel(), nul
 const stateListeners = new Set<(snap: MediaPlayerState) => void>();
 const commandListeners = new Set<(cmd: MediaPlayerCommand) => void>();
 
+let lastSyncedSessionActive = false;
+let lastSyncedTrackSig = '';
+let lastSyncedIsPlaying: boolean | null = null;
+let lastSyncedPositionSec = -1;
+let lastSyncedPosAtMs = 0;
+
+function syncExternalMediaSessions(snap: MediaPlayerState): void {
+  const chKind = snap.activeChannel;
+  const ch = chKind === 'video' ? snap.video : chKind === 'music' ? snap.music : null;
+  const track = ch?.currentTrack && ch.currentTrack.playableInApp && !ch.currentTrack.isSearchOnly
+    ? ch.currentTrack
+    : null;
+
+  if (!track || !ch || !chKind) {
+    if (lastSyncedSessionActive) {
+      lastSyncedSessionActive = false;
+      lastSyncedTrackSig = '';
+      lastSyncedIsPlaying = null;
+      lastSyncedPositionSec = -1;
+      lastSyncedPosAtMs = 0;
+      nativeClearMediaSession();
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.playbackState = 'none';
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    return;
+  }
+
+  const dur = Number.isFinite(ch.durationSec ?? NaN) && (ch.durationSec ?? 0) > 0
+    ? Number(ch.durationSec)
+    : Number(track.durationSec || 0);
+  const trackSig = `${chKind}|${track.id}|${Math.round(dur)}|${ch.queue.length}`;
+
+  if (!lastSyncedSessionActive || trackSig !== lastSyncedTrackSig) {
+    lastSyncedTrackSig = trackSig;
+    nativeUpdateMediaMetadata({
+      title: track.title,
+      artist: track.artist || track.sourceLabel,
+      thumbnailUrl: track.thumbnailUrl || '',
+      durationSec: dur > 0 ? dur : 0,
+      sourceLabel: track.sourceLabel,
+      channelKind: chKind,
+      canPrev: ch.queue.length > 1,
+      canNext: ch.queue.length > 1,
+    });
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator && typeof MediaMetadata !== 'undefined') {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: track.title,
+          artist: track.artist || track.sourceLabel,
+          album: track.sourceLabel,
+          artwork: track.thumbnailUrl
+            ? [{ src: track.thumbnailUrl, sizes: '512x512', type: 'image/jpeg' }]
+            : [],
+        });
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  const now = Date.now();
+  const posMovedBig = Math.abs((ch.currentTimeSec || 0) - lastSyncedPositionSec) >= 3;
+  const periodicDue = ch.isPlaying && now - lastSyncedPosAtMs >= 2500;
+  const stateChanged = !lastSyncedSessionActive || lastSyncedIsPlaying !== ch.isPlaying;
+
+  if (stateChanged || posMovedBig || periodicDue) {
+    lastSyncedSessionActive = true;
+    lastSyncedIsPlaying = ch.isPlaying;
+    lastSyncedPositionSec = ch.currentTimeSec || 0;
+    lastSyncedPosAtMs = now;
+    nativeUpdateMediaPlaybackState({
+      isPlaying: ch.isPlaying,
+      currentTimeSec: ch.currentTimeSec || 0,
+      durationSec: dur > 0 ? dur : 0,
+      active: true,
+    });
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.playbackState = ch.isPlaying ? 'playing' : 'paused';
+        if (dur > 0 && typeof navigator.mediaSession.setPositionState === 'function') {
+          navigator.mediaSession.setPositionState({
+            duration: dur,
+            playbackRate: ch.isPlaying ? 1 : 0,
+            position: Math.max(0, Math.min(dur, ch.currentTimeSec || 0)),
+          });
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  }
+}
+
 function emitState() {
   const snap: MediaPlayerState = {
     ...state,
     music: { ...state.music },
     video: { ...state.video },
   };
+  syncExternalMediaSessions(snap);
   stateListeners.forEach((cb) => {
     try {
       cb(snap);

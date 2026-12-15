@@ -131,6 +131,7 @@ public class ViLuongBridgePlugin extends Plugin {
     private static volatile String pendingVoiceCommand = null;
     private static volatile boolean pendingVoiceLocked = false;
     private static volatile String pendingVoiceTrigger = null;
+    private static volatile String pendingOpenTab = null;
     private final AtomicLong speechSessionSeq = new AtomicLong(0L);
     private volatile boolean isSpeechActive = false;
 
@@ -189,6 +190,11 @@ public class ViLuongBridgePlugin extends Plugin {
             pendingLockScreenRemainder = null;
             pendingLockScreenTrigger = null;
             emitLockScreenWakeEvent(locked, wakeDetected, rem, trig);
+        }
+        if (pendingOpenTab != null && !pendingOpenTab.trim().isEmpty()) {
+            String tab = pendingOpenTab.trim();
+            pendingOpenTab = null;
+            emitNativeOpenTab(tab);
         }
     }
 
@@ -379,6 +385,40 @@ public class ViLuongBridgePlugin extends Plugin {
                 data.put("db", db);
                 data.put("isLocked", isLocked);
                 inst.notifyListeners("ambientNoiseDb", data);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static void emitNativeOpenTab(String tabId) {
+        if (tabId == null || tabId.trim().isEmpty()) return;
+        String cleanTab = tabId.trim();
+        ViLuongBridgePlugin inst = getLiveBridgeInstance();
+        if (inst != null) {
+            pendingOpenTab = null;
+            try {
+                JSObject data = new JSObject();
+                data.put("tab", cleanTab);
+                inst.notifyListeners("nativeOpenTab", data, true);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        pendingOpenTab = cleanTab;
+    }
+
+    public static void emitNativeMediaAction(String action, String channelKind, long seekMs) {
+        if (action == null || action.trim().isEmpty()) return;
+        ViLuongBridgePlugin inst = getLiveBridgeInstance();
+        if (inst != null) {
+            try {
+                JSObject data = new JSObject();
+                data.put("action", action.trim());
+                data.put("channelKind", channelKind != null ? channelKind : "music");
+                if (seekMs >= 0L) {
+                    data.put("seekMs", seekMs);
+                }
+                inst.notifyListeners("nativeMediaAction", data);
             } catch (Throwable ignored) {
             }
         }
@@ -2884,6 +2924,76 @@ public class ViLuongBridgePlugin extends Plugin {
         }
         JSObject ret = new JSObject();
         ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void updateMediaPlaybackMetadata(PluginCall call) {
+        String title = call.getString("title", "");
+        String artist = call.getString("artist", "");
+        String thumbnailUrl = call.getString("thumbnailUrl", "");
+        double durationSec = call.getDouble("durationSec", 0.0);
+        String sourceLabel = call.getString("sourceLabel", "Vĩ Lương Media");
+        String channelKind = call.getString("channelKind", "music");
+        boolean canPrev = Boolean.TRUE.equals(call.getBoolean("canPrev", false));
+        boolean canNext = Boolean.TRUE.equals(call.getBoolean("canNext", false));
+
+        long durationMs = durationSec > 0 ? Math.round(durationSec * 1000.0) : 0L;
+        MediaPlaybackManager.getInstance(getContext()).updateMetadata(
+            title,
+            artist,
+            thumbnailUrl,
+            durationMs,
+            sourceLabel,
+            channelKind,
+            canPrev,
+            canNext
+        );
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void updateMediaPlaybackState(PluginCall call) {
+        boolean isPlaying = Boolean.TRUE.equals(call.getBoolean("isPlaying", false));
+        double currentTimeSec = call.getDouble("currentTimeSec", 0.0);
+        double durationSec = call.getDouble("durationSec", 0.0);
+        boolean active = Boolean.TRUE.equals(call.getBoolean("active", false));
+
+        long posMs = currentTimeSec > 0 ? Math.round(currentTimeSec * 1000.0) : 0L;
+        long durMs = durationSec > 0 ? Math.round(durationSec * 1000.0) : 0L;
+        MediaPlaybackManager.getInstance(getContext()).updatePlaybackState(isPlaying, posMs, durMs, active);
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void clearMediaPlaybackSession(PluginCall call) {
+        MediaPlaybackManager.getInstance(getContext()).clearSession();
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void showNativeNotification(PluginCall call) {
+        String title = call.getString("title", "Vĩ Lương Business");
+        String body = call.getString("body", "");
+        String category = call.getString("category", "general");
+        String targetTab = call.getString("targetTab", "overview");
+        String key = call.getString("key", "");
+        boolean posted = NotificationHelper.showNotification(
+            getContext(),
+            title,
+            body,
+            category,
+            targetTab,
+            key
+        );
+        JSObject ret = new JSObject();
+        ret.put("posted", posted);
         call.resolve(ret);
     }
 }

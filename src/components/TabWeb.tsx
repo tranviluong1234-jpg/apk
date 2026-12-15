@@ -373,8 +373,9 @@ export const TabWeb: React.FC<TabWebProps> = ({
     };
   }, [playerState.video.currentTrack?.id]);
 
-  // Poll playback position & duration for Video seek bar
+  // Poll playback position & duration for Video seek bar ONLY while actively playing
   useEffect(() => {
+    if (!playerState.video.isPlaying || !playerState.video.currentTrack) return;
     const timer = window.setInterval(() => {
       const track = activeVideoTrackRef.current;
       if (!track || !videoYtPlayerRef.current || !videoYtReadyRef.current) return;
@@ -392,7 +393,7 @@ export const TabWeb: React.FC<TabWebProps> = ({
       }
     }, 450);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [playerState.video.isPlaying, playerState.video.currentTrack?.id]);
 
   // Subscribe to Video channel commands ONLY
   useEffect(() => {

@@ -29,6 +29,7 @@ public class MainActivity extends BridgeActivity {
     public static final String EXTRA_SKIP_AUTO_LISTEN = "vl_skip_auto_listen";
     public static final String EXTRA_PENDING_VOICE_COMMAND = "vl_pending_voice_command";
     public static final String EXTRA_WAKE_SESSION_ID = "vl_wake_session_id";
+    public static final String EXTRA_OPEN_TAB = "vl_open_tab";
 
     public void setLockScreenOverlayActive(boolean active) {
         runOnUiThread(() -> {
@@ -238,6 +239,10 @@ public class MainActivity extends BridgeActivity {
                 setLockScreenOverlayActive(false);
                 ViLuongBridgePlugin.emitDeviceLockStateChanged(isLocked);
             }
+            String openTab = intent != null ? intent.getStringExtra(EXTRA_OPEN_TAB) : null;
+            if (openTab != null && !openTab.trim().isEmpty()) {
+                ViLuongBridgePlugin.emitNativeOpenTab(openTab.trim());
+            }
         } catch (Exception ignored) {
         }
     }
@@ -358,6 +363,29 @@ public class MainActivity extends BridgeActivity {
         } catch (Exception ignored) {
         }
         super.onPause();
+        try {
+            if (MediaPlaybackManager.getInstance(this).shouldKeepWebViewAliveInBackground()
+                && getBridge() != null
+                && getBridge().getWebView() != null) {
+                getBridge().getWebView().onResume();
+                getBridge().getWebView().resumeTimers();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
+    public void onStop() {
+        super.onStop();
+        try {
+            if (MediaPlaybackManager.getInstance(this).shouldKeepWebViewAliveInBackground()
+                && getBridge() != null
+                && getBridge().getWebView() != null) {
+                getBridge().getWebView().onResume();
+                getBridge().getWebView().resumeTimers();
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     @Override

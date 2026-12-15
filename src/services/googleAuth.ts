@@ -264,7 +264,12 @@ async function signInNativeAndroid(): Promise<{
     );
   }
 
-  const primaryOptions: SignInWithGoogleOptions = {};
+  // Use classic GoogleSignInClient flow (useCredentialManager: false) so @capacitor-firebase/authentication
+  // invokes GoogleAuthUtil.getToken() and returns a real OAuth accessToken for Google Drive & Calendar.
+  const primaryOptions: SignInWithGoogleOptions = {
+    scopes: SCOPES,
+    useCredentialManager: false,
+  };
 
   let nativeResult;
   try {
@@ -290,7 +295,11 @@ async function signInNativeAndroid(): Promise<{
       throw primaryErr;
     }
 
-    nativeResult = await FirebaseAuthentication.signInWithGoogle({});
+    // Fallback without Drive/Calendar scopes if OAuth consent screen restricts unverified scopes
+    const fallbackOptions: SignInWithGoogleOptions = {
+      useCredentialManager: false,
+    };
+    nativeResult = await FirebaseAuthentication.signInWithGoogle(fallbackOptions);
   }
 
   const accessToken = nativeResult.credential?.accessToken || null;
@@ -315,6 +324,8 @@ export async function googleSignIn(): Promise<{
   profile: GoogleUserProfile;
   accessToken: string | null;
 }> {
+  // Unified auth layer:
+  // 1) On Android APK -> native FirebaseAuthentication plugin ONLY (no Web SDK popup / no duplicate FirebaseAuth).
   if (Capacitor.isNativePlatform()) {
     try {
       return await signInNativeAndroid();
@@ -323,6 +334,8 @@ export async function googleSignIn(): Promise<{
     }
   }
 
+  // 2) On Web -> ensure Firebase Web App is initialized from VITE_FIREBASE_* or saved Settings config,
+  //    then call the same unified FirebaseAuthentication plugin.
   await initFirebaseConfig();
   const app = getFirebaseAppSafe();
   if (!app) {

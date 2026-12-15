@@ -55,6 +55,7 @@ public class AiForegroundService extends Service {
     public static final String ACTION_SHOW_BUBBLE = "com.viluong.ai.business.ACTION_SHOW_BUBBLE";
     public static final String ACTION_HIDE_BUBBLE = "com.viluong.ai.business.ACTION_HIDE_BUBBLE";
     public static final String ACTION_KEEP_NOTIF_ALIVE = "com.viluong.ai.business.ACTION_KEEP_NOTIF_ALIVE";
+    public static final String ACTION_MEDIA_PLAYBACK_ACTIVE = "com.viluong.ai.business.ACTION_MEDIA_PLAYBACK_ACTIVE";
 
     public static volatile boolean lockScreenAssistantEnabled = true;
     public static volatile boolean wakeWordMasterEnabled = true;
@@ -159,8 +160,10 @@ public class AiForegroundService extends Service {
         if (svc != null && !wakeMasterEnabled) {
             svc.wakeCheckInProgress = false;
             AudioCoordinator.getInstance(svc).setWakeListenerPaused(true);
+            svc.syncWakeLockState();
         } else if (svc != null && wakeMasterEnabled && !FloatingBubbleService.isSessionActive()) {
             AudioCoordinator.getInstance(svc).setWakeListenerPaused(wakeListenerPaused);
+            svc.syncWakeLockState();
         }
     }
 
@@ -173,6 +176,13 @@ public class AiForegroundService extends Service {
         return svc != null && svc.micFgsActive;
     }
 
+    public static void syncWakeLockForComponents(Context context) {
+        AiForegroundService svc = activeService;
+        if (svc != null) {
+            svc.syncWakeLockState();
+        }
+    }
+
     public static void setWakeListenerPaused(boolean paused) {
         wakeListenerPaused = paused;
         AiForegroundService svc = activeService;
@@ -181,6 +191,7 @@ public class AiForegroundService extends Service {
             if (paused) {
                 svc.wakeCheckInProgress = false;
             }
+            svc.syncWakeLockState();
         }
     }
 
@@ -371,7 +382,25 @@ public class AiForegroundService extends Service {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
             if (pm != null) {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ViLuongAI::KeepAliveWakeLock");
-                wakeLock.acquire(12 * 60 * 60 * 1000L);
+                wakeLock.setReferenceCounted(false);
+            }
+        } catch (Exception ignored) {
+        }
+        syncWakeLockState();
+    }
+
+    private synchronized void syncWakeLockState() {
+        if (wakeLock == null) return;
+        boolean needCpuKeepAlive =
+            (isWakeWordListeningActive() && monitoringAudio)
+                || MediaPlaybackManager.getInstance(this).isActivelyPlaying()
+                || FloatingBubbleService.isSessionActive();
+        try {
+            if (needCpuKeepAlive) {
+                // Acquire a bounded 15-minute lock refreshed by active loops, avoiding permanent 12h drain when idle
+                wakeLock.acquire(15 * 60 * 1000L);
+            } else if (wakeLock.isHeld()) {
+                wakeLock.release();
             }
         } catch (Exception ignored) {
         }
@@ -490,7 +519,16 @@ public class AiForegroundService extends Service {
 
             ensureForegroundStartedSafely(fromBoot, action);
 
-            if (ACTION_SHOW_BUBBLE.equals(action)) {
+            if (MediaPlaybackManager.ACTION_MEDIA_PLAY_PAUSE.equals(action)
+                || MediaPlaybackManager.ACTION_MEDIA_NEXT.equals(action)
+                || MediaPlaybackManager.ACTION_MEDIA_PREV.equals(action)
+                || MediaPlaybackManager.ACTION_MEDIA_STOP.equals(action)) {
+                MediaPlaybackManager.getInstance(this).handleNotificationAction(action);
+                syncWakeLockState();
+                return START_STICKY;
+            } else if (ACTION_MEDIA_PLAYBACK_ACTIVE.equals(action)) {
+                syncWakeLockState();
+            } else if (ACTION_SHOW_BUBBLE.equals(action)) {
                 FloatingBubbleService.startWakeSession(this, "", isDeviceLocked(), "notification_action");
             } else if (ACTION_HIDE_BUBBLE.equals(action)) {
                 FloatingBubbleService.dismissSession(this, 0L);
@@ -502,6 +540,7 @@ public class AiForegroundService extends Service {
             NotificationReaderService.ensureRebindIfPermitted(this);
             scheduleNotificationListenerKeepAlive();
             startLowPowerNoiseGateLoop();
+            syncWakeLockState();
         } catch (Exception e) {
             Log.e(TAG, "onStartCommand error", e);
         }
@@ -519,6 +558,7 @@ public class AiForegroundService extends Service {
                     return;
                 }
                 NotificationReaderService.ensureRebindIfPermitted(AiForegroundService.this);
+                syncWakeLockState();
                 if (mainHandler != null) {
                     mainHandler.postDelayed(this, 30000L);
                 }
@@ -717,12 +757,19 @@ public class AiForegroundService extends Service {
             setWakeListenerPaused(true);
             ViLuongBridgePlugin.emitLockScreenWakeEvent(false, true, "", "wake_word");
             if (mainHandler != null) {
-                mainHandler.postDelayed(() -> {
+                final Runnable[] watchdog = new Runnable[1];
+                watchdog[0] = () -> {
                     AudioCoordinator coord = AudioCoordinator.getInstance(AiForegroundService.this);
-                    if (wakeListenerPaused && !coord.isCommandMicBusy() && !FloatingBubbleService.isSessionActive()) {
+                    if (!wakeListenerPaused) return;
+                    if (coord.isAnyTtsSpeaking() || coord.isCommandMicBusy() || FloatingBubbleService.isSessionActive()) {
+                        if (mainHandler != null) {
+                            mainHandler.postDelayed(watchdog[0], 1800L);
+                        }
+                    } else {
                         setWakeListenerPaused(false);
                     }
-                }, 2500L);
+                };
+                mainHandler.postDelayed(watchdog[0], 6500L);
             }
             return;
         }

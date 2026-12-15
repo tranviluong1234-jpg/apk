@@ -312,6 +312,30 @@ export interface ViLuongBridgePlugin {
     navigationBarColor: string;
     darkIcons: boolean;
   }) => Promise<{ ok: boolean }>;
+  updateMediaPlaybackMetadata?: (options: {
+    title: string;
+    artist: string;
+    thumbnailUrl?: string;
+    durationSec?: number;
+    sourceLabel?: string;
+    channelKind?: 'music' | 'video';
+    canPrev?: boolean;
+    canNext?: boolean;
+  }) => Promise<{ ok: boolean }>;
+  updateMediaPlaybackState?: (options: {
+    isPlaying: boolean;
+    currentTimeSec: number;
+    durationSec?: number;
+    active: boolean;
+  }) => Promise<{ ok: boolean }>;
+  clearMediaPlaybackSession?: () => Promise<{ ok: boolean }>;
+  showNativeNotification?: (options: {
+    title: string;
+    body: string;
+    category?: 'weather' | 'alert' | 'urgent' | 'orders' | 'transfer' | 'payment' | 'general';
+    targetTab?: string;
+    key?: string;
+  }) => Promise<{ posted: boolean }>;
   addListener: (
     eventName:
       | 'nativeNotification'
@@ -326,7 +350,9 @@ export interface ViLuongBridgePlugin {
       | 'nativeSpeechResult'
       | 'nativeSpeechError'
       | 'nativeSpeechEnd'
-      | 'nativeSpeechState',
+      | 'nativeSpeechState'
+      | 'nativeMediaAction'
+      | 'nativeOpenTab',
     listenerFunc: (data: any) => void
   ) => Promise<PluginListenerHandle>;
 }
@@ -1477,3 +1503,47 @@ export function nativeSyncSystemBarTheme(theme?: string): void {
   void ViLuongBridge.setSystemBarAppearance(palette).catch(() => {});
 }
 
+export function nativeUpdateMediaMetadata(options: {
+  title: string;
+  artist: string;
+  thumbnailUrl?: string;
+  durationSec?: number;
+  sourceLabel?: string;
+  channelKind?: 'music' | 'video';
+  canPrev?: boolean;
+  canNext?: boolean;
+}): void {
+  if (!isNativeAndroid() || !ViLuongBridge?.updateMediaPlaybackMetadata) return;
+  void ViLuongBridge.updateMediaPlaybackMetadata(options).catch(() => {});
+}
+
+export function nativeUpdateMediaPlaybackState(options: {
+  isPlaying: boolean;
+  currentTimeSec: number;
+  durationSec?: number;
+  active: boolean;
+}): void {
+  if (!isNativeAndroid() || !ViLuongBridge?.updateMediaPlaybackState) return;
+  void ViLuongBridge.updateMediaPlaybackState(options).catch(() => {});
+}
+
+export function nativeClearMediaSession(): void {
+  if (!isNativeAndroid() || !ViLuongBridge?.clearMediaPlaybackSession) return;
+  void ViLuongBridge.clearMediaPlaybackSession().catch(() => {});
+}
+
+export async function nativeShowNotification(options: {
+  title: string;
+  body: string;
+  category?: 'weather' | 'alert' | 'urgent' | 'orders' | 'transfer' | 'payment' | 'general';
+  targetTab?: string;
+  key?: string;
+}): Promise<boolean> {
+  if (!isNativeAndroid() || !ViLuongBridge?.showNativeNotification) return false;
+  try {
+    const res = await ViLuongBridge.showNativeNotification(options);
+    return Boolean(res?.posted);
+  } catch {
+    return false;
+  }
+}

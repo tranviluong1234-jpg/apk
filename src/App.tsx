@@ -58,6 +58,7 @@ import {
   nativeGetCurrentGps,
   nativeGetRecentNativeNotifications,
   nativeReplayLastNotificationTenTimes,
+  nativeShowNotification,
   nativeSyncNotificationTtsConfig,
   nativeSyncSystemBarTheme,
   nativeUpdateFloatingBubbleState,
@@ -377,6 +378,8 @@ export default function App() {
     pendingDeliveries: number;
   } | null>(null);
   const [incomingTransferAlert, setIncomingTransferAlert] =
+    useState<ParsedTransferAlert | null>(null);
+  const [latestTransferAlert, setLatestTransferAlert] =
     useState<ParsedTransferAlert | null>(null);
   const [showExistingOrderPicker, setShowExistingOrderPicker] = useState(false);
   const [calendarToast, setCalendarToast] = useState<string | null>(null);
@@ -1214,6 +1217,7 @@ export default function App() {
     let permsHandle: { remove: () => Promise<void> } | null = null;
     let lockStateHandle: { remove: () => Promise<void> } | null = null;
     let notifHandle: { remove: () => Promise<void> } | null = null;
+    let openTabHandle: { remove: () => Promise<void> } | null = null;
     const recentSigMap = new Map<string, number>();
 
     const syncRealPermissionsFromNative = () => {
@@ -1423,6 +1427,29 @@ export default function App() {
       })
       .catch(() => {});
 
+    bridge
+      .addListener('nativeOpenTab', (payload) => {
+        const rawTab = typeof payload?.tab === 'string' ? payload.tab.trim() : '';
+        const validTabs: TabId[] = [
+          'overview',
+          'orders',
+          'customers',
+          'inventory',
+          'assistant',
+          'web',
+          'notifications',
+          'history',
+          'settings',
+        ];
+        if (validTabs.includes(rawTab as TabId)) {
+          handleSelectTab(rawTab as TabId);
+        }
+      })
+      .then((h) => {
+        openTabHandle = h;
+      })
+      .catch(() => {});
+
     return () => {
       wakeHandle?.remove().catch(() => {});
       voiceCmdHandle?.remove().catch(() => {});
@@ -1430,6 +1457,7 @@ export default function App() {
       permsHandle?.remove().catch(() => {});
       lockStateHandle?.remove().catch(() => {});
       notifHandle?.remove().catch(() => {});
+      openTabHandle?.remove().catch(() => {});
     };
   }, [appReady]);
 
@@ -2045,6 +2073,13 @@ export default function App() {
             interrupt: true,
             isAlert: true,
           });
+          void nativeShowNotification({
+            title: `Cảnh báo thời tiết · ${forecast.city}`,
+            body: forecast.speechMessage,
+            category: 'weather',
+            targetTab: 'overview',
+            key: `storm:${alertSig}`,
+          });
         }
       }
     } else {
@@ -2078,7 +2113,15 @@ export default function App() {
         lastHourAnnouncedRef.current !== hour
       ) {
         lastHourAnnouncedRef.current = hour;
-        speak(`Bây giờ là ${hour} giờ đúng.`);
+        const msg = `Bây giờ là ${hour} giờ đúng.`;
+        speak(msg);
+        void nativeShowNotification({
+          title: `Báo giờ · ${hour}:00`,
+          body: msg,
+          category: 'general',
+          targetTab: 'overview',
+          key: `hourly:${now.toISOString().slice(0, 10)}:${hour}`,
+        });
       }
     }, 20000);
     return () => window.clearInterval(id);
@@ -2130,6 +2173,13 @@ export default function App() {
       const first = expiring[0];
       const msg = `Hôm nay / sắp tới có ${expiring.length} máy đến hạn bảo hành (gần nhất: ${first.order.customerName} - ${first.order.productName}, hết hạn ${first.expiryDisplay}).`;
       setCalendarToast(msg);
+      void nativeShowNotification({
+        title: `Nhắc bảo hành (${expiring.length} máy)`,
+        body: msg,
+        category: 'general',
+        targetTab: 'customers',
+        key: `warranty:${new Date().toISOString().slice(0, 10)}`,
+      });
       window.setTimeout(() => {
         if (settings.assistantEnabled) speak(msg);
       }, 3200);
@@ -3006,6 +3056,13 @@ export default function App() {
       setProactiveSuggestions(nextList);
       if (!inQuiet) {
         setActiveProactiveBanner(savedSuggestion);
+        void nativeShowNotification({
+          title: `Gợi ý ${proactiveCandidate.appName}`,
+          body: proactiveCandidate.shortSummary,
+          category: proactiveCandidate.group === 'bank_transfer' ? 'transfer' : 'general',
+          targetTab: 'history',
+          key: `proactive:${proactiveCandidate.fingerprint}`,
+        });
       }
     }
 
@@ -3058,7 +3115,15 @@ export default function App() {
       if (parsed) {
         setNotifications((prev) => [{ ...item, readAloud: shouldSpeak }, ...prev]);
         setIncomingTransferAlert(parsed);
+        setLatestTransferAlert(parsed);
         setShowExistingOrderPicker(false);
+        void nativeShowNotification({
+          title: parsed.source === 'bank' ? 'Tiền vào Ngân hàng' : 'Tin nhắn Zalo đặt cọc',
+          body: `${parsed.customerName} — ${formatVND(parsed.amount)}`,
+          category: 'transfer',
+          targetTab: 'orders',
+          key: `transfer:${item.id}`,
+        });
         const amountSpeech = formatVNMoneySpeech(parsed.amount);
         queueNotificationSpeech(
           parsed.source === 'bank'
@@ -3338,7 +3403,7 @@ export default function App() {
         }
         className={`flex-1 min-h-0 overflow-y-auto overscroll-y-contain touch-pan-y lg:overflow-visible max-w-7xl w-full mx-auto px-3 md:px-6 ${
           settings.weatherAlertEnabled
-            ? 'pt-[max(40px,calc(env(safe-area-inset-top)+34px))]'
+            ? 'pt-[max(56px,calc(env(safe-area-inset-top)+48px))]'
             : activeTab === 'assistant'
               ? 'pt-2 sm:pt-3'
               : 'pt-2.5 sm:pt-3.5'
@@ -3446,6 +3511,7 @@ export default function App() {
               onAfterSaveOrder={handleAfterSaveOrder}
               onReportAppError={reportAppError}
               onOpenShopSettings={handleOpenShopSettings}
+              recentTransferAlert={latestTransferAlert}
             />
           </div>
         )}
@@ -3849,7 +3915,6 @@ export default function App() {
             onTestOkAssistant={() => {
               setWakeTestRemainder(undefined);
               setWakeTestSignal((v) => v + 1);
-              speak('Em nghe đây anh Lương');
             }}
             />
           </div>
