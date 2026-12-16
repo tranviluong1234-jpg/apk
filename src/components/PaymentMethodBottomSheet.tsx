@@ -6,8 +6,7 @@ import { Icon3D } from './Icon3D';
 
 interface PaymentMethodBottomSheetProps {
   isOpen: boolean;
-  fieldType: 'deposit' | 'remaining' | 'shipping';
-  initialStep?: SheetStep;
+  fieldType: 'deposit' | 'remaining';
   initialValue?: PaymentDetail;
   suggestedAmount: number;
   savedBank: BankAccountSaved;
@@ -75,14 +74,13 @@ export const BankLogoBadge: React.FC<{
 export const PaymentMethodBottomSheet: React.FC<PaymentMethodBottomSheetProps> = ({
   isOpen,
   fieldType,
-  initialStep = 'method_and_amount',
   initialValue,
   suggestedAmount,
   savedBank,
   onClose,
   onSave,
 }) => {
-  const [step, setStep] = useState<SheetStep>(initialStep);
+  const [step, setStep] = useState<SheetStep>('method_and_amount');
   const [selectedMethod, setSelectedMethod] = useState<PaymentMethod | null>(null);
   const [amountStr, setAmountStr] = useState('');
   const [banks, setBanks] = useState<VietnameseBank[]>(VIETNAMESE_BANKS);
@@ -95,14 +93,11 @@ export const PaymentMethodBottomSheet: React.FC<PaymentMethodBottomSheetProps> =
 
   useEffect(() => {
     if (!isOpen) return;
-    setStep(initialStep);
+    setStep('method_and_amount');
     setErrorMsg('');
     setBankSearch('');
 
-    const initMethod =
-      initialStep === 'bank_list' || initialStep === 'bank_account'
-        ? 'transfer'
-        : initialValue?.method ?? null;
+    const initMethod = initialValue?.method ?? null;
     setSelectedMethod(initMethod);
 
     const initAmt =
@@ -172,20 +167,12 @@ export const PaymentMethodBottomSheet: React.FC<PaymentMethodBottomSheetProps> =
   const parsedAmount = parseMoneyInput(amountStr);
   const cleanAccountDigits = accountNumberStr.replace(/[^\d]/g, '');
   const isStep3Valid =
-    cleanAccountDigits.length > 0 && accountName.trim().length > 0;
+    parsedAmount > 0 && cleanAccountDigits.length > 0 && accountName.trim().length > 0;
 
   const title =
-    fieldType === 'deposit'
-      ? 'Hình thức nhận cọc'
-      : fieldType === 'shipping'
-        ? 'Hình thức thanh toán phí vận chuyển'
-        : 'Hình thức thanh toán còn lại';
+    fieldType === 'deposit' ? 'Hình thức nhận cọc' : 'Hình thức thanh toán còn lại';
   const amountLabel =
-    fieldType === 'deposit'
-      ? 'Số tiền cọc (VNĐ)'
-      : fieldType === 'shipping'
-        ? 'Phí vận chuyển (VNĐ)'
-        : 'Số tiền còn lại (VNĐ)';
+    fieldType === 'deposit' ? 'Số tiền cọc (VNĐ)' : 'Số tiền còn lại (VNĐ)';
 
   const handleChooseRadio = (method: PaymentMethod) => {
     setSelectedMethod(method);
@@ -221,12 +208,12 @@ export const PaymentMethodBottomSheet: React.FC<PaymentMethodBottomSheetProps> =
 
   const handleSaveTransfer = () => {
     if (!isStep3Valid || !selectedBank) {
-      setErrorMsg('Vui lòng nhập đầy đủ Số tài khoản và Tên chủ tài khoản.');
+      setErrorMsg('Vui lòng nhập đầy đủ Số tiền, Số tài khoản và Tên chủ tài khoản.');
       return;
     }
     onSave({
       method: 'transfer',
-      amount: Math.max(0, parsedAmount),
+      amount: parsedAmount,
       bankName: selectedBank.shortName,
       bankCode: selectedBank.code,
       bankLogo: selectedBank.logo,
@@ -409,8 +396,8 @@ export const PaymentMethodBottomSheet: React.FC<PaymentMethodBottomSheetProps> =
           <div className="flex flex-col gap-3 min-h-0 flex-1">
             <div className="flex items-center justify-between text-xs app-card-muted px-3.5 py-2 shrink-0">
               <span className="font-bold">Số tiền chuyển khoản:</span>
-              <span className="font-mono font-extrabold text-purple-700 dark:text-purple-300 whitespace-nowrap">
-                {parsedAmount > 0 ? formatVND(parsedAmount) : 'Chưa nhập (nhập ở bước sau hoặc trên đơn)'}
+              <span className="font-mono font-extrabold text-purple-700 dark:text-purple-300">
+                {formatVND(parsedAmount)}
               </span>
             </div>
 
@@ -420,7 +407,7 @@ export const PaymentMethodBottomSheet: React.FC<PaymentMethodBottomSheetProps> =
                 autoFocus
                 value={bankSearch}
                 onChange={(e) => setBankSearch(e.target.value)}
-                placeholder="Tìm kiếm ngân hàng (VD: Vietcom, MB, ACB...)"
+                placeholder="Tìm kiếm ngân hàng (VD: Vietcom, MB, MoMo...)"
                 className="flex-1 min-h-[44px] px-4 text-sm app-input"
               />
               {bankSearch && (
@@ -434,13 +421,13 @@ export const PaymentMethodBottomSheet: React.FC<PaymentMethodBottomSheetProps> =
               )}
             </div>
 
-            <div className="flex-1 min-h-[220px] max-h-[46vh] overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2 pr-1">
+            <div className="flex-1 min-h-[220px] max-h-[46vh] overflow-y-auto space-y-2 pr-1">
               {banksLoading && banks.length === 0 ? (
-                <p className="col-span-full text-xs app-text-muted text-center py-6">
+                <p className="text-xs app-text-muted text-center py-6">
                   Đang tải danh sách ngân hàng VietQR...
                 </p>
               ) : filteredBanks.length === 0 ? (
-                <p className="col-span-full text-xs app-text-muted text-center py-6">
+                <p className="text-xs app-text-muted text-center py-6">
                   Không tìm thấy ngân hàng phù hợp với "{bankSearch}".
                 </p>
               ) : (
@@ -453,8 +440,8 @@ export const PaymentMethodBottomSheet: React.FC<PaymentMethodBottomSheetProps> =
                       onClick={() => handleSelectBank(bank)}
                       className={`w-full p-2.5 rounded-2xl border text-left flex items-center gap-3 cursor-pointer transition-all duration-200 active:scale-[0.98] ${
                         isActive
-                          ? 'bg-white border-purple-500 ring-2 ring-purple-400/50 shadow-md text-slate-900'
-                          : 'bg-white/85 dark:bg-slate-800/80 border-white/80 hover:bg-white'
+                          ? 'bg-white/75 border-purple-500 ring-2 ring-purple-400/50 shadow-md'
+                          : 'bg-white/40 dark:bg-white/10 border-white/70 hover:bg-white/65'
                       }`}
                     >
                       <BankLogoBadge
@@ -465,9 +452,8 @@ export const PaymentMethodBottomSheet: React.FC<PaymentMethodBottomSheetProps> =
                         size="md"
                       />
                       <div className="min-w-0 flex-1">
-                        <p className="text-sm font-extrabold truncate text-slate-900 dark:text-white">
-                          <span style={{ color: bank.color }}>{bank.shortName}</span>{' '}
-                          <span className="text-[11px] font-bold text-slate-500">({bank.code})</span>
+                        <p className="text-sm font-extrabold truncate">
+                          {bank.shortName} - {bank.code}
                         </p>
                         <p className="text-[11px] app-text-muted truncate">{bank.fullName}</p>
                       </div>
@@ -480,16 +466,10 @@ export const PaymentMethodBottomSheet: React.FC<PaymentMethodBottomSheetProps> =
             <div className="flex items-center justify-between gap-2 pt-1 shrink-0">
               <button
                 type="button"
-                onClick={() => {
-                  if (initialStep === 'bank_list') {
-                    onClose();
-                  } else {
-                    setStep('method_and_amount');
-                  }
-                }}
+                onClick={() => setStep('method_and_amount')}
                 className="btn-glass-secondary min-h-[42px] px-4 text-xs font-bold cursor-pointer"
               >
-                {initialStep === 'bank_list' ? 'Đóng' : '← Quay lại'}
+                ← Quay lại
               </button>
               <button
                 type="button"

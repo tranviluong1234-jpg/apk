@@ -21,7 +21,6 @@ import {
   isNativeAndroid,
 } from '../utils/capacitorBridge';
 import { audioTaskManager } from '../services/audioTaskManager';
-import { speakVietnamese } from '../utils/tts';
 import { Icon3D } from './Icon3D';
 
 interface FloatingAssistantBubbleProps {
@@ -30,6 +29,7 @@ interface FloatingAssistantBubbleProps {
   assistantEnabled: boolean;
   backgroundEnabled: boolean;
   micPaused?: boolean;
+  pocketPaused?: boolean;
   lockScreenEnabled: boolean;
   isScreenLocked: boolean;
   micSensitivityBoostPercent: number;
@@ -132,6 +132,7 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
   assistantEnabled,
   backgroundEnabled,
   micPaused = false,
+  pocketPaused = false,
   lockScreenEnabled,
   isScreenLocked,
   micSensitivityBoostPercent,
@@ -187,8 +188,6 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
   const cmdRestartTimerRef = useRef<number | null>(null);
   const silenceTimerRef = useRef<number | null>(null);
   const holdTimerRef = useRef<number | null>(null);
-  const greetingTimerRef = useRef<number | null>(null);
-  const greetingSeqRef = useRef(0);
 
   // Strict single-ting, 40dB ambient filter, false trigger / miss counters & 2-step media verify
   const sessionActiveRef = useRef(false);
@@ -242,11 +241,6 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     if (holdTimerRef.current) {
       window.clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
-    }
-    greetingSeqRef.current += 1;
-    if (greetingTimerRef.current) {
-      window.clearTimeout(greetingTimerRef.current);
-      greetingTimerRef.current = null;
     }
     isActivelyListeningRef.current = false;
     hasPlayedStartTingRef.current = false;
@@ -306,23 +300,24 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
 
   // Double-shake hardware backup wake
   useEffect(() => {
-    if (!assistantEnabled || !shakeAndPowerFallbackEnabled) return;
+    if (!assistantEnabled || !shakeAndPowerFallbackEnabled || micPaused || pocketPaused) return;
     return attachDoubleShakeListener(() => {
-      if (!isActivelyListeningRef.current) {
+      if (!isActivelyListeningRef.current && !micPaused && !pocketPaused) {
         startQuickListen({ wakeWordDetected: true });
       }
     });
-  }, [assistantEnabled, shakeAndPowerFallbackEnabled, isScreenLocked]);
+  }, [assistantEnabled, shakeAndPowerFallbackEnabled, isScreenLocked, micPaused, pocketPaused]);
 
   // External "Thử OK Trợ lý" or native lock-screen "ok trợ lý" wake signal
   useEffect(() => {
     if (!triggerWakeTestSignal || triggerWakeTestSignal <= 0) return;
+    if (micPaused || pocketPaused) return;
     if (triggerWakeRemainder && triggerWakeRemainder.trim().length > 2) {
       startQuickListen({ prefilled: triggerWakeRemainder.trim(), wakeWordDetected: true });
     } else {
       startQuickListen({ wakeWordDetected: true });
     }
-  }, [triggerWakeTestSignal, triggerWakeRemainder]);
+  }, [triggerWakeTestSignal, triggerWakeRemainder, micPaused, pocketPaused]);
 
   const getSpeechRecCtor = () => createUnifiedSpeechRecCtor();
 
@@ -334,11 +329,6 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     if (cmdRestartTimerRef.current) {
       window.clearTimeout(cmdRestartTimerRef.current);
       cmdRestartTimerRef.current = null;
-    }
-    greetingSeqRef.current += 1;
-    if (greetingTimerRef.current) {
-      window.clearTimeout(greetingTimerRef.current);
-      greetingTimerRef.current = null;
     }
     isActivelyListeningRef.current = false;
     hasPlayedStartTingRef.current = false;
@@ -443,12 +433,8 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     onCommandDetected(cmd);
   };
 
-  const startQuickListen = async (opts?: {
-    prefilled?: string;
-    wakeWordDetected?: boolean;
-    skipGreeting?: boolean;
-  }) => {
-    if (!assistantEnabled) return;
+  const startQuickListen = async (opts?: { prefilled?: string; wakeWordDetected?: boolean }) => {
+    if (!assistantEnabled || micPaused || pocketPaused) return;
     if (!isForegroundRef.current || document.hidden) return;
     if (isActivelyListeningRef.current) return;
     // Bubble & overlay MUST only activate on an explicit wake trigger ("ok trợ lý") or within an already active session
@@ -471,17 +457,19 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
       return;
     }
 
+    // ONLY play 1 ting + 1 vibration when starting listen while app is in foreground & AudioTaskManager allows
+    const canPlayStartTing = isForegroundRef.current && !document.hidden;
+    if (
+      !hasPlayedStartTingRef.current &&
+      canPlayStartTing &&
+      audioTaskManager.canPlayListeningTing('bubble_mic')
+    ) {
+      hasPlayedStartTingRef.current = true;
+      navigator.vibrate?.(30);
+      playTingSound(tingSoundEnabled, assistantVolume, 'bắt đầu nghe');
+    }
+
     if (opts?.prefilled && opts.prefilled.trim().length > 2) {
-      const canPlayStartTing = isForegroundRef.current && !document.hidden;
-      if (
-        !hasPlayedStartTingRef.current &&
-        canPlayStartTing &&
-        audioTaskManager.canPlayListeningTing('bubble_mic')
-      ) {
-        hasPlayedStartTingRef.current = true;
-        navigator.vibrate?.(30);
-        playTingSound(tingSoundEnabled, assistantVolume, 'bắt đầu nghe');
-      }
       const cmd = opts.prefilled.trim();
       setTranscript(cmd);
       window.setTimeout(() => {
@@ -505,185 +493,122 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
       // Ignore
     }
 
-    const openMicAndRecognize = async () => {
-      if (!sessionActiveRef.current || !isForegroundRef.current || document.hidden) return;
+    if (!isNativeAndroid()) {
+      await requestAecMicrophone();
+    }
+    if (!isForegroundRef.current || document.hidden) return;
+    audioTaskManager.beginListening(true);
 
-      const canPlayStartTing = isForegroundRef.current && !document.hidden;
-      if (
-        !hasPlayedStartTingRef.current &&
-        canPlayStartTing &&
-        audioTaskManager.canPlayListeningTing('bubble_mic')
-      ) {
-        hasPlayedStartTingRef.current = true;
-        navigator.vibrate?.(30);
-        playTingSound(tingSoundEnabled, assistantVolume, 'bắt đầu nghe');
+    isActivelyListeningRef.current = true;
+    receivedSpeechRef.current = false;
+    setListening(true);
+    setTranscript(isScreenLocked ? 'Nghe đây anh Lương' : 'Đang lắng nghe lệnh tiếng Việt...');
+    resetSilenceTimer();
+
+    const launchQuickRecognizer = () => {
+      if (!isActivelyListeningRef.current || !isForegroundRef.current || document.hidden) {
+        return;
       }
+      try {
+        const rec = new SpeechRec();
+        rec.lang = 'vi-VN';
+        rec.continuous = false;
+        rec.interimResults = true;
+        cmdRecRef.current = rec;
 
-      if (!isNativeAndroid()) {
-        await requestAecMicrophone();
-      }
-      if (!sessionActiveRef.current || !isForegroundRef.current || document.hidden) return;
-      audioTaskManager.beginListening(true);
+        let finalCaptured = '';
+        rec.onresult = (event) => {
+          const selfState = getGlobalSelfAudioState();
+          let interim = '';
+          let validSpeech = false;
 
-      isActivelyListeningRef.current = true;
-      receivedSpeechRef.current = false;
-      setListening(true);
-      setTranscript(isScreenLocked ? 'Nghe đây anh Lương' : 'Đang lắng nghe lệnh tiếng Việt...');
-      resetSilenceTimer();
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const piece = event.results[i][0]?.transcript || '';
 
-      const launchQuickRecognizer = () => {
-        if (!isActivelyListeningRef.current || !isForegroundRef.current || document.hidden) {
-          return;
-        }
-        try {
-          const rec = new SpeechRec();
-          rec.lang = 'vi-VN';
-          rec.continuous = false;
-          rec.interimResults = true;
-          cmdRecRef.current = rec;
-
-          let finalCaptured = '';
-          rec.onresult = (event) => {
-            const selfState = getGlobalSelfAudioState();
-            let interim = '';
-            let validSpeech = false;
-
-            for (let i = event.resultIndex; i < event.results.length; i++) {
-              const piece = event.results[i][0]?.transcript || '';
-
-              if (
-                antiSelfAudioEnabled &&
-                (selfState.isMusicPlaying || selfState.isSpeakingOutput) &&
-                isSelfAudio(piece, { title: selfState.songTitle, artist: selfState.songArtist })
-              ) {
-                continue;
-              }
-
-              validSpeech = true;
-              if (event.results[i].isFinal) {
-                finalCaptured += ` ${piece}`;
-              } else {
-                interim += piece;
-              }
+            if (
+              antiSelfAudioEnabled &&
+              (selfState.isMusicPlaying || selfState.isSpeakingOutput) &&
+              isSelfAudio(piece, { title: selfState.songTitle, artist: selfState.songArtist })
+            ) {
+              continue;
             }
 
-            if (validSpeech) {
-              receivedSpeechRef.current = true;
-              missCountRef.current = 0;
-              setBackupHint(null);
-              resetSilenceTimer();
-            }
-
-            const live = (finalCaptured || interim).trim();
-            if (live && !isScreenLocked) {
-              setTranscript(live);
-            }
-
-            if (finalCaptured.trim()) {
-              const rawFinal = finalCaptured.trim();
-              const cmd = extractAfterWakeWord(rawFinal) || rawFinal;
-              if (isEndConversationCommand(rawFinal) || isEndConversationCommand(cmd)) {
-                endAssistantSession({ dismissLock: isScreenLocked });
-                return;
-              }
-              stopListening();
-              routeCommandWithLockPrivacy(cmd);
-            }
-          };
-
-          rec.onerror = (ev?: { error?: string; message?: string }) => {
-            stopListening(true);
-            if (ev?.error === 'unavailable') {
-              setSpeechUnavailable(true);
-              setTranscript(ev.message || 'Thiết bị chưa bật dịch vụ nhận diện giọng nói Google.');
-              resetSilenceTimer();
-              return;
-            }
-            if (ev?.error !== 'no-speech' && ev?.error !== 'aborted') {
-              setSpeechUnavailable(true);
-            }
-            resetSilenceTimer();
-            if (ev?.error === 'not-allowed' || ev?.error === 'service-not-allowed') {
-              onMicDenied?.();
-            }
-          };
-
-          rec.onend = () => {
-            if (isNativeAndroid()) {
-              stopListening(true);
-              resetSilenceTimer();
-              return;
-            }
-            if (isActivelyListeningRef.current && isForegroundRef.current && !document.hidden) {
-              cmdRestartTimerRef.current = window.setTimeout(() => {
-                if (isActivelyListeningRef.current && isForegroundRef.current && !document.hidden) {
-                  launchQuickRecognizer();
-                }
-              }, 500);
+            validSpeech = true;
+            if (event.results[i].isFinal) {
+              finalCaptured += ` ${piece}`;
             } else {
-              isActivelyListeningRef.current = false;
-              setListening(false);
+              interim += piece;
             }
-          };
+          }
 
-          rec.start();
-        } catch {
+          if (validSpeech) {
+            receivedSpeechRef.current = true;
+            missCountRef.current = 0;
+            setBackupHint(null);
+            resetSilenceTimer();
+          }
+
+          const live = (finalCaptured || interim).trim();
+          if (live && !isScreenLocked) {
+            setTranscript(live);
+          }
+
+          if (finalCaptured.trim()) {
+            const rawFinal = finalCaptured.trim();
+            const cmd = extractAfterWakeWord(rawFinal) || rawFinal;
+            if (isEndConversationCommand(rawFinal) || isEndConversationCommand(cmd)) {
+              endAssistantSession({ dismissLock: isScreenLocked });
+              return;
+            }
+            stopListening();
+            routeCommandWithLockPrivacy(cmd);
+          }
+        };
+
+        rec.onerror = (ev?: { error?: string; message?: string }) => {
           stopListening(true);
-          setSpeechUnavailable(true);
-          resetSilenceTimer();
-        }
-      };
-
-      launchQuickRecognizer();
-    };
-
-    if (opts?.wakeWordDetected && !opts?.skipGreeting) {
-      const seq = ++greetingSeqRef.current;
-      if (greetingTimerRef.current) {
-        window.clearTimeout(greetingTimerRef.current);
-        greetingTimerRef.current = null;
-      }
-      const greetingText = 'Có tôi đây, bạn cần tôi giúp gì?';
-      setTranscript(greetingText);
-
-      let settled = false;
-      let safetyTimer: number | null = null;
-      const finishGreeting = () => {
-        if (settled || greetingSeqRef.current !== seq) return;
-        settled = true;
-        if (safetyTimer !== null) {
-          window.clearTimeout(safetyTimer);
-          safetyTimer = null;
-        }
-        if (greetingTimerRef.current) {
-          window.clearTimeout(greetingTimerRef.current);
-        }
-        greetingTimerRef.current = window.setTimeout(() => {
-          greetingTimerRef.current = null;
-          if (
-            greetingSeqRef.current !== seq ||
-            !sessionActiveRef.current ||
-            !isForegroundRef.current ||
-            document.hidden
-          ) {
+          if (ev?.error === 'unavailable') {
+            setSpeechUnavailable(true);
+            setTranscript(ev.message || 'Thiết bị chưa bật dịch vụ nhận diện giọng nói Google.');
+            resetSilenceTimer();
             return;
           }
-          void openMicAndRecognize();
-        }, 250);
-      };
+          if (ev?.error !== 'no-speech' && ev?.error !== 'aborted') {
+            setSpeechUnavailable(true);
+          }
+          resetSilenceTimer();
+          if (ev?.error === 'not-allowed' || ev?.error === 'service-not-allowed') {
+            onMicDenied?.();
+          }
+        };
 
-      safetyTimer = window.setTimeout(finishGreeting, 4500);
-      speakVietnamese(greetingText, {
-        volume: assistantVolume,
-        enabled: true,
-        interrupt: true,
-        channel: 'assistant',
-        onEnd: finishGreeting,
-      });
-      return;
-    }
+        rec.onend = () => {
+          if (isNativeAndroid()) {
+            stopListening(true);
+            resetSilenceTimer();
+            return;
+          }
+          if (isActivelyListeningRef.current && isForegroundRef.current && !document.hidden) {
+            cmdRestartTimerRef.current = window.setTimeout(() => {
+              if (isActivelyListeningRef.current && isForegroundRef.current && !document.hidden) {
+                launchQuickRecognizer();
+              }
+            }, 500);
+          } else {
+            isActivelyListeningRef.current = false;
+            setListening(false);
+          }
+        };
 
-    await openMicAndRecognize();
+        rec.start();
+      } catch {
+        stopListening(true);
+        setSpeechUnavailable(true);
+        resetSilenceTimer();
+      }
+    };
+
+    launchQuickRecognizer();
   };
 
   // Global foreground Wake Word listener ("ok trợ lý") ONLY on Web browsers (Native Android uses AiForegroundService)
@@ -691,6 +616,7 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     const shouldListenGlobally =
       !isNativeAndroid() &&
       !micPaused &&
+      !pocketPaused &&
       appReady &&
       microphoneGranted &&
       appIsForeground &&
@@ -918,6 +844,7 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     assistantEnabled,
     backgroundEnabled,
     micPaused,
+    pocketPaused,
     lockScreenEnabled,
     isScreenLocked,
     micSensitivityBoostPercent,
@@ -1020,7 +947,7 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
                     stopListening(true);
                     resetSilenceTimer();
                   } else {
-                    startQuickListen({ wakeWordDetected: true, skipGreeting: true });
+                    startQuickListen({ wakeWordDetected: true });
                   }
                 }}
                 className="relative z-10 w-24 h-24 rounded-full bubble-3d-purple text-white flex flex-col items-center justify-center shadow-2xl cursor-pointer"
@@ -1042,7 +969,7 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
             <div className="flex items-center justify-center gap-3">
               <button
                 type="button"
-                onClick={() => startQuickListen({ wakeWordDetected: true, skipGreeting: true })}
+                onClick={() => startQuickListen({ wakeWordDetected: true })}
                 className="btn-glass-3d min-h-[44px] flex-1 px-4 text-sm font-extrabold cursor-pointer"
               >
                 Nói
@@ -1170,7 +1097,7 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
                     stopListening(true);
                     resetSilenceTimer();
                   } else {
-                    startQuickListen({ wakeWordDetected: true, skipGreeting: true });
+                    startQuickListen({ wakeWordDetected: true });
                   }
                 }}
                 className={`relative z-10 w-24 h-24 rounded-full bubble-3d-purple text-white flex flex-col items-center justify-center shadow-2xl cursor-pointer transition-transform ${

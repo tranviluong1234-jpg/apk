@@ -1,4 +1,6 @@
-import { AppSettings, Order } from '../types/app';
+import { AppSettings, InvoiceTemplateId, Order } from '../types/app';
+import { getSavedInvoiceTemplateId, INVOICE_TEMPLATES } from './bluetoothPrinter';
+import { isNativeAndroid, nativeSaveBinaryFileToDevice } from './capacitorBridge';
 import { formatVND } from './format';
 
 function loadImage(src: string): Promise<HTMLImageElement | null> {
@@ -15,7 +17,14 @@ function loadImage(src: string): Promise<HTMLImageElement | null> {
   });
 }
 
-export async function exportOrderInvoiceJpg(order: Order, settings: AppSettings): Promise<void> {
+export async function exportOrderInvoiceJpg(
+  order: Order,
+  settings: AppSettings,
+  templateIdOverride?: InvoiceTemplateId
+): Promise<void> {
+  const tplId = templateIdOverride || getSavedInvoiceTemplateId(settings.defaultInvoiceTemplate);
+  const tplMeta = INVOICE_TEMPLATES.find((t) => t.id === tplId) || INVOICE_TEMPLATES[0];
+
   const width = 1240;
   const height = 1754;
   const canvas = document.createElement('canvas');
@@ -24,17 +33,22 @@ export async function exportOrderInvoiceJpg(order: Order, settings: AppSettings)
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
+  const isMonochrome = tplId === 'dark_monochrome' || tplId === 'thermal_k80' || tplId === 'thermal_k58';
+  const borderColor = isMonochrome ? '#111827' : tplMeta.accentHex || '#1E3A8A';
+  const headerBg = isMonochrome ? '#111827' : tplId === 'showroom_luxury' ? '#1E293B' : tplMeta.accentHex || '#0F172A';
+  const subtitleColor = isMonochrome ? '#E5E7EB' : '#F8FAFC';
+
   // Background
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, width, height);
 
   // Outer border frame
-  ctx.strokeStyle = '#1E3A8A';
-  ctx.lineWidth = 4;
+  ctx.strokeStyle = borderColor;
+  ctx.lineWidth = tplId === 'showroom_luxury' || tplId === 'classic_table' ? 6 : 4;
   ctx.strokeRect(48, 48, width - 96, height - 96);
 
   // Header band
-  ctx.fillStyle = '#0F172A';
+  ctx.fillStyle = headerBg;
   ctx.fillRect(48, 48, width - 96, 185);
 
   const logoImg = await loadImage(settings.businessLogoUrl);
@@ -51,9 +65,9 @@ export async function exportOrderInvoiceJpg(order: Order, settings: AppSettings)
   ctx.font = 'bold 42px "Plus Jakarta Sans", sans-serif';
   ctx.fillText(settings.businessName || 'VĨ LƯƠNG BUSINESS', 235, 124);
 
-  ctx.fillStyle = '#93C5FD';
+  ctx.fillStyle = subtitleColor;
   ctx.font = '600 24px "Manrope", sans-serif';
-  ctx.fillText('PHIẾU BÁN HÀNG & BẢO HÀNH CHÍNH THỨC (TRANG 1/1)', 235, 166);
+  ctx.fillText(`${tplMeta.headingText} (${tplMeta.paperBadge})`, 235, 166);
 
   ctx.fillStyle = '#E2E8F0';
   ctx.font = '20px "Manrope", sans-serif';
@@ -63,7 +77,13 @@ export async function exportOrderInvoiceJpg(order: Order, settings: AppSettings)
   let y = 290;
   ctx.fillStyle = '#0F172A';
   ctx.font = 'bold 28px "Plus Jakarta Sans", sans-serif';
-  ctx.fillText('THÔNG TIN KHÁCH HÀNG & GIAO NHẬN', 84, y);
+  ctx.fillText(
+    tplId === 'bilingual_en_vi'
+      ? 'THÔNG TIN KHÁCH HÀNG / CUSTOMER INFORMATION'
+      : 'THÔNG TIN KHÁCH HÀNG & GIAO NHẬN',
+    84,
+    y
+  );
   y += 22;
   ctx.strokeStyle = '#CBD5E1';
   ctx.lineWidth = 2;
@@ -74,11 +94,11 @@ export async function exportOrderInvoiceJpg(order: Order, settings: AppSettings)
 
   y += 46;
   const rows: Array<[string, string]> = [
-    ['Khách hàng:', order.customerName],
-    ['Số điện thoại / Zalo:', order.phone],
-    ['Địa chỉ giao máy:', order.address || 'Nhận tại cửa hàng'],
-    ['Ngày giao máy:', order.deliveryDate || new Date(order.createdAt).toLocaleDateString('vi-VN')],
-    ['Ngày lập phiếu:', new Date(order.createdAt).toLocaleString('vi-VN')],
+    [tplId === 'bilingual_en_vi' ? 'Khách hàng / Customer:' : 'Khách hàng:', order.customerName],
+    [tplId === 'bilingual_en_vi' ? 'Điện thoại / Phone:' : 'Số điện thoại / Zalo:', order.phone],
+    [tplId === 'bilingual_en_vi' ? 'Địa chỉ / Address:' : 'Địa chỉ giao máy:', order.address || 'Nhận tại cửa hàng'],
+    [tplId === 'bilingual_en_vi' ? 'Ngày giao / Delivery:' : 'Ngày giao máy:', order.deliveryDate || new Date(order.createdAt).toLocaleDateString('vi-VN')],
+    [tplId === 'bilingual_en_vi' ? 'Ngày lập / Created:' : 'Ngày lập phiếu:', new Date(order.createdAt).toLocaleString('vi-VN')],
   ];
 
   rows.forEach(([label, value]) => {
@@ -87,7 +107,7 @@ export async function exportOrderInvoiceJpg(order: Order, settings: AppSettings)
     ctx.fillText(label, 84, y);
     ctx.fillStyle = '#0F172A';
     ctx.font = 'bold 24px "Manrope", sans-serif';
-    ctx.fillText(value, 390, y);
+    ctx.fillText(value, 410, y);
     y += 46;
   });
 
@@ -95,7 +115,13 @@ export async function exportOrderInvoiceJpg(order: Order, settings: AppSettings)
   y += 25;
   ctx.fillStyle = '#0F172A';
   ctx.font = 'bold 28px "Plus Jakarta Sans", sans-serif';
-  ctx.fillText('CHI TIẾT MÁY & THANH TOÁN', 84, y);
+  ctx.fillText(
+    tplId === 'bilingual_en_vi'
+      ? 'CHI TIẾT MÁY & THANH TOÁN / ORDER & PAYMENT'
+      : 'CHI TIẾT MÁY & THANH TOÁN',
+    84,
+    y
+  );
   y += 22;
   ctx.beginPath();
   ctx.moveTo(84, y);
@@ -135,7 +161,7 @@ export async function exportOrderInvoiceJpg(order: Order, settings: AppSettings)
     y + 154
   );
 
-  ctx.fillStyle = '#1D4ED8';
+  ctx.fillStyle = borderColor;
   ctx.font = 'bold 28px "JetBrains Mono", monospace';
   ctx.fillText(
     `Còn lại (${order.remainingMethod === 'transfer' ? 'Chuyển khoản' : order.remainingMethod === 'cod' ? 'COD' : 'Tiền mặt'}): ${formatVND(order.remainingAmount)}`,
@@ -186,7 +212,7 @@ export async function exportOrderInvoiceJpg(order: Order, settings: AppSettings)
   if (sigImg) {
     ctx.drawImage(sigImg, 780, sigY + 42, 300, 140);
   } else {
-    ctx.fillStyle = '#1D4ED8';
+    ctx.fillStyle = borderColor;
     ctx.font = 'italic bold 42px Georgia, serif';
     ctx.fillText('Trần Vĩ Lương', 790, sigY + 125);
   }
@@ -198,11 +224,25 @@ export async function exportOrderInvoiceJpg(order: Order, settings: AppSettings)
 
   ctx.fillStyle = '#64748B';
   ctx.font = '19px "Manrope", sans-serif';
-  ctx.fillText('Cảm ơn quý khách đã tin tưởng VĨ LƯƠNG BUSINESS — Phiếu có giá trị bảo hành điện tử.', 84, height - 80);
+  ctx.fillText(
+    `${tplMeta.name} — Cảm ơn quý khách đã tin tưởng VĨ LƯƠNG BUSINESS.`,
+    84,
+    height - 80
+  );
 
   const dataUrl = canvas.toDataURL('image/jpeg', 0.95);
+  const fileName = `hoa-don-${order.orderCode}.jpg`;
+  if (isNativeAndroid()) {
+    const base64 = dataUrl.split(',')[1] || '';
+    const savedRes = await nativeSaveBinaryFileToDevice({
+      fileName,
+      base64,
+      mimeType: 'image/jpeg',
+    });
+    if (savedRes.saved) return;
+  }
   const a = document.createElement('a');
   a.href = dataUrl;
-  a.download = `hoa-don-${order.orderCode}.jpg`;
+  a.download = fileName;
   a.click();
 }

@@ -9,6 +9,7 @@ import {
   GlobalErrorAlert,
   InventoryItem,
   LearnedHabits,
+  LotteryResultPayload,
   NotificationItem,
   Order,
   TabId,
@@ -18,19 +19,15 @@ import {
   attachDoubleShakeListener,
   buildPlaceCardsFromQuery,
   buildShoppingItemsForProduct,
+  canPlayAnyTingNow,
   createAmbientNoiseMonitor,
   detectLocalIntent,
   detectSemanticShoppingOffline,
   extractAfterWakeWord,
-  fetchGeneralWebFallback,
   fetchLiveWeatherVietnam,
-  fetchLotteryDirect,
-  fetchProductSearchDirect,
   generateOfflineAssistantReply,
   getGlobalSelfAudioState,
   isExactWakeWord,
-  isLotteryQuery,
-  isProductLookupQuery,
   isSelfAudio,
   isStopMusicCommand,
   openDeepLink,
@@ -41,6 +38,7 @@ import {
   setGlobalSelfAudioState,
   stripAccentsLower,
 } from '../utils/assistantEngine';
+import { getEffectiveGeminiKey } from '../services/serviceKeys';
 import {
   createUnifiedSpeechRecCtor,
   getBrowserSpeechRecCtor,
@@ -123,35 +121,6 @@ import {
   logAiDiagnostic,
   resolveApiUrl,
 } from '../utils/aiDiagnostics';
-import { recordDiagnosticEvent } from '../services/systemDiagnostics';
-import {
-  getSavedVoiceProfile,
-  SpeakerRecognitionOutcome,
-} from '../services/voiceProfileService';
-
-function getActionSummaryIcon(summary: string):
-  | 'phone'
-  | 'music'
-  | 'orders'
-  | 'key'
-  | 'weather'
-  | 'web'
-  | 'sparkle' {
-  const s = stripAccentsLower(summary || '');
-  if (s.includes('goi') || s.includes('zalo') || s.includes('tin nhan')) return 'phone';
-  if (s.includes('nhac') || s.includes('youtube') || s.includes('phim') || s.includes('audio')) {
-    return 'music';
-  }
-  if (s.includes('don') || s.includes('san pham') || s.includes('shopee') || s.includes('mua')) {
-    return 'orders';
-  }
-  if (s.includes('api key') || s.includes('chua cau hinh') || s.includes('loi')) return 'key';
-  if (s.includes('thoi tiet') || s.includes('mua') || s.includes('xo so')) return 'weather';
-  if (s.includes('web') || s.includes('tra cuu') || s.includes('ban do') || s.includes('gps')) {
-    return 'web';
-  }
-  return 'sparkle';
-}
 
 interface TabAssistantProps {
   settings: AppSettings;
@@ -164,11 +133,7 @@ interface TabAssistantProps {
   onAddMessage: (msg: ChatMessage) => void;
   onClearChat: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
-  onSpeakText: (
-    text: string,
-    onEnd?: () => void,
-    opts?: { isAlert?: boolean; rateOverride?: number }
-  ) => void;
+  onSpeakText: (text: string, onEnd?: () => void) => void;
   onReadNotifications: () => void;
   onSaveVoiceOrder: (
     payload: Omit<Order, 'id' | 'orderCode' | 'createdAt' | 'status'>
@@ -189,6 +154,7 @@ interface TabAssistantProps {
   isTabActive?: boolean;
   bgAssistantActive?: boolean;
   micPaused?: boolean;
+  pocketPaused?: boolean;
   onToggleBackgroundAssistant?: (nextVal: boolean) => Promise<void> | void;
   onTogglePauseMic?: () => void;
   onResumeMic?: () => void;
@@ -245,6 +211,64 @@ async function getQuickGpsForMaps(timeoutMs = 3000): Promise<{
   }
 }
 
+function buildOsmEmbedUrl(coords?: { lat: number; lon: number }): string {
+  const lat = coords?.lat ?? 10.7626;
+  const lon = coords?.lon ?? 106.6022;
+  const pad = 0.035;
+  return `https://www.openstreetmap.org/export/embed.html?bbox=${(lon - pad).toFixed(4)}%2C${(lat - pad).toFixed(4)}%2C${(lon + pad).toFixed(4)}%2C${(lat + pad).toFixed(4)}&layer=mapnik&marker=${lat.toFixed(4)}%2C${lon.toFixed(4)}`;
+}
+
+function extractLotteryStationSlugOrQuery(rawText: string): string {
+  const norm = stripAccentsLower(rawText);
+  const aliases: Array<[RegExp, string]> = [
+    [/\b(mien bac|xsmb|ha noi|thu do)\b/, 'mien-bac'],
+    [/\b(tp\.?\s*hcm|ho chi minh|sai gon|thanh pho)\b/, 'tp-hcm'],
+    [/\b(vinh long)\b/, 'vinh-long'],
+    [/\b(binh duong)\b/, 'binh-duong'],
+    [/\b(tra vinh)\b/, 'tra-vinh'],
+    [/\b(dong nai)\b/, 'dong-nai'],
+    [/\b(can tho)\b/, 'can-tho'],
+    [/\b(soc trang)\b/, 'soc-trang'],
+    [/\b(tay ninh)\b/, 'tay-ninh'],
+    [/\b(an giang)\b/, 'an-giang'],
+    [/\b(binh thuan)\b/, 'binh-thuan'],
+    [/\b(long an)\b/, 'long-an'],
+    [/\b(ben tre)\b/, 'ben-tre'],
+    [/\b(vung tau)\b/, 'vung-tau'],
+    [/\b(bac lieu)\b/, 'bac-lieu'],
+    [/\b(dong thap)\b/, 'dong-thap'],
+    [/\b(ca mau)\b/, 'ca-mau'],
+    [/\b(tien giang)\b/, 'tien-giang'],
+    [/\b(kien giang)\b/, 'kien-giang'],
+    [/\b(da lat|lam dong)\b/, 'da-lat'],
+    [/\b(hau giang)\b/, 'hau-giang'],
+    [/\b(binh phuoc)\b/, 'binh-phuoc'],
+    [/\b(da nang)\b/, 'da-nang'],
+    [/\b(khanh hoa)\b/, 'khanh-hoa'],
+    [/\b(hue|thua thien hue)\b/, 'thua-thien-hue'],
+    [/\b(phu yen)\b/, 'phu-yen'],
+    [/\b(dak lak|dac lac)\b/, 'dak-lak'],
+    [/\b(quang nam)\b/, 'quang-nam'],
+    [/\b(quang ngai)\b/, 'quang-ngai'],
+    [/\b(quang binh)\b/, 'quang-binh'],
+    [/\b(quang tri)\b/, 'quang-tri'],
+    [/\b(binh dinh)\b/, 'binh-dinh'],
+    [/\b(gia lai)\b/, 'gia-lai'],
+    [/\b(ninh thuan)\b/, 'ninh-thuan'],
+    [/\b(dak nong)\b/, 'dak-nong'],
+    [/\b(kon tum)\b/, 'kon-tum'],
+  ];
+  for (const [rx, slug] of aliases) {
+    if (rx.test(norm)) return slug;
+  }
+  return '';
+}
+
+function isLotteryQuery(rawText: string): boolean {
+  const norm = stripAccentsLower(rawText);
+  return /\b(xo so|kqxs|xsmb|xsmn|xsmt|ket qua xo so|ve so|so xo)\b/.test(norm);
+}
+
 export const TabAssistant: React.FC<TabAssistantProps> = ({
   settings,
   messages,
@@ -272,6 +296,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
   isTabActive = true,
   bgAssistantActive,
   micPaused = false,
+  pocketPaused = false,
   onToggleBackgroundAssistant,
   onTogglePauseMic,
   onResumeMic,
@@ -329,6 +354,9 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
   const [dismissedActions, setDismissedActions] = useState<Record<string, boolean>>({});
   const [activeOrderDraft, setActiveOrderDraft] = useState<VoiceOrderDraft | null>(null);
   const [draftEditHint, setDraftEditHint] = useState(false);
+  const [pendingLotteryChoice, setPendingLotteryChoice] = useState<{
+    stations: Array<{ id: string; name: string; region?: string; regionLabel?: string; drawTime?: string }>;
+  } | null>(null);
   const [aiStatus, setAiStatus] = useState<LiveAiStatusSnapshot>(() => getLastLiveAiStatus());
   const [voiceRuntime, setVoiceRuntime] = useState<VoiceRuntimeState>(() =>
     getVoiceRuntimeState()
@@ -356,6 +384,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
   const lastUserTranscriptRef = useRef('');
   const isTabActiveRef = useRef(isTabActive);
   const micPausedRef = useRef(micPaused);
+  const pocketPausedRef = useRef(pocketPaused);
   const musicPlayingRef = useRef(false);
   const assistantEnabledRef = useRef(settings.assistantEnabled);
   const musicWasPlayingBeforeListenRef = useRef(false);
@@ -370,6 +399,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
 
   isTabActiveRef.current = isTabActive;
   micPausedRef.current = micPaused;
+  pocketPausedRef.current = pocketPaused;
   musicPlayingRef.current = musicPlaying;
   assistantEnabledRef.current = settings.assistantEnabled;
 
@@ -497,15 +527,27 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     };
   }, []);
 
-  // Double-shake backup trigger inside Assistant Tab
+  // Double-shake backup trigger inside Assistant Tab (never auto-unpause mic if user turned/paused mic off or phone is in pocket)
   useEffect(() => {
-    if (settings.shakeAndPowerFallbackEnabled === false || !settings.assistantEnabled) return;
+    if (
+      settings.shakeAndPowerFallbackEnabled === false ||
+      !settings.assistantEnabled ||
+      micPaused ||
+      pocketPaused
+    ) {
+      return;
+    }
     return attachDoubleShakeListener(() => {
-      if (!isActivelyListeningRef.current && isAppForegroundRef.current) {
+      if (
+        !isActivelyListeningRef.current &&
+        isAppForegroundRef.current &&
+        !micPausedRef.current &&
+        !pocketPausedRef.current
+      ) {
         startListeningWithAnimation({ fromWakeWord: true });
       }
     });
-  }, [settings.shakeAndPowerFallbackEnabled, settings.assistantEnabled]);
+  }, [settings.shakeAndPowerFallbackEnabled, settings.assistantEnabled, micPaused, pocketPaused]);
 
   useEffect(() => {
     if (externalCommand && externalCommand.trim()) {
@@ -572,6 +614,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     const wakeActive =
       !isNativeAndroid() &&
       !micPaused &&
+      !pocketPaused &&
       Boolean(bgAssistantActive ?? (settings.wakeWordEnabled || settings.backgroundAssistantEverywhere));
     if (!wakeActive || !settings.assistantEnabled || listening) {
       if (wakeRestartTimerRef.current) {
@@ -676,7 +719,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
                     // Ignore
                   }
                   applyAudioDucking(true, true);
-                  if (!hasPlayedStartTingRef.current && audioTaskManager.canPlayListeningTing('wake_two_step')) {
+                  if (!hasPlayedStartTingRef.current && canPlayAnyTingNow() && audioTaskManager.canPlayListeningTing('wake_two_step')) {
                     hasPlayedStartTingRef.current = true;
                     playTingSound(settings.tingSoundEnabled !== false, settings.assistantVolume, 'bắt đầu nghe');
                     navigator.vibrate?.(30);
@@ -745,7 +788,8 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
             }
 
             if (afterWake.length > 3 && event.results[i].isFinal) {
-              if (!hasPlayedStartTingRef.current && audioTaskManager.canPlayListeningTing('wake_cmd')) {
+              hasPlayedStartTingRef.current = false;
+              if (!hasPlayedStartTingRef.current && canPlayAnyTingNow() && audioTaskManager.canPlayListeningTing('wake_cmd')) {
                 hasPlayedStartTingRef.current = true;
                 playTingSound(
                   settings.tingSoundEnabled !== false,
@@ -863,7 +907,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
   const speakAndGlow = (
     text: string,
     autoFollowUp = false,
-    opts?: { isAlert?: boolean; rateOverride?: number }
+    opts?: { isAlert?: boolean }
   ) => {
     clearFollowUpTimer();
     const isAlertCtx = Boolean(opts?.isAlert);
@@ -928,15 +972,11 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     };
 
     setSpeakingGlow(true);
-    onSpeakText(
-      text,
-      () => {
-        setSpeakingGlow(false);
-        lastTtsCompletedAtRef.current = Date.now();
-        tryReopenAfterCooldown();
-      },
-      { isAlert: isAlertCtx, rateOverride: opts?.rateOverride }
-    );
+    onSpeakText(text, () => {
+      setSpeakingGlow(false);
+      lastTtsCompletedAtRef.current = Date.now();
+      tryReopenAfterCooldown();
+    });
     window.setTimeout(() => {
       setSpeakingGlow(false);
     }, Math.min(45000, Math.max(2500, text.length * 140)));
@@ -1127,42 +1167,11 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     setInput('');
     try {
 
-    let voiceSpeakerBadge: ChatMessage['speakerLabel'] | undefined;
-    if (sendOpts?.source === 'voice') {
-      const vp = getSavedVoiceProfile();
-      if (vp.enabled) {
-        if (vp.samples.length === 0) {
-          voiceSpeakerBadge = 'Chưa xác định';
-        } else {
-          const fallbackMatch: SpeakerRecognitionOutcome = {
-            status: 'unknown',
-            label: 'Chưa xác định',
-            similarity: null,
-          };
-          voiceSpeakerBadge =
-            fallbackMatch.status === 'owner'
-              ? 'Chủ nhân'
-              : fallbackMatch.status === 'other'
-                ? 'Người khác'
-                : 'Chưa xác định';
-          recordDiagnosticEvent({
-            module: 'voice_profile',
-            fn: 'sendMessage',
-            eventType: 'VOICE_PROFILE_ACTIVE',
-            level: 'info',
-            code: 'VOICE_PROFILE_ACTIVE',
-            message: `Hồ sơ giọng nói đang bật (${vp.samples.length} mẫu) · Nhãn phiên thoại: ${voiceSpeakerBadge}`,
-          });
-        }
-      }
-    }
-
     const userMsg: ChatMessage = {
       id: `msg-${Date.now()}-u`,
       role: 'user',
       text,
       timestamp: new Date().toISOString(),
-      speakerLabel: voiceSpeakerBadge,
     };
     onAddMessage(userMsg);
 
@@ -1170,6 +1179,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
 
     if (isGoodbyeTranscript(text)) {
       stopListening({ manual: true });
+      setPendingLotteryChoice(null);
       const byeReply = 'Dạ vâng anh Lương, em tắt Micro nghỉ đây ạ. Khi nào cần anh cứ gọi hoặc chạm Mic nhé.';
       onAddMessage({
         id: `msg-${Date.now()}-bye`,
@@ -1179,6 +1189,167 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
         actionSummary: 'Đã kết thúc phiên thoại',
       });
       if (settings.assistantReadAloud) speakAndGlow(byeReply, false);
+      return;
+    }
+
+    // 0A. VIETNAM LOTTERY MULTI-TURN CONVERSATION FLOW (real /api/lottery/* data)
+    const matchedPendingStation = pendingLotteryChoice
+      ? pendingLotteryChoice.stations.find((st) => {
+          const stNorm = stripAccentsLower(st.name);
+          return lowerClean.includes(stNorm) || lowerClean === st.id.replace(/-/g, ' ');
+        }) ||
+        (() => {
+          const slug = extractLotteryStationSlugOrQuery(text);
+          return slug ? { id: slug, name: text.trim(), region: '', regionLabel: '' } : undefined;
+        })()
+      : undefined;
+
+    if (
+      pendingLotteryChoice &&
+      /^(khong|ko|thoi|du roi|ngung|khong can|khong xem nua|het roi)$/i.test(lowerClean)
+    ) {
+      setPendingLotteryChoice(null);
+      const stopLotMsg = 'Dạ vâng anh Lương, khi nào cần tra cứu kết quả xổ số anh cứ bảo em nhé.';
+      onAddMessage({
+        id: `msg-${Date.now()}-lot-stop`,
+        role: 'assistant',
+        text: stopLotMsg,
+        timestamp: new Date().toISOString(),
+        actionSummary: 'Kết thúc tra xổ số',
+      });
+      if (settings.assistantReadAloud) speakAndGlow(stopLotMsg, false);
+      return;
+    }
+
+    if (isLotteryQuery(text) || matchedPendingStation) {
+      setLoading(true);
+      try {
+        const directSlug = matchedPendingStation?.id || extractLotteryStationSlugOrQuery(text);
+        if (!directSlug) {
+          const schedRes = await fetch(resolveApiUrl('/api/lottery/schedule'));
+          const schedData = (await schedRes.json()) as {
+            ok?: boolean;
+            weekdayLabel?: string;
+            displayDate?: string;
+            dateStr?: string;
+            stations?: Array<{ id: string; name: string; region?: string; regionLabel?: string; drawTime?: string }>;
+          };
+          const stations = schedData.stations || [];
+          if (schedRes.ok && stations.length > 0) {
+            setPendingLotteryChoice({ stations });
+            const mb = stations.filter((s) => (s.region || s.regionLabel) === 'Miền Bắc').map((s) => s.name);
+            const mt = stations.filter((s) => (s.region || s.regionLabel) === 'Miền Trung').map((s) => s.name);
+            const mn = stations.filter((s) => (s.region || s.regionLabel) === 'Miền Nam').map((s) => s.name);
+            const parts: string[] = [];
+            if (mn.length) parts.push(`Miền Nam: ${mn.join(', ')}`);
+            if (mt.length) parts.push(`Miền Trung: ${mt.join(', ')}`);
+            if (mb.length) parts.push(`Miền Bắc: ${mb.join(', ')}`);
+            const dateLabel = schedData.displayDate || schedData.dateStr || '';
+            const msgText = `Hôm nay ${schedData.weekdayLabel || ''} (${dateLabel}) có các đài mở thưởng:\n• ${parts.join('\n• ')}\nAnh muốn em đọc đài nào ạ?`;
+            const spokenText = `Hôm nay ${schedData.weekdayLabel || ''} có các đài ${stations.map((s) => s.name).join(', ')}. Anh muốn em đọc đài nào ạ?`;
+            onAddMessage({
+              id: `msg-${Date.now()}-lot-sched`,
+              role: 'assistant',
+              text: msgText,
+              timestamp: new Date().toISOString(),
+              lotteryStations: stations,
+              actionSummary: 'Lịch mở thưởng xổ số hôm nay',
+            });
+            if (settings.assistantReadAloud) speakAndGlow(spokenText, true);
+          } else {
+            const failTxt = 'Chưa lấy được lịch mở thưởng xổ số lúc này, anh kiểm tra lại mạng nhé.';
+            onAddMessage({
+              id: `msg-${Date.now()}-lot-err`,
+              role: 'assistant',
+              text: failTxt,
+              timestamp: new Date().toISOString(),
+            });
+            if (settings.assistantReadAloud) speakAndGlow(failTxt, false);
+          }
+          return;
+        }
+
+        const res = await fetch(
+          resolveApiUrl(`/api/lottery/results?station=${encodeURIComponent(directSlug)}`)
+        );
+        const lotData = (await res.json()) as {
+          ok?: boolean;
+          status?: LotteryResultPayload['status'];
+          station?: { id: string; name: string; region?: string; regionLabel?: string; drawTime?: string };
+          displayDate?: string;
+          drawDate?: string;
+          latestAvailableDate?: string;
+          prizes?: Array<{ label: string; numbers: string[] }>;
+          sourceName?: string;
+          sourceUrl?: string;
+          message?: string;
+          todayStations?: Array<{ id: string; name: string; region?: string; regionLabel?: string; drawTime?: string }>;
+        };
+        if (lotData.todayStations && lotData.todayStations.length > 0) {
+          setPendingLotteryChoice({ stations: lotData.todayStations });
+        }
+        const resolvedPrizes = lotData.prizes || [];
+        const resolvedDrawDate = lotData.displayDate || lotData.drawDate || lotData.latestAvailableDate || '';
+        const resolvedRegion = lotData.station?.regionLabel || lotData.station?.region || matchedPendingStation?.regionLabel || matchedPendingStation?.region || '';
+        const resolvedStationName = lotData.station?.name || matchedPendingStation?.name || directSlug;
+        const payload: LotteryResultPayload = {
+          ok: lotData.ok,
+          status: lotData.status || 'source_unavailable',
+          station: lotData.station,
+          stationName: resolvedStationName,
+          region: resolvedRegion,
+          displayDate: resolvedDrawDate,
+          drawDate: resolvedDrawDate,
+          prizes: resolvedPrizes,
+          sourceName: lotData.sourceName || 'xskt.com.vn',
+          sourceUrl: lotData.sourceUrl,
+          message: lotData.message || '',
+        };
+
+        if (payload.status === 'available' && resolvedPrizes.length > 0) {
+          const orderedForSpeech = [...resolvedPrizes].reverse();
+          const spokenPrizes = orderedForSpeech
+            .map((p) => `${p.label}: ${p.numbers.join(', ')}`)
+            .join('. ');
+          const chatText = `Kết quả xổ số ${resolvedStationName}${resolvedDrawDate ? ` (${resolvedDrawDate})` : ''} từ ${payload.sourceName}:\nAnh có muốn xem thêm đài khác không ạ?`;
+          const speechText = `Kết quả xổ số đài ${resolvedStationName} ${resolvedDrawDate}. ${spokenPrizes}. Anh có muốn xem thêm đài khác không ạ?`;
+          onAddMessage({
+            id: `msg-${Date.now()}-lot-res`,
+            role: 'assistant',
+            text: chatText,
+            timestamp: new Date().toISOString(),
+            lotteryResult: payload,
+            lotteryStations: lotData.todayStations,
+            actionSummary: `KQXS ${resolvedStationName}`,
+          });
+          if (settings.assistantReadAloud) speakAndGlow(speechText, true);
+        } else {
+          const honestMsg =
+            payload.message ||
+            `Hiện chưa có kết quả chính thức cho đài ${resolvedStationName}. Anh có muốn xem đài khác không ạ?`;
+          onAddMessage({
+            id: `msg-${Date.now()}-lot-wait`,
+            role: 'assistant',
+            text: honestMsg,
+            timestamp: new Date().toISOString(),
+            lotteryResult: payload,
+            lotteryStations: lotData.todayStations,
+            actionSummary: `Tra cứu ${resolvedStationName}`,
+          });
+          if (settings.assistantReadAloud) speakAndGlow(honestMsg, Boolean(lotData.todayStations?.length));
+        }
+      } catch {
+        const netMsg = 'Không kết nối được nguồn xổ số lúc này. Anh kiểm tra lại Internet giúp em nhé.';
+        onAddMessage({
+          id: `msg-${Date.now()}-lot-neterr`,
+          role: 'assistant',
+          text: netMsg,
+          timestamp: new Date().toISOString(),
+        });
+        if (settings.assistantReadAloud) speakAndGlow(netMsg, false);
+      } finally {
+        setLoading(false);
+      }
       return;
     }
 
@@ -1734,8 +1905,10 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     if (localIntent?.kind === 'play_movie' || localIntent?.kind === 'search_media') {
       setLoading(true);
       try {
-        onNavigateTab('web');
         const mediaKind = localIntent.kind === 'play_movie' ? 'movie' : localIntent.mediaKind;
+        if (mediaKind === 'movie') {
+          onNavigateTab('web');
+        }
         const isSearchOnly =
           localIntent.kind === 'search_media' ? Boolean(localIntent.searchOnly) : false;
         const outcome = await triggerPlayMusic(localIntent.query, '', mediaKind, isSearchOnly);
@@ -1828,12 +2001,9 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
           timestamp: new Date().toISOString(),
           actionSummary: 'Thời tiết trực tiếp',
         });
-        speakVietnamese(weatherReply, {
-          volume: settings.assistantVolume,
-          persona: settings.voicePersona,
-          enabled: true,
-          interrupt: true,
-        });
+        if (settings.assistantEnabled && settings.assistantReadAloud) {
+          speakAndGlow(weatherReply, false);
+        }
       } catch (err: unknown) {
         const errMsg =
           err instanceof Error && err.message
@@ -1846,12 +2016,9 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
           timestamp: new Date().toISOString(),
           actionSummary: 'Lỗi tải thời tiết',
         });
-        speakVietnamese(errMsg, {
-          volume: settings.assistantVolume,
-          persona: settings.voicePersona,
-          enabled: true,
-          interrupt: true,
-        });
+        if (settings.assistantEnabled && settings.assistantReadAloud) {
+          speakAndGlow(errMsg, false);
+        }
       } finally {
         setLoading(false);
       }
@@ -1913,16 +2080,14 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
       try {
         const gps = await getQuickGpsForMaps(3000);
         const destEnc = encodeURIComponent(localIntent.destination);
-        const embedUrl = gps.coords
-          ? `https://maps.google.com/maps?saddr=${gps.coords.lat},${gps.coords.lon}&daddr=${destEnc}&output=embed`
-          : localIntent.embedUrl;
+        const embedUrl = buildOsmEmbedUrl(gps.coords);
         const externalUrl = gps.coords
           ? `https://www.google.com/maps/dir/?api=1&origin=${gps.coords.lat},${gps.coords.lon}&destination=${destEnc}`
           : localIntent.mapsUrl;
         const deepLinkUrl = gps.coords
           ? `comgooglemaps://?saddr=${gps.coords.lat},${gps.coords.lon}&daddr=${destEnc}`
           : `comgooglemaps://?daddr=${destEnc}`;
-        const reply = `Đang mở bản đồ chỉ đường tới ${localIntent.destination} tại tab Web${gps.coords ? ' (đã định vị GPS)' : ''}:`;
+        const reply = `Đã chuẩn bị chỉ đường tới ${localIntent.destination}${gps.coords ? ' từ vị trí GPS hiện tại' : ''}. Anh bấm nút bên dưới để mở Google Maps hoặc xem bản đồ nhé:`;
         setActiveEmbed({
           type: 'maps_directions',
           title: `Chỉ đường tới ${localIntent.destination}`,
@@ -1933,7 +2098,6 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
           gpsCoords: gps.coords,
           gpsStatusNote: gps.note,
         });
-        onNavigateTab('web');
         onAddMessage({
           id: `msg-${Date.now()}-a`,
           role: 'assistant',
@@ -1942,6 +2106,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
           embedType: 'maps_directions',
           embedUrl,
           embedDestination: localIntent.destination,
+          webQuery: localIntent.destination,
         });
         if (settings.assistantReadAloud) speakAndGlow(reply);
       } finally {
@@ -1962,16 +2127,14 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
           : [];
         const cards = buildPlaceCardsFromQuery(localIntent.query, osmPlaces);
         const qEnc = encodeURIComponent(localIntent.query);
-        const embedUrl = gps.coords
-          ? `https://maps.google.com/maps?q=${qEnc}&ll=${gps.coords.lat},${gps.coords.lon}&z=14&ie=UTF8&output=embed`
-          : localIntent.embedUrl;
+        const embedUrl = buildOsmEmbedUrl(gps.coords);
         const externalUrl = gps.coords
           ? `https://www.google.com/maps/search/?api=1&query=${qEnc}`
           : localIntent.mapsUrl;
         const deepLinkUrl = gps.coords
           ? `geo:${gps.coords.lat},${gps.coords.lon}?q=${qEnc}`
           : `geo:0,0?q=${qEnc}`;
-        const reply = `OK, đã mở bản đồ & gợi ý cho "${localIntent.query}" trong tab Web${gps.coords ? ' theo GPS hiện tại' : ''}:`;
+        const reply = `Dưới đây là kết quả gợi ý cho "${localIntent.query}"${gps.coords ? ' quanh vị trí GPS của anh' : ''}:`;
         setActiveEmbed({
           type: 'maps_search',
           title: `Kết quả: ${localIntent.query}`,
@@ -1983,7 +2146,6 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
           gpsCoords: gps.coords,
           gpsStatusNote: gps.note,
         });
-        onNavigateTab('web');
         onAddMessage({
           id: `msg-${Date.now()}-a`,
           role: 'assistant',
@@ -1991,8 +2153,9 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
           timestamp: new Date().toISOString(),
           embedType: 'maps_search',
           placeCards: cards,
+          places: osmPlaces,
           webQuery: localIntent.query,
-          actionSummary: 'Tìm địa điểm kèm GPS trong tab Web',
+          actionSummary: 'Gợi ý địa điểm trực tiếp trong chat',
         });
         if (settings.assistantReadAloud) speakAndGlow(reply);
       } finally {
@@ -2022,57 +2185,9 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
       return;
     }
 
-    // Independent Web Data Flows (work cleanly when online even without GEMINI_API_KEY)
-    if (isLotteryQuery(text)) {
-      setLoading(true);
-      try {
-        const lott = await fetchLotteryDirect(text);
-        onAddMessage({
-          id: `msg-${Date.now()}-lottery`,
-          role: 'assistant',
-          text: `${lott.title}\n${lott.summary}`,
-          timestamp: new Date().toISOString(),
-          embedUrl: lott.webUrl,
-          embedDestination: lott.title,
-          actionSummary: 'Xổ số trực tiếp (Không cần Key AI)',
-        });
-        if (settings.assistantReadAloud) {
-          const lotteryRate = Math.min(0.95, Math.max(0.88, (settings.speechRate ?? 1) * 0.92));
-          speakAndGlow(lott.speechText || lott.summary, false, { rateOverride: lotteryRate });
-        }
-      } finally {
-        setLoading(false);
-      }
-      return;
-    }
-
-    if (isProductLookupQuery(text)) {
-      setLoading(true);
-      try {
-        const prod = await fetchProductSearchDirect(text);
-        onAddMessage({
-          id: `msg-${Date.now()}-prod`,
-          role: 'assistant',
-          text: prod.summary,
-          timestamp: new Date().toISOString(),
-          shoppingItems: prod.shoppingItems,
-          embedType: 'shopping',
-          embedUrl: prod.webResults[0]?.url,
-          actionSummary: 'Tra cứu sản phẩm đa sàn (Không cần Key AI)',
-        });
-        if (settings.assistantReadAloud) {
-          speakAndGlow(prod.summary, false);
-        }
-      } finally {
-        setLoading(false);
-      }
-      return;
-    }
-
     if (localIntent?.kind === 'play_music') {
       setLoading(true);
       try {
-        onNavigateTab('web');
         const outcome = await triggerPlayMusic(localIntent.songTitle, localIntent.artist, 'music', false);
         onAddMessage({
           id: `msg-${Date.now()}-a`,
@@ -2251,39 +2366,89 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
             classifiedError: offlineErr,
           };
         } else if (isNativeAndroid() && !getApiBaseUrl()) {
-          const apkMissingKey = classifyAiError({
-            rawCode: 'NO_API_KEY',
-            networkConnected: true,
-            endpoint: '/api/ai/assistant',
-          });
-          logAiDiagnostic({
-            provider: 'apk:config',
-            endpoint: '/api/ai/assistant',
-            httpStatus: 401,
-            category: apkMissingKey.category,
-            latencyMs: 0,
-            attempt: 1,
-            ok: false,
-            message: apkMissingKey.userMessage,
-          });
-          setAiStatus((prev) => ({
-            ...prev,
-            checking: false,
-            connected: true,
-            ok: false,
-            mode: 'offline',
-            errorCategory: apkMissingKey.category,
-            httpStatus: 401,
-            message: apkMissingKey.userMessage,
-          }));
-          data = {
-            ok: false,
-            connected: true,
-            offlineFallback: false,
-            quotaExhausted: false,
-            exhaustedMessage: apkMissingKey.userMessage,
-            classifiedError: apkMissingKey,
-          };
+          const directGeminiKey = getEffectiveGeminiKey();
+          if (directGeminiKey) {
+            try {
+              const directRes = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(directGeminiKey)}`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    contents: [
+                      {
+                        role: 'user',
+                        parts: [
+                          {
+                            text: `Bạn là Trợ lý VĨ LƯƠNG BUSINESS chuyên máy may, máy gò, máy chặt da tại Việt Nam. Xưng em và gọi chủ shop là anh Lương. Trả lời ngắn gọn, thân thiện, tiếng Việt.\nCâu hỏi: ${text}`,
+                          },
+                        ],
+                      },
+                    ],
+                  }),
+                }
+              );
+              const directJson = (await directRes.json().catch(() => ({}))) as {
+                candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+                error?: { message?: string };
+              };
+              const replyTxt =
+                directJson.candidates?.[0]?.content?.parts
+                  ?.map((p) => p.text || '')
+                  .join('')
+                  .trim() || '';
+              if (directRes.ok && replyTxt) {
+                setAiStatus((prev) => ({
+                  ...prev,
+                  checking: false,
+                  connected: true,
+                  ok: true,
+                  mode: 'online',
+                  quotaExhausted: false,
+                  httpStatus: 200,
+                  message: 'Đã kết nối Gemini trực tiếp trên APK',
+                }));
+                data = { ok: true, connected: true, reply: replyTxt };
+              }
+            } catch {
+              // Fall through to missing key diagnostics below if direct key call failed
+            }
+          }
+          if (!data) {
+            const apkMissingKey = classifyAiError({
+              rawCode: 'NO_API_KEY',
+              networkConnected: true,
+              endpoint: '/api/ai/assistant',
+            });
+            logAiDiagnostic({
+              provider: 'apk:config',
+              endpoint: '/api/ai/assistant',
+              httpStatus: 401,
+              category: apkMissingKey.category,
+              latencyMs: 0,
+              attempt: 1,
+              ok: false,
+              message: apkMissingKey.userMessage,
+            });
+            setAiStatus((prev) => ({
+              ...prev,
+              checking: false,
+              connected: true,
+              ok: false,
+              mode: 'offline',
+              errorCategory: apkMissingKey.category,
+              httpStatus: 401,
+              message: apkMissingKey.userMessage,
+            }));
+            data = {
+              ok: false,
+              connected: true,
+              offlineFallback: false,
+              quotaExhausted: false,
+              exhaustedMessage: apkMissingKey.userMessage,
+              classifiedError: apkMissingKey,
+            };
+          }
         } else {
           const assistantEndpoint = resolveApiUrl('/api/ai/assistant');
           let attempt = 0;
@@ -2464,47 +2629,14 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
             message: data?.exhaustedMessage,
           });
         const isOffline = classified.category === 'offline';
-        const isMissingKey =
-          classified.category === 'missing_key' ||
-          (!isOffline && !hasConfiguredClientSlots() && isNativeAndroid() && !getApiBaseUrl());
-
-        if (!isOffline) {
-          const webFb = await fetchGeneralWebFallback(text);
-          if (webFb.ok && webFb.results.length > 0) {
-            const prefix = isMissingKey
-              ? 'Chưa cấu hình API Key AI — Em đã tra cứu Web trực tiếp cho anh:\n'
-              : `${classified.userMessage} — Em đã tra cứu Web trực tiếp thay thế:\n`;
-            onAddMessage({
-              id: `msg-${Date.now()}-webfb`,
-              role: 'assistant',
-              text: `${prefix}${webFb.summary}`,
-              timestamp: new Date().toISOString(),
-              embedUrl: webFb.fallbackUrl,
-              embedDestination: text,
-              actionSummary: isMissingKey
-                ? 'Tra cứu Web trực tiếp (Chưa có Key AI)'
-                : 'Tra cứu Web trực tiếp (Dự phòng)',
-            });
-            if (settings.assistantReadAloud) {
-              speakAndGlow(webFb.summary, false);
-            }
-            return;
-          }
-        }
-
-        const toastTitle = isMissingKey ? 'Chưa cấu hình API Key AI' : classified.shortLabel;
-        const toastMsg = isMissingKey
-          ? 'Đã kết nối Internet nhưng chưa có API Key Gemini/OpenAI. Vào Cài đặt để nhập Key nếu muốn AI hội thoại sâu.'
-          : classified.userMessage;
-
         showFloatingToast({
           severity: isOffline || classified.category === 'quota_exceeded' ? 'warning' : 'error',
-          title: toastTitle,
-          message: toastMsg,
-          details: `${toastMsg}${classified.actionHint ? ` • Gợi ý: ${classified.actionHint}` : ''}`,
+          title: classified.shortLabel,
+          message: classified.userMessage,
+          details: `${classified.userMessage}${classified.actionHint ? ` • Gợi ý: ${classified.actionHint}` : ''}`,
           showDiagnosticsButton: true,
           actions:
-            isMissingKey || classified.category === 'auth_invalid'
+            classified.category === 'missing_key' || classified.category === 'auth_invalid'
               ? [
                   {
                     label: 'Mở Cài đặt Key',
@@ -2531,7 +2663,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
         const shoppingItems = offlineShopQuery
           ? buildShoppingItemsForProduct(offlineShopQuery)
           : undefined;
-        const friendlyText = `[${toastTitle}] ${toastMsg}\n\nTrả lời nhanh từ dữ liệu nội bộ:\n${offlineAnswer}`;
+        const friendlyText = `[${classified.shortLabel}] ${classified.userMessage}\n\nTrả lời nhanh từ dữ liệu nội bộ:\n${offlineAnswer}`;
         onAddMessage({
           id: `msg-${Date.now()}-err`,
           role: 'assistant',
@@ -2539,13 +2671,10 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
           timestamp: new Date().toISOString(),
           shoppingItems,
           embedType: shoppingItems ? 'shopping' : undefined,
-          embedUrl: !isOffline
-            ? `https://www.google.com/search?q=${encodeURIComponent(text)}`
-            : undefined,
-          actionSummary: toastTitle,
+          actionSummary: classified.shortLabel,
         });
         if (settings.assistantReadAloud) {
-          speakAndGlow(isOffline ? toastMsg : `${toastTitle}. ${offlineAnswer}`, false);
+          speakAndGlow(isOffline ? classified.userMessage : `${classified.shortLabel}. ${offlineAnswer}`, false);
         }
         return;
       }
@@ -2560,7 +2689,6 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
       if (action.type === 'play_music') {
         const title = action.songTitle || action.query || text;
         const artist = action.artist || '';
-        onNavigateTab('web');
         const outcome = await triggerPlayMusic(title, artist, 'music', false);
         musicPlaybackStarted = outcome.status === 'playing_in_app';
         musicSpokenReply = outcome.spokenReply;
@@ -2626,8 +2754,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
 
       if (isMapSearch) {
         const gps = await getQuickGpsForMaps(2200);
-        const llPart = gps.coords ? `&ll=${gps.coords.lat},${gps.coords.lon}` : '';
-        const mapUrl = `https://maps.google.com/maps?q=${encodeURIComponent(searchQuery)}${llPart}&t=&z=14&ie=UTF8&iwloc=&output=embed`;
+        const mapUrl = buildOsmEmbedUrl(gps.coords);
         setActiveEmbed({
           type: 'maps_search',
           title: `Kết quả: ${searchQuery}`,
@@ -2641,7 +2768,6 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
           gpsCoords: gps.coords,
           gpsStatusNote: gps.note,
         });
-        onNavigateTab('web');
       }
 
       const rawReply = isMapSearch
@@ -2816,6 +2942,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     } else if (
       !hasPlayedStartTingRef.current &&
       !isBgPassive &&
+      canPlayAnyTingNow() &&
       audioTaskManager.canPlayListeningTing('tab_mic')
     ) {
       hasPlayedStartTingRef.current = true;
@@ -3118,9 +3245,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
                   ? `AI Online · Key #${Math.max(1, aiStatus.activeKeyIndex)}/${Math.max(1, aiStatus.totalKeys)}`
                   : aiStatus.connected === false
                     ? 'Không có Internet (Offline)'
-                    : aiStatus.errorCategory === 'missing_key'
-                      ? 'Chưa cấu hình API Key AI'
-                      : aiStatus.message || 'API AI đang lỗi (vẫn có mạng)'}
+                    : aiStatus.message || 'API AI đang lỗi (vẫn có mạng)'}
             </span>
           </div>
 
@@ -3489,15 +3614,9 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
               >
                 <p className="leading-relaxed whitespace-pre-line">{msg.text}</p>
 
-                {msg.speakerLabel && (
-                  <p className="text-[10.5px] font-bold opacity-80">
-                    Giọng nói: {msg.speakerLabel}
-                  </p>
-                )}
-
                 {msg.actionSummary && (
                   <p className="text-xs font-bold opacity-90 flex items-center gap-2 pt-1.5 border-t border-white/30">
-                    <Icon3D name={getActionSummaryIcon(msg.actionSummary)} size={28} />
+                    <Icon3D name="phone" size={28} />
                     <span>{msg.actionSummary}</span>
                   </p>
                 )}
@@ -3869,37 +3988,147 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
                   </div>
                 )}
 
-                {/* Direct Web Result Link when message carries embedUrl without map search */}
-                {msg.embedUrl && !msg.webQuery && (
-                  <button
-                    type="button"
-                    onClick={() => openDeepLink(msg.embedUrl!, msg.embedUrl!)}
-                    className="btn-glass-secondary min-h-[34px] px-3 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Globe className="w-3.5 h-3.5 text-sky-600 shrink-0" />
-                    <span>Mở trang kết quả trực tiếp ↗</span>
-                  </button>
+                {/* Inline Lottery Quick Station Chips */}
+                {msg.lotteryStations && msg.lotteryStations.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {msg.lotteryStations.map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => void handleSend(`Xổ số đài ${st.name}`, { source: 'text' })}
+                        className="btn-glass-secondary min-h-[32px] px-2.5 text-[11px] font-bold cursor-pointer"
+                      >
+                        {st.name}
+                      </button>
+                    ))}
+                  </div>
                 )}
 
-                {/* Map Search Re-open Button if message had webQuery */}
+                {/* Inline Lottery Official Result Card */}
+                {msg.lotteryResult && (
+                  <div className="p-3 rounded-2xl bg-white/65 border border-white/85 text-slate-900 space-y-2">
+                    <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-1.5">
+                      <div>
+                        <p className="text-xs font-extrabold text-indigo-800">
+                          KQXS {msg.lotteryResult.stationName}
+                        </p>
+                        <p className="text-[10px] font-semibold text-slate-600">
+                          {msg.lotteryResult.region}
+                          {msg.lotteryResult.drawDate ? ` · ${msg.lotteryResult.drawDate}` : ''}
+                          {msg.lotteryResult.sourceName ? ` · Nguồn: ${msg.lotteryResult.sourceName}` : ''}
+                        </p>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold ${
+                          msg.lotteryResult.status === 'available'
+                            ? 'bg-emerald-500/20 text-emerald-800'
+                            : 'bg-amber-500/20 text-amber-800'
+                        }`}
+                      >
+                        {msg.lotteryResult.status === 'available'
+                          ? 'Đã mở thưởng'
+                          : msg.lotteryResult.status === 'not_drawn_yet'
+                            ? 'Chưa mở thưởng'
+                            : 'Chưa tải được'}
+                      </span>
+                    </div>
+                    {msg.lotteryResult.status === 'available' &&
+                    msg.lotteryResult.prizes &&
+                    msg.lotteryResult.prizes.length > 0 ? (
+                      <div className="space-y-1 text-xs">
+                        {msg.lotteryResult.prizes.map((p) => (
+                          <div
+                            key={p.label}
+                            className="flex items-start justify-between gap-2 py-0.5 border-b border-slate-200/60 last:border-none"
+                          >
+                            <span className="font-bold text-slate-700 shrink-0">{p.label}</span>
+                            <span
+                              className={`font-extrabold text-right tabular-nums ${
+                                p.label.toLowerCase().includes('đặc biệt') ? 'text-rose-600 text-sm' : 'text-slate-900'
+                              }`}
+                            >
+                              {p.numbers.join(' - ')}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-xs font-semibold text-slate-700">
+                        {msg.lotteryResult.message}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {/* Inline Place Cards in Chat (no forced switch to Tab Web) */}
+                {msg.placeCards && msg.placeCards.length > 0 && (
+                  <div className="space-y-2 pt-1">
+                    {msg.placeCards.slice(0, 4).map((place, pIdx) => (
+                      <div
+                        key={pIdx}
+                        className="p-2.5 rounded-2xl bg-white/65 border border-white text-slate-900 flex items-center justify-between gap-2.5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-extrabold truncate">{place.name}</p>
+                          <p className="text-[11px] text-slate-600 truncate">{place.address}</p>
+                          <p className="text-[10px] font-bold text-amber-700">
+                            ★ {place.rating} · {place.status}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openDeepLink(
+                              `comgooglemaps://?q=${encodeURIComponent(place.directionsQuery)}`,
+                              `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(place.directionsQuery)}`
+                            )
+                          }
+                          className="btn-glass-3d min-h-[30px] px-2.5 text-[11px] font-bold shrink-0 cursor-pointer"
+                        >
+                          Mở Google Maps
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Map Actions (Open Google Maps or optional Tab Web view) */}
                 {msg.webQuery && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveEmbed({
-                        type: 'maps_search',
-                        title: `Kết quả: ${msg.webQuery}`,
-                        embedUrl: `https://maps.google.com/maps?q=${encodeURIComponent(msg.webQuery!)}&t=&z=14&ie=UTF8&iwloc=&output=embed`,
-                        externalUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(msg.webQuery!)}`,
-                        placeCards: msg.placeCards,
-                        expanded: true,
-                      });
-                      onNavigateTab('web');
-                    }}
-                    className="btn-glass-3d min-h-[34px] px-3 text-xs font-bold cursor-pointer"
-                  >
-                    Mở lại bản đồ &amp; danh sách quán ở tab Web
-                  </button>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openDeepLink(
+                          msg.embedType === 'maps_directions'
+                            ? `comgooglemaps://?daddr=${encodeURIComponent(msg.webQuery!)}`
+                            : `geo:0,0?q=${encodeURIComponent(msg.webQuery!)}`,
+                          msg.embedType === 'maps_directions'
+                            ? `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(msg.webQuery!)}`
+                            : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(msg.webQuery!)}`
+                        )
+                      }
+                      className="btn-glass-3d min-h-[34px] px-3 text-xs font-bold cursor-pointer"
+                    >
+                      Mở Google Maps
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveEmbed({
+                          type: msg.embedType === 'maps_directions' ? 'maps_directions' : 'maps_search',
+                          title: `Kết quả: ${msg.webQuery}`,
+                          embedUrl: msg.embedUrl || buildOsmEmbedUrl(),
+                          externalUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(msg.webQuery!)}`,
+                          placeCards: msg.placeCards,
+                          expanded: true,
+                        });
+                        onNavigateTab('web');
+                      }}
+                      className="btn-glass-secondary min-h-[34px] px-3 text-xs font-bold cursor-pointer"
+                    >
+                      Xem bản đồ ở Tab Web
+                    </button>
+                  </div>
                 )}
               </div>
             </div>
@@ -3955,16 +4184,6 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            onFocus={(e) => {
-              const formEl = e.currentTarget.closest('form');
-              window.setTimeout(() => {
-                try {
-                  formEl?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-                } catch {
-                  // Ignore older WebView scroll options
-                }
-              }, 180);
-            }}
             disabled={!settings.assistantEnabled}
             placeholder={
               settings.assistantEnabled

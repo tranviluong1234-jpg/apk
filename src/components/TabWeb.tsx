@@ -373,9 +373,8 @@ export const TabWeb: React.FC<TabWebProps> = ({
     };
   }, [playerState.video.currentTrack?.id]);
 
-  // Poll playback position & duration for Video seek bar ONLY while actively playing
+  // Poll playback position & duration for Video seek bar
   useEffect(() => {
-    if (!playerState.video.isPlaying || !playerState.video.currentTrack) return;
     const timer = window.setInterval(() => {
       const track = activeVideoTrackRef.current;
       if (!track || !videoYtPlayerRef.current || !videoYtReadyRef.current) return;
@@ -393,7 +392,7 @@ export const TabWeb: React.FC<TabWebProps> = ({
       }
     }, 450);
     return () => window.clearInterval(timer);
-  }, [playerState.video.isPlaying, playerState.video.currentTrack?.id]);
+  }, []);
 
   // Subscribe to Video channel commands ONLY
   useEffect(() => {
@@ -989,10 +988,10 @@ export const TabWeb: React.FC<TabWebProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            const originStr = activeEmbed.gpsCoords
-                              ? `${activeEmbed.gpsCoords.lat},${activeEmbed.gpsCoords.lon}`
-                              : 'Current+Location';
-                            const dirUrl = `https://maps.google.com/maps?saddr=${originStr}&daddr=${encodeURIComponent(place.directionsQuery)}&output=embed`;
+                            const lat = activeEmbed.gpsCoords?.lat ?? 10.7626;
+                            const lon = activeEmbed.gpsCoords?.lon ?? 106.6022;
+                            const pad = 0.035;
+                            const dirUrl = `https://www.openstreetmap.org/export/embed.html?bbox=${(lon - pad).toFixed(4)}%2C${(lat - pad).toFixed(4)}%2C${(lon + pad).toFixed(4)}%2C${(lat + pad).toFixed(4)}&layer=mapnik&marker=${lat.toFixed(4)}%2C${lon.toFixed(4)}`;
                             onSetActiveEmbed({
                               type: 'maps_directions',
                               title: `Chỉ đường tới ${place.name}`,

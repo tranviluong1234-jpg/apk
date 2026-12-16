@@ -8,4 +8,7 @@
     <string name="quick_tile_label">OK Trợ lý AI</string>
     <string name="voice_interaction_service_label">Trợ lý Vĩ Lương AI</string>
     <string name="recognition_service_label">Nhận diện giọng nói Vĩ Lương AI</string>
+    <string name="vl_fallback_firebase_api_key">AIzaSyAM7B07_Rvbl6Zu-r7P99T5um7_eM9JaRI</string>
+    <string name="vl_fallback_firebase_app_id">1:540206566071:web:b9b261373f8b358f0bdb32</string>
+    <string name="vl_fallback_firebase_project_id">viluongbusiness-40c7f</string>
 </resources>

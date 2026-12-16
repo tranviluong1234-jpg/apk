@@ -12,8 +12,7 @@ import { setGlobalSelfAudioState } from '../utils/assistantEngine';
 import {
   nativeClearMediaSession,
   nativePauseEmbeddedBrowserMedia,
-  nativeUpdateMediaMetadata,
-  nativeUpdateMediaPlaybackState,
+  nativeUpdateMediaSession,
 } from '../utils/capacitorBridge';
 
 export type MediaPlayerViewMode = 'closed' | 'mini' | 'hidden' | 'full';
@@ -128,102 +127,34 @@ let state: MediaPlayerState = withProjection(emptyChannel(), emptyChannel(), nul
 const stateListeners = new Set<(snap: MediaPlayerState) => void>();
 const commandListeners = new Set<(cmd: MediaPlayerCommand) => void>();
 
-let lastSyncedSessionActive = false;
-let lastSyncedTrackSig = '';
-let lastSyncedIsPlaying: boolean | null = null;
-let lastSyncedPositionSec = -1;
-let lastSyncedPosAtMs = 0;
+let lastMediaSessionKey = '';
+let lastMediaSessionSentAtMs = 0;
 
-function syncExternalMediaSessions(snap: MediaPlayerState): void {
-  const chKind = snap.activeChannel;
-  const ch = chKind === 'video' ? snap.video : chKind === 'music' ? snap.music : null;
-  const track = ch?.currentTrack && ch.currentTrack.playableInApp && !ch.currentTrack.isSearchOnly
-    ? ch.currentTrack
-    : null;
-
-  if (!track || !ch || !chKind) {
-    if (lastSyncedSessionActive) {
-      lastSyncedSessionActive = false;
-      lastSyncedTrackSig = '';
-      lastSyncedIsPlaying = null;
-      lastSyncedPositionSec = -1;
-      lastSyncedPosAtMs = 0;
-      nativeClearMediaSession();
-      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-        try {
-          navigator.mediaSession.playbackState = 'none';
-        } catch {
-          // Ignore
-        }
-      }
+function syncNativeMediaSessionSnapshot(snap: MediaPlayerState): void {
+  const ch = snap.activeChannel === 'video' ? snap.video : snap.music;
+  const track = ch.currentTrack;
+  if (!track || (snap.musicViewMode === 'closed' && !snap.video.currentTrack)) {
+    if (lastMediaSessionKey !== 'cleared') {
+      lastMediaSessionKey = 'cleared';
+      void nativeClearMediaSession();
     }
     return;
   }
-
-  const dur = Number.isFinite(ch.durationSec ?? NaN) && (ch.durationSec ?? 0) > 0
-    ? Number(ch.durationSec)
-    : Number(track.durationSec || 0);
-  const trackSig = `${chKind}|${track.id}|${Math.round(dur)}|${ch.queue.length}`;
-
-  if (!lastSyncedSessionActive || trackSig !== lastSyncedTrackSig) {
-    lastSyncedTrackSig = trackSig;
-    nativeUpdateMediaMetadata({
-      title: track.title,
-      artist: track.artist || track.sourceLabel,
-      thumbnailUrl: track.thumbnailUrl || '',
-      durationSec: dur > 0 ? dur : 0,
-      sourceLabel: track.sourceLabel,
-      channelKind: chKind,
-      canPrev: ch.queue.length > 1,
-      canNext: ch.queue.length > 1,
-    });
-    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator && typeof MediaMetadata !== 'undefined') {
-      try {
-        navigator.mediaSession.metadata = new MediaMetadata({
-          title: track.title,
-          artist: track.artist || track.sourceLabel,
-          album: track.sourceLabel,
-          artwork: track.thumbnailUrl
-            ? [{ src: track.thumbnailUrl, sizes: '512x512', type: 'image/jpeg' }]
-            : [],
-        });
-      } catch {
-        // Ignore
-      }
-    }
-  }
-
   const now = Date.now();
-  const posMovedBig = Math.abs((ch.currentTimeSec || 0) - lastSyncedPositionSec) >= 3;
-  const periodicDue = ch.isPlaying && now - lastSyncedPosAtMs >= 2500;
-  const stateChanged = !lastSyncedSessionActive || lastSyncedIsPlaying !== ch.isPlaying;
-
-  if (stateChanged || posMovedBig || periodicDue) {
-    lastSyncedSessionActive = true;
-    lastSyncedIsPlaying = ch.isPlaying;
-    lastSyncedPositionSec = ch.currentTimeSec || 0;
-    lastSyncedPosAtMs = now;
-    nativeUpdateMediaPlaybackState({
-      isPlaying: ch.isPlaying,
-      currentTimeSec: ch.currentTimeSec || 0,
-      durationSec: dur > 0 ? dur : 0,
-      active: true,
-    });
-    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-      try {
-        navigator.mediaSession.playbackState = ch.isPlaying ? 'playing' : 'paused';
-        if (dur > 0 && typeof navigator.mediaSession.setPositionState === 'function') {
-          navigator.mediaSession.setPositionState({
-            duration: dur,
-            playbackRate: ch.isPlaying ? 1 : 0,
-            position: Math.max(0, Math.min(dur, ch.currentTimeSec || 0)),
-          });
-        }
-      } catch {
-        // Ignore
-      }
-    }
+  const key = `${track.id}|${ch.isPlaying}|${Math.round(ch.durationSec || 0)}`;
+  const elapsedSinceSent = now - lastMediaSessionSentAtMs;
+  if (key === lastMediaSessionKey && elapsedSinceSent < 3000) {
+    return;
   }
+  lastMediaSessionKey = key;
+  lastMediaSessionSentAtMs = now;
+  void nativeUpdateMediaSession({
+    title: track.title || 'Đang phát media',
+    artist: track.artist || track.sourceLabel || 'VĨ LƯƠNG BUSINESS',
+    playing: ch.isPlaying,
+    positionMs: Math.max(0, Math.round((ch.currentTimeSec || 0) * 1000)),
+    durationMs: Math.max(0, Math.round((ch.durationSec || 0) * 1000)),
+  });
 }
 
 function emitState() {
@@ -232,7 +163,7 @@ function emitState() {
     music: { ...state.music },
     video: { ...state.video },
   };
-  syncExternalMediaSessions(snap);
+  syncNativeMediaSessionSnapshot(snap);
   stateListeners.forEach((cb) => {
     try {
       cb(snap);
@@ -333,7 +264,10 @@ export function _updateMediaTelemetry(
 
 function firstSourceNotice(track: MediaTrackItem): string | null {
   if (track.sourceId === 'itunes_preview') {
-    return 'Đang phát bản nghe thử 30 giây hợp lệ từ Apple Music. Bấm YouTube bên dưới để mở bản đầy đủ.';
+    return 'Đang phát bản nghe thử 30s (chạy nền đầy đủ). Bấm YouTube bên dưới để mở bản đầy đủ (video YouTube cần giữ app mở theo chính sách Google).';
+  }
+  if (track.youtubeVideoId) {
+    return 'Luồng YouTube phát trực tiếp khi ứng dụng mở. Khi khóa màn hình hoặc chạy nền, trình duyệt/YouTube có thể tạm dừng theo chính sách YouTube.';
   }
   return null;
 }
@@ -846,4 +780,32 @@ export async function openCurrentInExternal(
 ): Promise<boolean> {
   const target: 'music' | 'video' = state.activeChannel === 'video' ? 'video' : 'music';
   return openChannelInExternal(target, optionId);
+}
+
+export function handleNativeMediaSessionAction(
+  action: 'play' | 'pause' | 'next' | 'previous' | 'stop' | 'seek',
+  positionMs?: number
+): void {
+  switch (action) {
+    case 'play':
+      resumeMedia(true);
+      break;
+    case 'pause':
+      pauseMedia(true);
+      break;
+    case 'next':
+      nextTrack();
+      break;
+    case 'previous':
+      prevTrack();
+      break;
+    case 'stop':
+      closeAndStopMedia();
+      break;
+    case 'seek':
+      if (typeof positionMs === 'number' && Number.isFinite(positionMs)) {
+        seekTo(Math.max(0, positionMs / 1000));
+      }
+      break;
+  }
 }

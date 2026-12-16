@@ -6,17 +6,8 @@ export type ProactiveNotifGroup =
   | 'customer_inquiry'
   | 'delivery_warranty';
 
-export type ProactiveNotifSourceType =
-  | 'bank'
-  | 'zalo'
-  | 'messenger'
-  | 'sms'
-  | 'call'
-  | 'other';
-
 export type ProactiveNotifStatus =
   | 'pending'
-  | 'saved_for_later'
   | 'deferred'
   | 'ordered'
   | 'reminded'
@@ -37,8 +28,6 @@ export interface ProactiveNotifSuggestion {
   notificationId: string;
   fingerprint: string;
   group: ProactiveNotifGroup;
-  sourceType: ProactiveNotifSourceType;
-  paymentVerified: boolean;
   appName: string;
   packageName: string;
   sender: string;
@@ -170,65 +159,6 @@ function extractMoneyAmount(rawMessage: string): number | undefined {
     return parsed;
   }
   return undefined;
-}
-
-export function classifyNotificationSource(
-  appName: string,
-  packageName: string,
-  sender = ''
-): ProactiveNotifSourceType {
-  const pkg = normalizeAsciiLower(packageName);
-  const app = normalizeAsciiLower(appName);
-  const combined = `${pkg} ${app}`;
-
-  // ZaloPay is an e-wallet/payment app, whereas Zalo chat (com.zing.zalo) is strictly messaging
-  if (pkg === 'com.zing.zalo' || (combined.includes('zalo') && !combined.includes('zalopay'))) {
-    return 'zalo';
-  }
-  if (pkg.includes('facebook.orca') || combined.includes('messenger')) {
-    return 'messenger';
-  }
-  if (
-    pkg.includes('dialer') ||
-    pkg.includes('telecom') ||
-    combined.includes('cuoc goi') ||
-    combined.includes('missed call')
-  ) {
-    return 'call';
-  }
-  if (
-    pkg.includes('acb') ||
-    pkg.includes('vietcombank') ||
-    pkg.includes('vcbf') ||
-    pkg.includes('mbmobile') ||
-    pkg.includes('mbbank') ||
-    pkg.includes('techcombank') ||
-    pkg.includes('bidv') ||
-    pkg.includes('vietinbank') ||
-    pkg.includes('tpbank') ||
-    pkg.includes('vpbank') ||
-    pkg.includes('sacombank') ||
-    pkg.includes('agribank') ||
-    pkg.includes('momo') ||
-    pkg.includes('zalopay') ||
-    /\b(acb|vietcombank|vcb|mbbank|mb bank|techcombank|bidv|vietinbank|tpbank|vpbank|sacombank|agribank|momo|zalopay)\b/.test(
-      app
-    )
-  ) {
-    return 'bank';
-  }
-  if (pkg.includes('messaging') || pkg.includes('mms') || /\bsms\b|tin nhan/.test(combined)) {
-    const senderNorm = normalizeAsciiLower(sender);
-    if (
-      /\b(acb|vcb|vietcombank|mbbank|mb|techcombank|bidv|vietinbank|tpbank|vpbank|sacombank|agribank)\b/.test(
-        senderNorm
-      )
-    ) {
-      return 'bank';
-    }
-    return 'sms';
-  }
-  return 'other';
 }
 
 function detectBankLabel(appName: string, packageName: string, normAll: string): string | undefined {
@@ -371,7 +301,6 @@ export function analyzeNotificationForProactivePrompt(
     return null;
   }
 
-  const sourceType = classifyNotificationSource(item.appName, item.packageName, item.sender);
   const bankLabel = detectBankLabel(item.appName, item.packageName, normAll);
   const amount = extractMoneyAmount(item.message);
   const productHint = extractProductHint(normAll);
@@ -381,15 +310,15 @@ export function analyzeNotificationForProactivePrompt(
     item.timestamp || Date.now()
   ).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}] ${item.message}`.trim();
 
-  // 1. Verified Bank transfer detection — Zalo/Messenger chat NEVER qualifies as verified bank payment!
-  const looksLikeVerifiedBankTransfer =
-    sourceType === 'bank' &&
+  // 1. Bank transfer / deposit detection
+  const looksLikeBankTransfer =
+    (Boolean(bankLabel) ||
+      /(chuyen khoan|bien dong so du|ghi co|nhan duoc|tk\s*\d+|\+\s*\d)/.test(normAll)) &&
     typeof amount === 'number' &&
     amount >= 50_000 &&
-    /(chuyen khoan|bien dong so du|ghi co|nhan duoc|tk\s*\d+|\+\s*\d|so du)/.test(normAll) &&
     !/(-\s*\d|tru tien|rut tien atm|phi thuong nien|phi dich vu)/.test(normMsg);
 
-  if (looksLikeVerifiedBankTransfer && typeof amount === 'number') {
+  if (looksLikeBankTransfer) {
     const group: ProactiveNotifGroup = 'bank_transfer';
     if (settings.proactiveNotifGroups && settings.proactiveNotifGroups[group] === false) {
       return null;
@@ -411,15 +340,13 @@ export function analyzeNotificationForProactivePrompt(
           ? `, có nhắc tới ${productHint}`
           : '';
 
-    const speechPrompt = `Anh Lương ơi, ngân hàng ${bankDisplay} vừa báo nhận tiền. ${whoPart} ${amountSpeech}${contentHint}. Anh có muốn tạo đơn hàng hoặc lưu vào lịch sử làm sau không ạ?`;
+    const speechPrompt = `Anh Lương ơi, em nhận được thông báo chuyển khoản từ ứng dụng ${bankDisplay}. ${whoPart} ${amountSpeech}${contentHint}. Anh có muốn tạo đơn hàng ngay không ạ?`;
 
     return {
       id: `pro-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       notificationId: item.id,
       fingerprint,
       group,
-      sourceType: 'bank',
-      paymentVerified: true,
       appName: appDisplay,
       packageName: item.packageName || '',
       sender: item.sender || bankDisplay,
@@ -427,7 +354,7 @@ export function analyzeNotificationForProactivePrompt(
       receivedAt: item.timestamp || new Date().toISOString(),
       timestampMs: Date.now(),
       speechPrompt,
-      shortSummary: `${bankDisplay} (Đã xác nhận tiền vào): ${customerMatch.name || 'Khách'} +${amount.toLocaleString('vi-VN')}đ${productHint ? ` (${productHint})` : ''}`,
+      shortSummary: `${bankDisplay}: ${customerMatch.name || 'Khách'} chuyển ${amount.toLocaleString('vi-VN')}đ${productHint ? ` (${productHint})` : ''}`,
       status: 'pending',
       extracted: {
         customerName: customerMatch.name,
@@ -440,9 +367,9 @@ export function analyzeNotificationForProactivePrompt(
     };
   }
 
-  // 2. Deposit promise / confirmed order / Zalo deposit chat (NEVER verified as bank payment) / debt payment
+  // 2. Deposit promise / confirmed order / remaining debt payment
   const isDepositOrOrderConfirm =
-    /(lay may|chot lay|chot don|dat may|dat hang|chuyen coc|dat coc|gui coc|da chuyen khoan|chuyen khoan|mai anh chuyen|mai em chuyen|chieu chuyen|tra not|thanh toan not|cong no|con no)/.test(
+    /(lay may|chot lay|chot don|dat may|dat hang|chuyen coc|dat coc|gui coc|mai anh chuyen|mai em chuyen|chieu chuyen|tra not|thanh toan not|cong no|con no)/.test(
       normMsg
     );
   if (isDepositOrOrderConfirm) {
@@ -453,16 +380,12 @@ export function analyzeNotificationForProactivePrompt(
 
     const isTomorrow = /(ngay mai|\bmai\b)/.test(normMsg);
     const isDebt = /(tra not|thanh toan not|cong no|con no)/.test(normMsg);
-    const isZaloChat = sourceType === 'zalo';
     const customerLabel = customerMatch.name ? ` ${customerMatch.name}` : '';
     const productPhrase = productHint || 'máy';
-    const amountSpeech = typeof amount === 'number' && amount >= 50_000 ? ` ${formatProactiveMoneySpeech(amount)}` : '';
 
     const speechPrompt = isDebt
-      ? `Anh Lương ơi, có tin nhắn từ${customerLabel || ` khách trên ${appDisplay}`} về việc thanh toán công nợ còn lại. Anh có muốn mở tạo đơn hoặc lưu vào lịch sử để nhắc làm sau không ạ?`
-      : isZaloChat
-        ? `Anh Lương ơi, khách${customerLabel} nhắn Zalo báo đặt cọc${amountSpeech}${productHint ? ` ${productHint}` : ''}, chưa có thông báo tiền vào ngân hàng. Anh có muốn tạo đơn luôn hay lưu vào lịch sử làm sau không ạ?`
-        : `Anh Lương ơi, có khách${customerLabel} nhắn trên ${appDisplay} xác nhận lấy ${productPhrase} và hẹn chuyển tiền cọc${isTomorrow ? ' vào ngày mai' : ''}. Anh có muốn tạo đơn luôn hay lưu vào lịch sử làm sau không ạ?`;
+      ? `Anh Lương ơi, có tin nhắn từ${customerLabel || ` khách trên ${appDisplay}`} về việc thanh toán công nợ còn lại. Anh có muốn tạo đơn hàng hoặc lưu nhắc nhở theo dõi không ạ?`
+      : `Anh Lương ơi, có khách${customerLabel} nhắn trên ${appDisplay} xác nhận lấy ${productPhrase} và hẹn chuyển tiền cọc${isTomorrow ? ' vào ngày mai' : ''}. Anh có muốn lưu khách hàng và tạo nhắc nhở theo dõi không ạ?`;
 
     const tomorrowIso = isTomorrow
       ? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
@@ -473,8 +396,6 @@ export function analyzeNotificationForProactivePrompt(
       notificationId: item.id,
       fingerprint,
       group,
-      sourceType,
-      paymentVerified: false,
       appName: appDisplay,
       packageName: item.packageName || '',
       sender: item.sender || 'Khách hàng',
@@ -482,7 +403,7 @@ export function analyzeNotificationForProactivePrompt(
       receivedAt: item.timestamp || new Date().toISOString(),
       timestampMs: Date.now(),
       speechPrompt,
-      shortSummary: `${appDisplay}${isZaloChat ? ' (Tin nhắn · Chưa xác nhận CK ngân hàng)' : ''}: ${customerMatch.name || item.sender || 'Khách'} ${isDebt ? 'hẹn trả công nợ' : `báo cọc${amount ? ` ${amount.toLocaleString('vi-VN')}đ` : ''} ${productPhrase}`}`,
+      shortSummary: `${appDisplay}: ${customerMatch.name || item.sender || 'Khách'} ${isDebt ? 'hẹn trả công nợ' : `hẹn cọc ${productPhrase}`}`,
       status: 'pending',
       extracted: {
         customerName: customerMatch.name,
@@ -520,8 +441,6 @@ export function analyzeNotificationForProactivePrompt(
       notificationId: item.id,
       fingerprint,
       group,
-      sourceType,
-      paymentVerified: false,
       appName: appDisplay,
       packageName: item.packageName || '',
       sender: item.sender || 'Khách hàng',
@@ -554,15 +473,13 @@ export function analyzeNotificationForProactivePrompt(
 
     const customerPart = customerMatch.name ? ` (${customerMatch.name})` : '';
     const productPart = productHint || 'sản phẩm';
-    const speechPrompt = `Anh Lương ơi, có khách${customerPart} nhắn trên ${appDisplay} hỏi giá ${productPart}. Anh có muốn mở thông báo gốc để báo giá hoặc lưu vào lịch sử làm sau không ạ?`;
+    const speechPrompt = `Anh Lương ơi, có khách${customerPart} nhắn trên ${appDisplay} hỏi giá ${productPart}. Anh có muốn mở thông báo gốc để báo giá hoặc tạo nhắc nhở chăm sóc khách không ạ?`;
 
     return {
       id: `pro-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       notificationId: item.id,
       fingerprint,
       group,
-      sourceType,
-      paymentVerified: false,
       appName: appDisplay,
       packageName: item.packageName || '',
       sender: item.sender || 'Khách hỏi mua',
@@ -584,14 +501,6 @@ export function analyzeNotificationForProactivePrompt(
   return null;
 }
 
-export function getPendingStartupWorkTasks(
-  items: ProactiveNotifSuggestion[]
-): ProactiveNotifSuggestion[] {
-  return [...items]
-    .filter((s) => s.status === 'saved_for_later' || s.status === 'deferred')
-    .sort((a, b) => b.timestampMs - a.timestampMs);
-}
-
 export function loadProactiveSuggestions(): ProactiveNotifSuggestion[] {
   if (typeof window === 'undefined' || !window.localStorage) return [];
   try {
@@ -599,15 +508,7 @@ export function loadProactiveSuggestions(): ProactiveNotifSuggestion[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.slice(0, MAX_PROACTIVE_ITEMS).map((s: ProactiveNotifSuggestion) => ({
-      ...s,
-      sourceType:
-        s.sourceType || classifyNotificationSource(s.appName || '', s.packageName || '', s.sender || ''),
-      paymentVerified:
-        typeof s.paymentVerified === 'boolean'
-          ? s.paymentVerified
-          : s.group === 'bank_transfer' && s.sourceType !== 'zalo',
-    }));
+    return parsed.slice(0, MAX_PROACTIVE_ITEMS);
   } catch {
     return [];
   }

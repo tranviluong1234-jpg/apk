@@ -23,57 +23,13 @@ export const DynamicWeatherIsland: React.FC<DynamicWeatherIslandProps> = ({
 }) => {
   const [expanded, setExpanded] = useState(false);
   const [bouncing, setBouncing] = useState(false);
-  const [pillVisible, setPillVisible] = useState(false);
   const lastAlertKeyRef = useRef<string>('');
-  const lastPillKeyRef = useRef<string>('');
   const bounceTimerRef = useRef<number | null>(null);
-  const hideTimerRef = useRef<number | null>(null);
 
   const hasStormAlert = Boolean(stormBadge || rainAlertMessage);
   const alertKey = stormBadge
     ? `${stormBadge.badgeText}|${stormBadge.pendingDeliveries}`
     : rainAlertMessage || '';
-  const pillDisplayKey = hasStormAlert
-    ? `alert:${alertKey}`
-    : weather
-      ? `weather:${weather.city}|${weather.tempC}|${weather.checkedAt}`
-      : '';
-
-  useEffect(() => {
-    if (!enabled || hidden || !pillDisplayKey) {
-      setPillVisible(false);
-      return;
-    }
-
-    if (lastPillKeyRef.current !== pillDisplayKey) {
-      lastPillKeyRef.current = pillDisplayKey;
-      setPillVisible(true);
-    }
-
-    if (expanded) {
-      if (hideTimerRef.current !== null) {
-        window.clearTimeout(hideTimerRef.current);
-        hideTimerRef.current = null;
-      }
-      return;
-    }
-
-    if (hideTimerRef.current !== null) {
-      window.clearTimeout(hideTimerRef.current);
-    }
-    hideTimerRef.current = window.setTimeout(() => {
-      setPillVisible(false);
-      setBouncing(false);
-      hideTimerRef.current = null;
-    }, 5000);
-
-    return () => {
-      if (hideTimerRef.current !== null) {
-        window.clearTimeout(hideTimerRef.current);
-        hideTimerRef.current = null;
-      }
-    };
-  }, [enabled, hidden, pillDisplayKey, expanded]);
 
   useEffect(() => {
     if (!enabled || !hasStormAlert || !alertKey) {
@@ -84,7 +40,6 @@ export const DynamicWeatherIsland: React.FC<DynamicWeatherIslandProps> = ({
     }
     lastAlertKeyRef.current = alertKey;
     setBouncing(true);
-    setPillVisible(true);
 
     try {
       if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
@@ -111,16 +66,14 @@ export const DynamicWeatherIsland: React.FC<DynamicWeatherIslandProps> = ({
   }, [enabled, hasStormAlert, alertKey]);
 
   useEffect(() => {
-    if (!enabled || hidden) {
+    if (!enabled) {
       setExpanded(false);
       setBouncing(false);
-      setPillVisible(false);
     }
-  }, [enabled, hidden]);
+  }, [enabled]);
 
   if (!enabled || hidden) return null;
   if (!hasStormAlert && !weather) return null;
-  if (!pillVisible && !expanded) return null;
 
   const badgeTextNormalized = (stormBadge?.badgeText || '').toLowerCase();
   const shortAlertLabel = badgeTextNormalized.includes('mưa to')
@@ -168,8 +121,7 @@ export const DynamicWeatherIsland: React.FC<DynamicWeatherIslandProps> = ({
 
       {/* Centered Top Dynamic Island Pill (aligned at front camera / top center on all phones) */}
       <div
-        style={{ top: 'max(4px, var(--vl-safe-top, env(safe-area-inset-top)))' }}
-        className="fixed left-1/2 -translate-x-1/2 z-[55] flex flex-col items-center pointer-events-auto"
+        className="fixed top-[max(5px,env(safe-area-inset-top))] left-1/2 -translate-x-1/2 z-[55] flex flex-col items-center pointer-events-auto"
       >
         {!expanded ? (
           <button

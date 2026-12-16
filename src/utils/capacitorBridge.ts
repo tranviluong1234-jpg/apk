@@ -95,21 +95,67 @@ export interface ViLuongBridgePlugin {
   requestBiometricUnlockForOrders: () => Promise<{ unlocked: boolean }>;
   setLockScreenAssistantConfig: (options: {
     enabled: boolean;
+    assistantEnabled?: boolean;
+    lockScreenEnabled?: boolean;
     wakeMicEnabled?: boolean;
+    micPaused?: boolean;
     tingSoundEnabled?: boolean;
-    pocketSensorEnabled?: boolean;
+    pocketDetectionEnabled?: boolean;
     sensitivityBoost?: number;
     minNoiseDb?: number;
     silenceTimeoutMs?: number;
     customWakeWord?: string;
   }) => Promise<{
     ok: boolean;
+    assistantEnabled?: boolean;
+    lockScreenEnabled?: boolean;
+    wakeMicEnabled?: boolean;
+    micPaused?: boolean;
+    tingSoundEnabled?: boolean;
+    pocketDetectionEnabled?: boolean;
+    inPocketPaused?: boolean;
     silenceTimeoutMs?: number;
     customWakeWord?: string;
-    wakeMicEnabled?: boolean;
-    tingSoundEnabled?: boolean;
-    pocketSensorEnabled?: boolean;
   }>;
+  getAssistantRuntimeConfig: () => Promise<{
+    assistantEnabled: boolean;
+    lockScreenEnabled: boolean;
+    wakeMicEnabled: boolean;
+    micPaused: boolean;
+    tingSoundEnabled: boolean;
+    pocketDetectionEnabled: boolean;
+    inPocketPaused: boolean;
+    proximitySupported: boolean;
+    sensitivityBoost: number;
+    minNoiseDb: number;
+    silenceTimeoutMs: number;
+    customWakeWord: string;
+    serviceRunning: boolean;
+  }>;
+  isProximitySensorSupported: () => Promise<{
+    supported: boolean;
+    enabled: boolean;
+    inPocket: boolean;
+  }>;
+  setPocketDetectionConfig: (options: { enabled: boolean }) => Promise<{
+    supported: boolean;
+    enabled: boolean;
+    inPocket: boolean;
+    message?: string;
+  }>;
+  getPocketDetectionState: () => Promise<{
+    supported: boolean;
+    enabled: boolean;
+    inPocket: boolean;
+  }>;
+  updateMediaSession: (options: {
+    title: string;
+    artist?: string;
+    playing: boolean;
+    positionMs?: number;
+    durationMs?: number;
+  }) => Promise<{ ok: boolean }>;
+  clearMediaSession: () => Promise<{ cleared: boolean }>;
   showLockScreenOverlay: (options: { visible: boolean }) => Promise<{ shown: boolean }>;
   showFloatingBubble: (options: {
     visible?: boolean;
@@ -174,6 +220,36 @@ export interface ViLuongBridgePlugin {
   }>;
   scanBluetoothPrinters: () => Promise<{ devices: Array<{ name: string; address: string }> }>;
   printEscPos: (options: { address: string; text: string }) => Promise<{ printed: boolean }>;
+  scanWifiPrinters: () => Promise<{
+    supported: boolean;
+    printers: Array<{ name: string; ip: string; port: number; serviceType?: string }>;
+    error?: string;
+  }>;
+  testWifiPrinter: (options: { ip: string; port?: number }) => Promise<{
+    reachable: boolean;
+    latencyMs?: number;
+    error?: string;
+  }>;
+  printOverWifi: (options: {
+    ip: string;
+    port?: number;
+    escPosBase64?: string;
+    text?: string;
+    copies?: number;
+  }) => Promise<{ printed: boolean; error?: string }>;
+  printWithAndroidPrintManager: (options: {
+    title?: string;
+    html?: string;
+    imageBase64?: string;
+    paperSize?: string;
+    orientation?: 'portrait' | 'landscape';
+  }) => Promise<{ started: boolean; error?: string }>;
+  saveBinaryFileToDevice: (options: {
+    fileName: string;
+    base64: string;
+    mimeType?: string;
+  }) => Promise<{ saved: boolean; path?: string; error?: string }>;
+  openAppNotificationDetails: () => Promise<{ opened: boolean }>;
   isGpsEnabled: () => Promise<{ enabled: boolean }>;
   openLocationSettings: () => Promise<{ opened: boolean }>;
   getCurrentGpsLocation: () => Promise<{
@@ -321,122 +397,6 @@ export interface ViLuongBridgePlugin {
     navigationBarColor: string;
     darkIcons: boolean;
   }) => Promise<{ ok: boolean }>;
-  updateMediaPlaybackMetadata?: (options: {
-    title: string;
-    artist: string;
-    thumbnailUrl?: string;
-    durationSec?: number;
-    sourceLabel?: string;
-    channelKind?: 'music' | 'video';
-    canPrev?: boolean;
-    canNext?: boolean;
-  }) => Promise<{ ok: boolean }>;
-  updateMediaPlaybackState?: (options: {
-    isPlaying: boolean;
-    currentTimeSec: number;
-    durationSec?: number;
-    active: boolean;
-  }) => Promise<{ ok: boolean }>;
-  clearMediaPlaybackSession?: () => Promise<{ ok: boolean }>;
-  showNativeNotification?: (options: {
-    title: string;
-    body: string;
-    category?: 'weather' | 'alert' | 'urgent' | 'orders' | 'transfer' | 'payment' | 'general';
-    targetTab?: string;
-    key?: string;
-  }) => Promise<{ posted: boolean }>;
-  nativeFetchLottery?: (options: {
-    region?: 'mb' | 'mt' | 'mn';
-  }) => Promise<{
-    ok: boolean;
-    region?: 'mb' | 'mt' | 'mn';
-    regionLabel?: string;
-    title?: string;
-    summaryText?: string;
-    sourceUrl?: string;
-    items?: Array<{ title: string; description: string; link: string; pubDate?: string }>;
-    error?: string;
-  }>;
-  nativeWebSearch?: (options: {
-    query: string;
-    limit?: number;
-  }) => Promise<{
-    ok: boolean;
-    summary?: string;
-    results: Array<{
-      title: string;
-      url: string;
-      domain: string;
-      snippet?: string;
-      sourcePlatform: 'web' | 'shopee' | 'lazada' | 'tiktok' | 'sendo' | 'youtube' | 'other';
-    }>;
-    error?: string;
-  }>;
-  printWifiEscPos?: (options: {
-    host: string;
-    port?: number;
-    text: string;
-  }) => Promise<{ printed: boolean; error?: string }>;
-  printDocumentWithAndroid?: (options: {
-    title: string;
-    mimeType: string;
-    base64Data?: string;
-    htmlContent?: string;
-  }) => Promise<{ started: boolean; error?: string }>;
-  getSafeAreaInsets?: () => Promise<{
-    statusBarPx: number;
-    cutoutTopPx: number;
-    topInsetCssPx: number;
-    density: number;
-  }>;
-  getNativeDiagnosticsSnapshot?: () => Promise<{
-    ok: boolean;
-    foregroundServiceRunning?: boolean;
-    micForegroundTypeActive?: boolean;
-    wakeWordMasterEnabled?: boolean;
-    tingSoundEnabled?: boolean;
-    notificationListenerConnected?: boolean;
-    notificationAccessEnabled?: boolean;
-    ttsReady?: boolean;
-    lastTtsError?: string;
-    audioState?: string;
-    micMode?: string;
-    mediaSessionActive?: boolean;
-    readContactsGranted?: boolean;
-    microphoneGranted?: boolean;
-    overlayGranted?: boolean;
-    batteryIgnored?: boolean;
-    deviceManufacturer?: string;
-    deviceModel?: string;
-    androidVersion?: string;
-    sdkInt?: number;
-    events?: Array<{
-      id: string;
-      timestamp: number;
-      timestampIso: string;
-      level: 'INFO' | 'WARN' | 'ERROR' | 'CRITICAL';
-      module: string;
-      functionName: string;
-      eventType: string;
-      message: string;
-      code?: string;
-    }>;
-    error?: string;
-  }>;
-  clearNativeDiagnostics?: () => Promise<{ cleared: boolean }>;
-  pickDeviceContact?: () => Promise<{
-    picked: boolean;
-    name?: string;
-    phone?: string;
-    errorCode?: 'PERMISSION_DENIED' | 'CANCELLED' | 'NO_PHONE_NUMBER' | 'OS_ERROR';
-    message?: string;
-  }>;
-  getDeviceContacts?: () => Promise<{
-    ok: boolean;
-    contacts: Array<{ name: string; phone: string }>;
-    errorCode?: 'PERMISSION_DENIED' | 'EMPTY_CONTACTS' | 'OS_ERROR';
-    message?: string;
-  }>;
   addListener: (
     eventName:
       | 'nativeNotification'
@@ -448,13 +408,12 @@ export interface ViLuongBridgePlugin {
       | 'lockScreenWake'
       | 'deviceLockState'
       | 'ambientNoiseDb'
+      | 'pocketStateChanged'
+      | 'mediaSessionAction'
       | 'nativeSpeechResult'
       | 'nativeSpeechError'
       | 'nativeSpeechEnd'
-      | 'nativeSpeechState'
-      | 'nativeMediaAction'
-      | 'nativeKeyboardChange'
-      | 'nativeOpenTab',
+      | 'nativeSpeechState',
     listenerFunc: (data: any) => void
   ) => Promise<PluginListenerHandle>;
 }
@@ -1605,215 +1564,177 @@ export function nativeSyncSystemBarTheme(theme?: string): void {
   void ViLuongBridge.setSystemBarAppearance(palette).catch(() => {});
 }
 
-export function nativeUpdateMediaMetadata(options: {
-  title: string;
-  artist: string;
-  thumbnailUrl?: string;
-  durationSec?: number;
-  sourceLabel?: string;
-  channelKind?: 'music' | 'video';
-  canPrev?: boolean;
-  canNext?: boolean;
-}): void {
-  if (!isNativeAndroid() || !ViLuongBridge?.updateMediaPlaybackMetadata) return;
-  void ViLuongBridge.updateMediaPlaybackMetadata(options).catch(() => {});
-}
-
-export function nativeUpdateMediaPlaybackState(options: {
-  isPlaying: boolean;
-  currentTimeSec: number;
-  durationSec?: number;
-  active: boolean;
-}): void {
-  if (!isNativeAndroid() || !ViLuongBridge?.updateMediaPlaybackState) return;
-  void ViLuongBridge.updateMediaPlaybackState(options).catch(() => {});
-}
-
-export function nativeClearMediaSession(): void {
-  if (!isNativeAndroid() || !ViLuongBridge?.clearMediaPlaybackSession) return;
-  void ViLuongBridge.clearMediaPlaybackSession().catch(() => {});
-}
-
-export async function nativeShowNotification(options: {
-  title: string;
-  body: string;
-  category?: 'weather' | 'alert' | 'urgent' | 'orders' | 'transfer' | 'payment' | 'general';
-  targetTab?: string;
-  key?: string;
-}): Promise<boolean> {
-  if (!isNativeAndroid() || !ViLuongBridge?.showNativeNotification) return false;
+export async function nativeGetAssistantRuntimeConfig() {
+  if (!isNativeAndroid() || !ViLuongBridge?.getAssistantRuntimeConfig) return null;
   try {
-    const res = await ViLuongBridge.showNativeNotification(options);
-    return Boolean(res?.posted);
-  } catch {
-    return false;
-  }
-}
-
-export async function nativeFetchLottery(region: 'mb' | 'mt' | 'mn' = 'mb'): Promise<{
-  ok: boolean;
-  region?: 'mb' | 'mt' | 'mn';
-  regionLabel?: string;
-  title?: string;
-  summaryText?: string;
-  sourceUrl?: string;
-  error?: string;
-  items?: Array<{ title: string; link: string; description: string; pubDate?: string }>;
-} | null> {
-  if (!isNativeAndroid() || !ViLuongBridge?.nativeFetchLottery) return null;
-  try {
-    return await ViLuongBridge.nativeFetchLottery({ region });
+    return await ViLuongBridge.getAssistantRuntimeConfig();
   } catch {
     return null;
   }
 }
 
-export async function nativeWebSearch(
-  query: string,
-  limit = 8
-): Promise<{
-  ok: boolean;
-  summary?: string;
-  results: Array<{
-    title: string;
-    url: string;
-    domain: string;
-    snippet?: string;
-    sourcePlatform: 'web' | 'shopee' | 'lazada' | 'tiktok' | 'sendo' | 'youtube' | 'other';
-  }>;
-  error?: string;
-} | null> {
-  const clean = (query || '').trim();
-  if (!clean || !isNativeAndroid() || !ViLuongBridge?.nativeWebSearch) return null;
+export async function nativeSetAssistantSwitchConfig(options: {
+  assistantEnabled: boolean;
+  lockScreenEnabled: boolean;
+  wakeMicEnabled: boolean;
+  micPaused: boolean;
+  tingSoundEnabled: boolean;
+  pocketDetectionEnabled: boolean;
+  sensitivityBoost?: number;
+  minNoiseDb?: number;
+  silenceTimeoutMs?: number;
+  customWakeWord?: string;
+}) {
+  if (!isNativeAndroid() || !ViLuongBridge?.setLockScreenAssistantConfig) return null;
   try {
-    return await ViLuongBridge.nativeWebSearch({ query: clean, limit });
+    return await ViLuongBridge.setLockScreenAssistantConfig({
+      enabled: options.lockScreenEnabled,
+      ...options,
+    });
   } catch {
     return null;
   }
 }
 
-export async function nativePrintWifiEscPos(options: {
-  host: string;
+export async function nativeGetPocketDetectionState() {
+  if (!isNativeAndroid() || !ViLuongBridge?.getPocketDetectionState) {
+    return { supported: false, enabled: false, inPocket: false };
+  }
+  try {
+    return await ViLuongBridge.getPocketDetectionState();
+  } catch {
+    return { supported: false, enabled: false, inPocket: false };
+  }
+}
+
+export async function nativeSetPocketDetectionConfig(enabled: boolean) {
+  if (!isNativeAndroid() || !ViLuongBridge?.setPocketDetectionConfig) {
+    return {
+      supported: false,
+      enabled: false,
+      inPocket: false,
+      message: 'Cảm biến tiệm cận chỉ hoạt động trên thiết bị Android thật có cài APK.',
+    };
+  }
+  try {
+    return await ViLuongBridge.setPocketDetectionConfig({ enabled });
+  } catch {
+    return { supported: false, enabled: false, inPocket: false };
+  }
+}
+
+export function nativeUpdateMediaSession(options: {
+  title: string;
+  artist?: string;
+  playing: boolean;
+  positionMs?: number;
+  durationMs?: number;
+}) {
+  if (!isNativeAndroid() || !ViLuongBridge?.updateMediaSession) return;
+  void ViLuongBridge.updateMediaSession(options).catch(() => {});
+}
+
+export function nativeClearMediaSession() {
+  if (!isNativeAndroid() || !ViLuongBridge?.clearMediaSession) return;
+  void ViLuongBridge.clearMediaSession().catch(() => {});
+}
+
+export async function nativeScanWifiPrinters() {
+  if (!isNativeAndroid() || !ViLuongBridge?.scanWifiPrinters) {
+    return {
+      supported: false,
+      printers: [] as Array<{ name: string; ip: string; port: number; serviceType?: string }>,
+      error: 'Quét mDNS Wi-Fi hoạt động trong APK Android; trên trình duyệt bạn có thể nhập IP trực tiếp hoặc in qua trình duyệt.',
+    };
+  }
+  try {
+    return await ViLuongBridge.scanWifiPrinters();
+  } catch (err) {
+    return {
+      supported: false,
+      printers: [],
+      error: err instanceof Error ? err.message : 'Lỗi quét máy in Wi-Fi.',
+    };
+  }
+}
+
+export async function nativeTestWifiPrinter(ip: string, port = 9100) {
+  if (!isNativeAndroid() || !ViLuongBridge?.testWifiPrinter) {
+    return {
+      reachable: false,
+      error: 'Kiểm tra kết nối TCP máy in Wi-Fi trực tiếp chỉ khả dụng trên APK Android.',
+    };
+  }
+  try {
+    return await ViLuongBridge.testWifiPrinter({ ip, port });
+  } catch (err) {
+    return {
+      reachable: false,
+      error: err instanceof Error ? err.message : 'Không kiểm tra được kết nối máy in Wi-Fi.',
+    };
+  }
+}
+
+export async function nativePrintOverWifi(options: {
+  ip: string;
   port?: number;
-  text: string;
-}): Promise<{ printed: boolean; error?: string }> {
-  if (!isNativeAndroid() || !ViLuongBridge?.printWifiEscPos) {
-    return { printed: false, error: 'Cần chạy trên Android APK để in trực tiếp qua Wi-Fi TCP 9100.' };
+  escPosBase64?: string;
+  text?: string;
+  copies?: number;
+}) {
+  if (!isNativeAndroid() || !ViLuongBridge?.printOverWifi) {
+    return {
+      printed: false,
+      error: 'In RAW TCP qua IP máy in Wi-Fi chỉ hoạt động trong APK Android.',
+    };
   }
   try {
-    return await ViLuongBridge.printWifiEscPos(options);
+    return await ViLuongBridge.printOverWifi(options);
   } catch (err) {
     return {
       printed: false,
-      error: err instanceof Error ? err.message : 'Lỗi gửi lệnh in Wi-Fi.',
+      error: err instanceof Error ? err.message : 'Lỗi gửi lệnh in tới máy in Wi-Fi.',
     };
   }
 }
 
-export async function nativePrintDocumentWithAndroid(options: {
-  title: string;
-  mimeType: string;
-  base64Data?: string;
-  htmlContent?: string;
-}): Promise<{ started: boolean; error?: string }> {
-  if (!isNativeAndroid() || !ViLuongBridge?.printDocumentWithAndroid) {
-    return { started: false, error: 'Android PrintManager chỉ hoạt động trên ứng dụng Android.' };
+export async function nativePrintWithAndroidPrintManager(options: {
+  title?: string;
+  html?: string;
+  imageBase64?: string;
+  paperSize?: string;
+  orientation?: 'portrait' | 'landscape';
+}) {
+  if (!isNativeAndroid() || !ViLuongBridge?.printWithAndroidPrintManager) {
+    return {
+      started: false,
+      error: 'Android PrintManager chỉ khả dụng trong APK Android.',
+    };
   }
   try {
-    return await ViLuongBridge.printDocumentWithAndroid(options);
+    return await ViLuongBridge.printWithAndroidPrintManager(options);
   } catch (err) {
     return {
       started: false,
-      error: err instanceof Error ? err.message : 'Không mở được trình in Android.',
+      error: err instanceof Error ? err.message : 'Không mở được trình in hệ thống Android.',
     };
   }
 }
 
-export async function nativeGetSafeAreaInsets(): Promise<{
-  statusBarPx: number;
-  cutoutTopPx: number;
-  topInsetCssPx: number;
-  density: number;
-} | null> {
-  if (!isNativeAndroid() || !ViLuongBridge?.getSafeAreaInsets) return null;
-  try {
-    return await ViLuongBridge.getSafeAreaInsets();
-  } catch {
-    return null;
-  }
-}
-
-export async function getNativeDiagnosticsSnapshot() {
-  if (!isNativeAndroid() || !ViLuongBridge?.getNativeDiagnosticsSnapshot) return null;
-  try {
-    return await ViLuongBridge.getNativeDiagnosticsSnapshot();
-  } catch {
-    return null;
-  }
-}
-
-export async function clearNativeDiagnostics(): Promise<void> {
-  if (!isNativeAndroid() || !ViLuongBridge?.clearNativeDiagnostics) return;
-  try {
-    await ViLuongBridge.clearNativeDiagnostics();
-  } catch {
-    // Ignore
-  }
-}
-
-export async function nativePickDeviceContact(): Promise<{
-  picked: boolean;
-  name?: string;
-  phone?: string;
-  errorCode?: 'PERMISSION_DENIED' | 'CANCELLED' | 'NO_PHONE_NUMBER' | 'OS_ERROR' | 'UNAVAILABLE';
-  message?: string;
-}> {
-  if (!isNativeAndroid() || !ViLuongBridge?.pickDeviceContact) {
-    return {
-      picked: false,
-      errorCode: 'UNAVAILABLE',
-      message: 'Trình chọn danh bạ gốc Android chỉ khả dụng trên ứng dụng APK.',
-    };
+export async function nativeSaveBinaryFileToDevice(options: {
+  fileName: string;
+  base64: string;
+  mimeType?: string;
+}) {
+  if (!isNativeAndroid() || !ViLuongBridge?.saveBinaryFileToDevice) {
+    return { saved: false, error: 'Chưa kết nối cầu nối lưu file Android.' };
   }
   try {
-    return await ViLuongBridge.pickDeviceContact();
+    return await ViLuongBridge.saveBinaryFileToDevice(options);
   } catch (err) {
     return {
-      picked: false,
-      errorCode: 'OS_ERROR',
-      message: err instanceof Error ? err.message : 'Không mở được danh bạ thiết bị.',
-    };
-  }
-}
-
-export async function nativeGetDeviceContacts(): Promise<{
-  ok: boolean;
-  contacts: Array<{ name: string; phone: string }>;
-  errorCode?: 'PERMISSION_DENIED' | 'EMPTY_CONTACTS' | 'OS_ERROR' | 'UNAVAILABLE';
-  message?: string;
-}> {
-  if (!isNativeAndroid() || !ViLuongBridge?.getDeviceContacts) {
-    return {
-      ok: false,
-      contacts: [],
-      errorCode: 'UNAVAILABLE',
-      message: 'Đọc danh bạ trực tiếp từ Android chỉ khả dụng trên APK.',
-    };
-  }
-  try {
-    const res = await ViLuongBridge.getDeviceContacts();
-    return {
-      ok: Boolean(res?.ok),
-      contacts: Array.isArray(res?.contacts) ? res.contacts : [],
-      errorCode: res?.errorCode,
-      message: res?.message,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      contacts: [],
-      errorCode: 'OS_ERROR',
-      message: err instanceof Error ? err.message : 'Lỗi đọc danh bạ từ Android.',
+      saved: false,
+      error: err instanceof Error ? err.message : 'Không thể lưu file vào máy.',
     };
   }
 }

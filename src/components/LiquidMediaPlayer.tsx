@@ -16,24 +16,14 @@ import {
 import { audioTaskManager, MediaPlaybackController } from '../services/audioTaskManager';
 import {
   _updateChannelTelemetry,
-  closeAndStopMedia,
   getMediaPlayerState,
   markChannelPlaybackEnded,
   MediaPlayerState,
   nextMusicTrack,
-  nextTrack,
-  nextVideoTrack,
   openChannelInExternal,
-  pauseMedia,
   pauseVideo,
   prevMusicTrack,
-  prevTrack,
-  prevVideoTrack,
-  resumeMedia,
-  resumeMusic,
-  resumeVideo,
   seekMusicTo,
-  seekTo,
   setMediaViewMode,
   stopMusic,
   stopVideo,
@@ -45,8 +35,6 @@ import {
 import { openMediaExternalOption } from '../services/mediaSearchService';
 import { showFloatingToast } from '../services/toastBus';
 import { registerBackModalHandler } from '../utils/backNavigation';
-import { getBridge, nativeGetSafeAreaInsets } from '../utils/capacitorBridge';
-import { recordDiagnosticEvent } from '../services/systemDiagnostics';
 import { TabId } from '../types/app';
 
 export interface YTPlayerInstance {
@@ -146,7 +134,6 @@ export const LiquidMediaPlayer: React.FC<LiquidMediaPlayerProps> = ({
   const [playerState, setPlayerState] = useState<MediaPlayerState>(() => getMediaPlayerState());
   const [savedVolume, setSavedVolume] = useState<number>(() => audioTaskManager.getSavedMediaVolume());
   const [isDucked, setIsDucked] = useState<boolean>(() => audioTaskManager.isDucked());
-  const [capsuleExpanded, setCapsuleExpanded] = useState(false);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const ytHostRef = useRef<HTMLDivElement | null>(null);
@@ -177,32 +164,6 @@ export const LiquidMediaPlayer: React.FC<LiquidMediaPlayerProps> = ({
 
   activeMusicTrackRef.current = playerState.music.currentTrack;
   isMusicPlayingRef.current = playerState.music.isPlaying;
-  const capsuleSwipeStartYRef = useRef<number | null>(null);
-
-  const handleCapsuleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest('button, input')) return;
-    capsuleSwipeStartYRef.current = e.touches[0]?.clientY ?? null;
-  };
-
-  const handleCapsuleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
-    const startY = capsuleSwipeStartYRef.current;
-    capsuleSwipeStartYRef.current = null;
-    if (startY === null) return;
-    const endY = e.changedTouches[0]?.clientY ?? startY;
-    if (Math.abs(endY - startY) > 26) {
-      setCapsuleExpanded(false);
-    }
-  };
-
-  useEffect(() => {
-    void nativeGetSafeAreaInsets()
-      .then((insets) => {
-        if (insets && typeof insets.topInsetCssPx === 'number' && insets.topInsetCssPx > 0 && typeof document !== 'undefined') {
-          document.documentElement.style.setProperty('--vl-safe-top', `${Math.max(4, Math.round(insets.topInsetCssPx))}px`);
-        }
-      })
-      .catch(() => {});
-  }, []);
 
   useEffect(() => {
     const unsubState = subscribeMediaPlayerState(setPlayerState);
@@ -210,80 +171,9 @@ export const LiquidMediaPlayer: React.FC<LiquidMediaPlayerProps> = ({
       setSavedVolume(snap.savedMediaVolume);
       setIsDucked(snap.isDucked);
     });
-
-    const handleNativeAction = (action: string, channelKind?: string, seekMs?: number) => {
-      if (action === 'play') {
-        if (channelKind === 'video' && getMediaPlayerState().video.currentTrack) {
-          resumeVideo(true);
-        } else if (channelKind === 'music' && getMediaPlayerState().music.currentTrack) {
-          resumeMusic(true);
-        } else {
-          resumeMedia(true);
-        }
-      } else if (action === 'pause') {
-        pauseMedia(true);
-      } else if (action === 'next') {
-        if (channelKind === 'video' && getMediaPlayerState().video.currentTrack) {
-          nextVideoTrack();
-        } else if (channelKind === 'music' && getMediaPlayerState().music.currentTrack) {
-          nextMusicTrack();
-        } else {
-          nextTrack();
-        }
-      } else if (action === 'previous') {
-        if (channelKind === 'video' && getMediaPlayerState().video.currentTrack) {
-          prevVideoTrack();
-        } else if (channelKind === 'music' && getMediaPlayerState().music.currentTrack) {
-          prevMusicTrack();
-        } else {
-          prevTrack();
-        }
-      } else if (action === 'seek' && typeof seekMs === 'number' && Number.isFinite(seekMs)) {
-        seekTo(Math.max(0, seekMs / 1000));
-      } else if (action === 'stop') {
-        closeAndStopMedia();
-      }
-    };
-
-    let mediaActionHandle: { remove: () => Promise<void> } | null = null;
-    const bridge = getBridge();
-    if (bridge?.addListener) {
-      void bridge
-        .addListener('nativeMediaAction', (payload) => {
-          const action = String(payload?.action || '').trim();
-          const channelKind = typeof payload?.channelKind === 'string' ? payload.channelKind : undefined;
-          const seekMs = typeof payload?.seekMs === 'number' ? payload.seekMs : undefined;
-          if (action) {
-            handleNativeAction(action, channelKind, seekMs);
-          }
-        })
-        .then((h) => {
-          mediaActionHandle = h;
-        })
-        .catch(() => {});
-    }
-
-    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
-      try {
-        navigator.mediaSession.setActionHandler('play', () => resumeMedia(true));
-        navigator.mediaSession.setActionHandler('pause', () => pauseMedia(true));
-        navigator.mediaSession.setActionHandler('previoustrack', () => prevTrack());
-        navigator.mediaSession.setActionHandler('nexttrack', () => nextTrack());
-        navigator.mediaSession.setActionHandler('stop', () => closeAndStopMedia());
-        navigator.mediaSession.setActionHandler('seekto', (details) => {
-          if (typeof details.seekTime === 'number') {
-            seekTo(details.seekTime);
-          }
-        });
-      } catch {
-        // Ignore unsupported browser MediaSession action handlers
-      }
-    }
-
     return () => {
       unsubState();
       unsubAudio();
-      mediaActionHandle?.remove().catch(() => {});
     };
   }, []);
 
@@ -516,13 +406,6 @@ export const LiquidMediaPlayer: React.FC<LiquidMediaPlayerProps> = ({
                 isLoading: false,
                 errorMessage: reason,
               });
-              recordDiagnosticEvent({
-                module: 'media_background',
-                severity: 'error',
-                code: `YT_ERR_${code}`,
-                message: reason,
-                detail: track.title,
-              });
               audioTaskManager.notifyMediaPlaybackState(false, false);
             },
           },
@@ -698,18 +581,10 @@ export const LiquidMediaPlayer: React.FC<LiquidMediaPlayerProps> = ({
           }
         }}
         onError={() => {
-          const msg = 'Không thể tải luồng âm thanh. Vui lòng thử mở trên YouTube.';
           _updateChannelTelemetry('music', {
             isPlaying: false,
             isLoading: false,
-            errorMessage: msg,
-          });
-          recordDiagnosticEvent({
-            module: 'media_background',
-            severity: 'error',
-            code: 'AUDIO_ELEMENT_ERROR',
-            message: msg,
-            detail: playerState.music.currentTrack?.title,
+            errorMessage: 'Không thể tải luồng âm thanh. Vui lòng thử mở trên YouTube.',
           });
           audioTaskManager.notifyMediaPlaybackState(false, false);
         }}
@@ -720,325 +595,175 @@ export const LiquidMediaPlayer: React.FC<LiquidMediaPlayerProps> = ({
         <div ref={ytHostRef} className="h-full w-full" />
       </div>
 
-      {/* Top Camera-Notch Media Capsule: collapsed compact pill by default, tap expands full playback controls */}
-      {!hideFloatingInWebTab &&
-        (video.currentTrack && (video.isPlaying || !music.isPlaying) ? (
-          <>
-            {capsuleExpanded && (
-              <div
-                className="fixed inset-0 z-[57] bg-slate-950/25 backdrop-blur-[1px]"
-                onClick={() => setCapsuleExpanded(false)}
-                aria-hidden="true"
-              />
-            )}
-            <div
-              data-no-tab-swipe="true"
-              style={{ top: 'max(4px, var(--vl-safe-top, env(safe-area-inset-top)))' }}
-              className="fixed left-1/2 -translate-x-1/2 z-[58] flex flex-col items-center pointer-events-auto"
+      {/* Hidden-but-active Music restore chip when outside Tab Web */}
+      {!hideFloatingInWebTab && musicTrack && playerState.musicViewMode === 'hidden' && (
+        <button
+          type="button"
+          data-no-tab-swipe="true"
+          onClick={() => setMediaViewMode('mini')}
+          className="fixed bottom-[86px] left-3 z-[68] flex max-w-[200px] items-center gap-2 rounded-full border border-white/40 bg-slate-900/85 px-3 py-1.5 text-left text-white shadow-xl backdrop-blur-xl transition hover:bg-slate-800/90"
+        >
+          <span
+            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full ${
+              music.isPlaying ? 'bg-sky-500 text-white animate-pulse' : 'bg-white/15 text-slate-200'
+            }`}
+          >
+            <Music2 className="h-3.5 w-3.5" />
+          </span>
+          <span className="truncate text-[11px] font-semibold">{musicTrack.title}</span>
+        </button>
+      )}
+
+      {/* Compact Video floating bar ONLY when user leaves Tab Web while video is active */}
+      {!hideFloatingInWebTab && video.currentTrack && (video.isPlaying || !music.isPlaying) && (
+        <div
+          data-no-tab-swipe="true"
+          className="fixed bottom-[86px] left-1/2 z-[69] w-[min(94vw,420px)] -ml-[min(47vw,210px)] rounded-2xl border border-rose-300/40 bg-slate-900/90 p-2.5 text-white shadow-2xl backdrop-blur-2xl"
+        >
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => onNavigateToTab?.('web')}
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-rose-500 to-violet-600 text-white"
+              aria-label="Mở Tab Web xem video"
             >
-              {!capsuleExpanded ? (
-                <button
-                  type="button"
-                  onClick={() => setCapsuleExpanded(true)}
-                  aria-label={`Đang phát video: ${video.currentTrack.title}`}
-                  className="flex h-[30px] max-w-[min(78vw,250px)] items-center gap-1.5 rounded-full border border-rose-300/45 bg-[#09090b]/94 px-2.5 text-white shadow-[0_6px_20px_rgba(0,0,0,0.45)] backdrop-blur-xl cursor-pointer transition-all hover:scale-[1.03]"
-                >
-                  <span
-                    className={`flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-full ${
-                      video.isPlaying ? 'bg-rose-500 text-white animate-pulse' : 'bg-white/15 text-slate-200'
-                    }`}
-                  >
-                    <Film className="h-3 w-3" />
-                  </span>
-                  <span className="truncate text-[11px] font-bold tracking-tight">
-                    {video.currentTrack.title}
-                  </span>
-                  <span
-                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                      video.isPlaying ? 'bg-rose-400 animate-ping' : 'bg-slate-400'
-                    }`}
-                  />
-                </button>
+              <Film className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateToTab?.('web')}
+              className="min-w-0 flex-1 text-left"
+            >
+              <p className="truncate text-xs font-bold text-white">{video.currentTrack.title}</p>
+              <p className="text-[10px] text-rose-200">
+                Video · {formatMediaClock(video.currentTimeSec)} / {formatMediaClock(video.durationSec)} · Chạm để xem
+              </p>
+            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => toggleVideoPlayPause(true)}
+                aria-label={video.isPlaying ? 'Tạm dừng video' : 'Phát video'}
+                className="flex h-8 w-8 items-center justify-center rounded-xl bg-rose-500 text-white shadow"
+              >
+                {video.isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4 ml-0.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => stopVideo(true)}
+                aria-label="Tắt trình xem video"
+                className="rounded-lg p-1.5 text-slate-300 hover:bg-rose-500/30 hover:text-rose-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Draggable Floating Music Mini Bubble when outside Tab Web */}
+      {!hideFloatingInWebTab && musicTrack && playerState.musicViewMode === 'mini' && (
+        <div
+          ref={miniBubbleRef}
+          data-no-tab-swipe="true"
+          onPointerDown={handleDragPointerDown}
+          onPointerMove={handleDragPointerMove}
+          onPointerUp={handleDragPointerUp}
+          className="fixed bottom-[86px] left-1/2 z-[69] w-[min(94vw,420px)] -ml-[min(47vw,210px)] cursor-grab touch-none rounded-2xl border border-white/35 bg-slate-900/86 p-2.5 text-white shadow-2xl backdrop-blur-2xl active:cursor-grabbing"
+        >
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setMediaViewMode('full')}
+              className="relative h-11 w-11 shrink-0 overflow-hidden rounded-xl border border-white/25 bg-gradient-to-br from-sky-500/40 to-indigo-600/50 cursor-pointer"
+              aria-label="Mở trình phát nhạc"
+            >
+              {musicTrack.thumbnailUrl ? (
+                <img src={musicTrack.thumbnailUrl} alt={musicTrack.title} className="h-full w-full object-cover" />
               ) : (
-                <div
-                  onTouchStart={handleCapsuleTouchStart}
-                  onTouchEnd={handleCapsuleTouchEnd}
-                  className="w-[min(92vw,370px)] rounded-[22px] border border-rose-300/45 bg-[#09090b]/96 p-3 text-white shadow-[0_14px_38px_rgba(0,0,0,0.65)] backdrop-blur-2xl space-y-2.5"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCapsuleExpanded(false);
-                        onNavigateToTab?.('web');
-                      }}
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-rose-500 to-violet-600 text-white cursor-pointer"
-                      aria-label="Mở Tab Web xem video"
-                    >
-                      <Film className="h-5 w-5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCapsuleExpanded(false);
-                        onNavigateToTab?.('web');
-                      }}
-                      className="min-w-0 flex-1 text-left cursor-pointer"
-                    >
-                      <p className="truncate text-xs font-extrabold text-white">
-                        {video.currentTrack.title}
-                      </p>
-                      <p className="text-[10.5px] text-rose-200 tabular-nums">
-                        Video · {formatMediaClock(video.currentTimeSec)} /{' '}
-                        {formatMediaClock(video.durationSec)}
-                      </p>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCapsuleExpanded(false)}
-                      aria-label="Thu gọn thanh phát"
-                      className="rounded-lg p-1.5 text-slate-300 hover:bg-white/15 cursor-pointer"
-                    >
-                      <EyeOff className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 border-t border-white/15 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCapsuleExpanded(false);
-                        onNavigateToTab?.('web');
-                      }}
-                      className="rounded-xl bg-white/12 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-white/20 cursor-pointer"
-                    >
-                      Xem ở Tab Web
-                    </button>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => prevVideoTrack()}
-                        aria-label="Video trước"
-                        className="rounded-xl p-1.5 text-slate-200 hover:bg-white/15 cursor-pointer"
-                      >
-                        <SkipBack className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => toggleVideoPlayPause(true)}
-                        aria-label={video.isPlaying ? 'Tạm dừng video' : 'Phát video'}
-                        className="flex h-8 w-8 items-center justify-center rounded-xl bg-rose-500 text-white shadow cursor-pointer"
-                      >
-                        {video.isPlaying ? (
-                          <Pause className="h-4 w-4" />
-                        ) : (
-                          <Play className="h-4 w-4 ml-0.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => nextVideoTrack()}
-                        aria-label="Video tiếp"
-                        className="rounded-xl p-1.5 text-slate-200 hover:bg-white/15 cursor-pointer"
-                      >
-                        <SkipForward className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCapsuleExpanded(false);
-                          stopVideo(true);
-                        }}
-                        aria-label="Tắt trình xem video"
-                        className="rounded-xl p-1.5 text-slate-300 hover:bg-rose-500/30 hover:text-rose-200 cursor-pointer"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    </div>
-                  </div>
+                <div className="flex h-full w-full items-center justify-center">
+                  <Music2 className="h-5 w-5" />
                 </div>
               )}
-            </div>
-          </>
-        ) : musicTrack && playerState.musicViewMode !== 'closed' ? (
-          <>
-            {capsuleExpanded && (
-              <div
-                className="fixed inset-0 z-[57] bg-slate-950/25 backdrop-blur-[1px]"
-                onClick={() => setCapsuleExpanded(false)}
-                aria-hidden="true"
-              />
-            )}
-            <div
-              data-no-tab-swipe="true"
-              style={{ top: 'max(4px, var(--vl-safe-top, env(safe-area-inset-top)))' }}
-              className="fixed left-1/2 -translate-x-1/2 z-[58] flex flex-col items-center pointer-events-auto"
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMediaViewMode('full')}
+              className="min-w-0 flex-1 text-left cursor-pointer"
             >
-              {!capsuleExpanded ? (
+              <p className="truncate text-xs font-bold text-white">{musicTrack.title}</p>
+              <p className="truncate text-[10px] text-sky-200/90">
+                {musicTrack.artist} · {musicTrack.sourceLabel}
+              </p>
+              <p className="text-[10px] tabular-nums text-slate-400">
+                {formatMediaClock(music.currentTimeSec)} / {formatMediaClock(music.durationSec)}
+                {isDucked ? ' · Đang giảm nhẹ' : ''}
+              </p>
+            </button>
+
+            <div className="flex shrink-0 items-center gap-1">
+              {hasMultipleMusic && (
                 <button
                   type="button"
-                  onClick={() => setCapsuleExpanded(true)}
-                  aria-label={`Đang phát nhạc: ${musicTrack.title}`}
-                  className="flex h-[30px] max-w-[min(78vw,250px)] items-center gap-1.5 rounded-full border border-white/25 bg-[#09090b]/94 px-2.5 text-white shadow-[0_6px_20px_rgba(0,0,0,0.45)] backdrop-blur-xl cursor-pointer transition-all hover:scale-[1.03]"
+                  onClick={() => prevMusicTrack()}
+                  aria-label="Lùi bài"
+                  className="rounded-lg p-1.5 text-slate-200 hover:bg-white/15"
                 >
-                  <span
-                    className={`flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-full ${
-                      music.isPlaying ? 'bg-sky-500 text-white animate-pulse' : 'bg-white/15 text-slate-200'
-                    }`}
-                  >
-                    <Music2 className="h-3 w-3" />
-                  </span>
-                  <span className="truncate text-[11px] font-bold tracking-tight">
-                    {musicTrack.title}
-                  </span>
-                  <span
-                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                      music.isPlaying ? 'bg-emerald-400' : 'bg-slate-400'
-                    }`}
-                  />
+                  <SkipBack className="h-4 w-4" />
                 </button>
-              ) : (
-                <div
-                  onTouchStart={handleCapsuleTouchStart}
-                  onTouchEnd={handleCapsuleTouchEnd}
-                  className="w-[min(92vw,375px)] rounded-[22px] border border-white/25 bg-[#09090b]/96 p-3 text-white shadow-[0_14px_38px_rgba(0,0,0,0.65)] backdrop-blur-2xl space-y-2.5"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCapsuleExpanded(false);
-                        if (onNavigateToTab) {
-                          onNavigateToTab('web');
-                        } else {
-                          setMediaViewMode('full');
-                        }
-                      }}
-                      className="relative h-11 w-11 shrink-0 overflow-hidden rounded-xl border border-white/25 bg-gradient-to-br from-sky-500/40 to-indigo-600/50 cursor-pointer"
-                      aria-label="Mở trình phát nhạc"
-                    >
-                      {musicTrack.thumbnailUrl ? (
-                        <img
-                          src={musicTrack.thumbnailUrl}
-                          alt={musicTrack.title}
-                          className="h-full w-full object-cover"
-                        />
-                      ) : (
-                        <div className="flex h-full w-full items-center justify-center">
-                          <Music2 className="h-5 w-5" />
-                        </div>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCapsuleExpanded(false);
-                        if (onNavigateToTab) {
-                          onNavigateToTab('web');
-                        } else {
-                          setMediaViewMode('full');
-                        }
-                      }}
-                      className="min-w-0 flex-1 text-left cursor-pointer"
-                    >
-                      <p className="truncate text-xs font-extrabold text-white">
-                        {musicTrack.title}
-                      </p>
-                      <p className="truncate text-[10.5px] text-sky-200/90">
-                        {musicTrack.artist} · {musicTrack.sourceLabel}
-                      </p>
-                      <p className="text-[10px] tabular-nums text-slate-400">
-                        {formatMediaClock(music.currentTimeSec)} /{' '}
-                        {formatMediaClock(music.durationSec)}
-                        {isDucked ? ' · Đang giảm nhẹ' : ''}
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setCapsuleExpanded(false)}
-                      aria-label="Thu gọn thanh nhạc"
-                      className="rounded-lg p-1.5 text-slate-300 hover:bg-white/15 cursor-pointer"
-                    >
-                      <EyeOff className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2 border-t border-white/15 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCapsuleExpanded(false);
-                        if (onNavigateToTab) {
-                          onNavigateToTab('web');
-                        } else {
-                          setMediaViewMode('full');
-                        }
-                      }}
-                      className="rounded-xl bg-white/12 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-white/20 cursor-pointer"
-                    >
-                      Mở trình phát
-                    </button>
-
-                    <div className="flex shrink-0 items-center gap-1">
-                      {hasMultipleMusic && (
-                        <button
-                          type="button"
-                          onClick={() => prevMusicTrack()}
-                          aria-label="Lùi bài"
-                          className="rounded-xl p-1.5 text-slate-200 hover:bg-white/15 cursor-pointer"
-                        >
-                          <SkipBack className="h-4 w-4" />
-                        </button>
-                      )}
-
-                      {musicTrack.playableInApp && (
-                        <button
-                          type="button"
-                          onClick={() => toggleMusicPlayPause(true)}
-                          aria-label={music.isPlaying ? 'Tạm dừng' : 'Phát'}
-                          className="flex h-8 w-8 items-center justify-center rounded-xl bg-sky-500 text-white shadow hover:bg-sky-400 cursor-pointer"
-                        >
-                          {music.isLoading ? (
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                          ) : music.isPlaying ? (
-                            <Pause className="h-4 w-4" />
-                          ) : (
-                            <Play className="h-4 w-4 ml-0.5" />
-                          )}
-                        </button>
-                      )}
-
-                      {hasMultipleMusic && (
-                        <button
-                          type="button"
-                          onClick={() => nextMusicTrack()}
-                          aria-label="Qua bài"
-                          className="rounded-xl p-1.5 text-slate-200 hover:bg-white/15 cursor-pointer"
-                        >
-                          <SkipForward className="h-4 w-4" />
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCapsuleExpanded(false);
-                          closeAndStopMedia();
-                        }}
-                        aria-label="Tắt nhạc"
-                        title="Dừng và đóng"
-                        className="rounded-xl p-1.5 text-slate-300 hover:bg-rose-500/30 hover:text-rose-200 cursor-pointer"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
               )}
+
+              {musicTrack.playableInApp && (
+                <button
+                  type="button"
+                  onClick={() => toggleMusicPlayPause(true)}
+                  aria-label={music.isPlaying ? 'Tạm dừng' : 'Phát'}
+                  className="flex h-8 w-8 items-center justify-center rounded-xl bg-sky-500 text-white shadow hover:bg-sky-400"
+                >
+                  {music.isLoading ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : music.isPlaying ? (
+                    <Pause className="h-4 w-4" />
+                  ) : (
+                    <Play className="h-4 w-4 ml-0.5" />
+                  )}
+                </button>
+              )}
+
+              {hasMultipleMusic && (
+                <button
+                  type="button"
+                  onClick={() => nextMusicTrack()}
+                  aria-label="Qua bài"
+                  className="rounded-lg p-1.5 text-slate-200 hover:bg-white/15"
+                >
+                  <SkipForward className="h-4 w-4" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setMediaViewMode('hidden')}
+                aria-label="Ẩn trình phát (vẫn phát)"
+                title="Ẩn nhưng vẫn phát"
+                className="rounded-lg p-1.5 text-slate-300 hover:bg-white/15 hover:text-white"
+              >
+                <EyeOff className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => stopMusic()}
+                aria-label="Tắt nhạc"
+                title="Dừng và đóng"
+                className="rounded-lg p-1.5 text-slate-300 hover:bg-rose-500/30 hover:text-rose-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
-          </>
-        ) : null)}
+          </div>
+        </div>
+      )}
 
       {/* Optional Full Music Modal if triggered when navigating isn't wired */}
       {musicTrack && playerState.musicViewMode === 'full' && (
@@ -1064,7 +789,7 @@ export const LiquidMediaPlayer: React.FC<LiquidMediaPlayerProps> = ({
               </span>
               <button
                 type="button"
-                onClick={() => closeAndStopMedia()}
+                onClick={() => stopMusic()}
                 aria-label="Dừng nhạc"
                 className="rounded-xl bg-white/10 p-1.5 text-slate-200 hover:bg-rose-500/35"
               >

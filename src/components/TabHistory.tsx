@@ -50,7 +50,6 @@ const PROACTIVE_GROUP_ORDER: ProactiveNotifGroup[] = [
 
 const STATUS_LABELS: Record<ProactiveNotifStatus, string> = {
   pending: 'Chờ xác nhận',
-  saved_for_later: 'Đã lưu cần làm sau',
   deferred: 'Hẹn nhắc lại sau',
   ordered: 'Đã mở tạo đơn',
   reminded: 'Đã lưu khách & nhắc lịch',
@@ -130,7 +129,7 @@ export const TabHistory: React.FC<TabHistoryProps> = ({
     );
     if (suggestionFilter === 'active') {
       return sorted.filter(
-        (s) => s.status === 'pending' || s.status === 'saved_for_later' || s.status === 'deferred'
+        (s) => s.status === 'pending' || s.status === 'deferred'
       );
     }
     return sorted;
@@ -139,7 +138,7 @@ export const TabHistory: React.FC<TabHistoryProps> = ({
   const pendingCount = useMemo(
     () =>
       proactiveSuggestions.filter(
-        (s) => s.status === 'pending' || s.status === 'saved_for_later' || s.status === 'deferred'
+        (s) => s.status === 'pending' || s.status === 'deferred'
       ).length,
     [proactiveSuggestions]
   );
@@ -350,23 +349,9 @@ export const TabHistory: React.FC<TabHistoryProps> = ({
                             {sug.appName}
                           </span>
                           <span aria-hidden="true">·</span>
-                          <span
-                            className={`font-extrabold ${
-                              sug.paymentVerified
-                                ? 'text-emerald-700 dark:text-emerald-300'
-                                : sug.sourceType === 'zalo'
-                                  ? 'text-amber-700 dark:text-amber-300'
-                                  : 'text-slate-600 dark:text-slate-300'
-                            }`}
-                          >
-                            {sug.paymentVerified
-                              ? 'Ngân hàng đã xác nhận tiền vào'
-                              : sug.sourceType === 'zalo'
-                                ? 'Tin Zalo — Chưa xác nhận CK ngân hàng'
-                                : PROACTIVE_GROUP_LABELS[sug.group]}
-                          </span>
-                          <span aria-hidden="true">·</span>
                           <span className="font-mono">{timeLabel}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{PROACTIVE_GROUP_LABELS[sug.group]}</span>
                           <span aria-hidden="true">·</span>
                           <span
                             className={`font-extrabold ${
@@ -445,7 +430,7 @@ export const TabHistory: React.FC<TabHistoryProps> = ({
                         className="btn-glass-3d min-h-[42px] px-3.5 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
                       >
                         <ShoppingBag className="w-4 h-4" />
-                        <span>CÓ — Tạo đơn</span>
+                        <span>Tạo đơn hàng ngay</span>
                       </button>
 
                       <button
@@ -454,7 +439,7 @@ export const TabHistory: React.FC<TabHistoryProps> = ({
                         className="btn-glass-secondary min-h-[42px] px-3 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
                       >
                         <CalendarPlus className="w-4 h-4 text-emerald-600 dark:text-emerald-300" />
-                        <span>LƯU VÀO LỊCH SỬ</span>
+                        <span>Lưu khách &amp; Nhắc nhở</span>
                       </button>
 
                       <button

@@ -17,9 +17,15 @@ import {
   savePrintFields,
 } from '../utils/bluetoothPrinter';
 import { registerBackModalHandler } from '../utils/backNavigation';
-import { isNativeAndroid, nativeOpenExternalUrl, nativeOpenZalo } from '../utils/capacitorBridge';
+import {
+  isNativeAndroid,
+  nativeOpenExternalUrl,
+  nativeOpenZalo,
+  nativeSaveBinaryFileToDevice,
+} from '../utils/capacitorBridge';
 import { formatVND } from '../utils/format';
 import { BluetoothPrintModal } from './BluetoothPrintModal';
+import { FilePrintModal } from './FilePrintModal';
 import { Icon3D } from './Icon3D';
 
 interface InvoiceModalProps {
@@ -82,8 +88,17 @@ async function writeInvoiceFileAndroidScoped(
   base64Data: string
 ): Promise<{ displayPath: string }> {
   if (!Capacitor.isPluginAvailable('Filesystem')) {
+    const nativeRes = await nativeSaveBinaryFileToDevice({
+      fileName,
+      base64: base64Data,
+      mimeType: fileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg',
+    });
+    if (nativeRes.saved) {
+      return { displayPath: nativeRes.path || `Download/ViLuongAI/${fileName}` };
+    }
     throw new Error(
-      'Plugin Filesystem chưa sẵn sàng trên Android. Anh vui lòng đồng bộ lại bản build APK mới nhất.'
+      nativeRes.error ||
+        'Plugin Filesystem chưa sẵn sàng trên Android. Anh vui lòng đồng bộ lại bản build APK mới nhất.'
     );
   }
 
@@ -142,6 +157,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   const sheetRef = useRef<HTMLDivElement>(null);
 
   const [printModalOpen, setPrintModalOpen] = useState(initialOpenBluetooth);
+  const [filePrintOpen, setFilePrintOpen] = useState(false);
   const [printOptions, setPrintOptions] = useState<PrintOptionsConfig>(() => ({
     paperSize: 'A4',
     customWidthMm: 80,
@@ -149,7 +165,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
     includeImage: true,
     includeSignature: true,
     includeBankLogo: true,
-    templateId: getSavedInvoiceTemplateId(),
+    templateId: getSavedInvoiceTemplateId(settings.defaultInvoiceTemplate),
     fields: getSavedPrintFields(),
   }));
 
@@ -193,6 +209,10 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
 
   useEffect(() => {
     return registerBackModalHandler('invoice-modal', () => {
+      if (filePrintOpen) {
+        setFilePrintOpen(false);
+        return true;
+      }
       if (printModalOpen) {
         setPrintModalOpen(false);
         return true;
@@ -208,7 +228,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
       onClose();
       return true;
     });
-  }, [printModalOpen, showJpgPreview, showShareFallback, onClose]);
+  }, [filePrintOpen, printModalOpen, showJpgPreview, showShareFallback, onClose]);
 
   const speakButtonPrompts = settings.buttonVoicePromptsEnabled !== false && settings.actionVoiceFeedback;
 
@@ -350,65 +370,63 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
       const fileName = buildInvoiceJpgFilename(order);
 
       if (isNativeAndroid()) {
-        if (!Capacitor.isPluginAvailable('Filesystem')) {
-          throw new Error(
-            'Plugin Filesystem chưa sẵn sàng trên Android. Anh vui lòng đồng bộ lại bản build APK mới nhất.'
-          );
-        }
-
         const base64Data = extractBase64Payload(dataUrl);
         if (!base64Data) {
           throw new Error('Không tạo được dữ liệu ảnh JPG.');
         }
 
-        await Filesystem.writeFile({
-          path: fileName,
-          data: base64Data,
-          directory: Directory.Cache,
-          recursive: true,
-        });
-        const cacheStat = await Filesystem.stat({
-          path: fileName,
-          directory: Directory.Cache,
-        });
-        if (!cacheStat || Number(cacheStat.size || 0) <= 0) {
-          throw new Error('Không ghi được tệp ảnh JPG tạm trên thiết bị.');
-        }
+        if (!Capacitor.isPluginAvailable('Filesystem')) {
+          await writeInvoiceFileAndroidScoped(fileName, base64Data);
+        } else {
+          await Filesystem.writeFile({
+            path: fileName,
+            data: base64Data,
+            directory: Directory.Cache,
+            recursive: true,
+          });
+          const cacheStat = await Filesystem.stat({
+            path: fileName,
+            directory: Directory.Cache,
+          });
+          if (!cacheStat || Number(cacheStat.size || 0) <= 0) {
+            throw new Error('Không ghi được tệp ảnh JPG tạm trên thiết bị.');
+          }
 
-        const cacheUri = await Filesystem.getUri({
-          path: fileName,
-          directory: Directory.Cache,
-        });
+          const cacheUri = await Filesystem.getUri({
+            path: fileName,
+            directory: Directory.Cache,
+          });
 
-        let savedToGallery = false;
-        if (Capacitor.isPluginAvailable('Media')) {
-          try {
-            const albumsRes = await Media.getAlbums();
-            let targetAlbum = albumsRes.albums.find(
-              (a) => a.name === 'ViLuongBusiness'
-            );
-            if (!targetAlbum) {
-              await Media.createAlbum({ name: 'ViLuongBusiness' });
-              const refreshed = await Media.getAlbums();
-              targetAlbum = refreshed.albums.find(
+          let savedToGallery = false;
+          if (Capacitor.isPluginAvailable('Media')) {
+            try {
+              const albumsRes = await Media.getAlbums();
+              let targetAlbum = albumsRes.albums.find(
                 (a) => a.name === 'ViLuongBusiness'
               );
+              if (!targetAlbum) {
+                await Media.createAlbum({ name: 'ViLuongBusiness' });
+                const refreshed = await Media.getAlbums();
+                targetAlbum = refreshed.albums.find(
+                  (a) => a.name === 'ViLuongBusiness'
+                );
+              }
+              if (targetAlbum?.identifier) {
+                await Media.savePhoto({
+                  path: cacheUri.uri,
+                  albumIdentifier: targetAlbum.identifier,
+                  fileName: fileName.replace(/\.jpg$/i, ''),
+                });
+                savedToGallery = true;
+              }
+            } catch {
+              savedToGallery = false;
             }
-            if (targetAlbum?.identifier) {
-              await Media.savePhoto({
-                path: cacheUri.uri,
-                albumIdentifier: targetAlbum.identifier,
-                fileName: fileName.replace(/\.jpg$/i, ''),
-              });
-              savedToGallery = true;
-            }
-          } catch {
-            savedToGallery = false;
           }
-        }
 
-        if (!savedToGallery) {
-          await writeInvoiceFileAndroidScoped(fileName, base64Data);
+          if (!savedToGallery) {
+            await writeInvoiceFileAndroidScoped(fileName, base64Data);
+          }
         }
       } else {
         const link = document.createElement('a');
@@ -480,8 +498,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
         ].filter(Boolean);
         return (
           <span className="inline-flex flex-wrap items-center gap-1.5">
-            <span className="whitespace-nowrap">{formatVND(detail.amount)}</span>{' '}
-            <span>(Chuyển khoản)</span>
+            <span>{formatVND(detail.amount)} (Chuyển khoản)</span>
             {printOptions.includeBankLogo &&
               detail.bankLogo &&
               bankTextParts.length > 0 && (
@@ -502,55 +519,19 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
           </span>
         );
       }
-      return (
-        <span>
-          <span className="whitespace-nowrap">{formatVND(detail.amount)}</span> (Tiền mặt)
-        </span>
-      );
+      return <span>{formatVND(detail.amount)} (Tiền mặt)</span>;
     }
 
     return (
       <span>
-        <span className="whitespace-nowrap">{formatVND(fallbackAmt)}</span> ({fallbackMethodLabel})
-      </span>
-    );
-  };
-
-  const shippingPayerLabel = order.shippingPayer === 'owner' ? 'Chủ trả' : 'Khách trả';
-  const shippingPayMethodLabel =
-    order.shippingPaymentMethod === 'transfer' ? 'Chuyển khoản' : 'Tiền mặt';
-
-  const renderShippingDetailLine = () => {
-    const shipBank = order.paymentShipping;
-    const shipBankParts = shipBank
-      ? [shipBank.bankName?.trim(), shipBank.accountNumber?.trim(), shipBank.accountName?.trim()].filter(Boolean)
-      : [];
-    return (
-      <span className="inline-flex flex-wrap items-center gap-1.5">
-        <span className="whitespace-nowrap font-bold">{formatVND(order.shippingFee)}</span>
-        <span className="text-[12.5px] text-[#334155]">
-          ({shippingPayerLabel} · {shippingPayMethodLabel}
-          {order.shippingPaymentMethod === 'transfer' && shipBankParts.length > 0
-            ? ` — ${shipBankParts.join(' - ')}`
-            : ''}
-          )
-        </span>
+        {formatVND(fallbackAmt)} ({fallbackMethodLabel})
       </span>
     );
   };
 
   return (
-    <div
-      className={`fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-md p-3 sm:p-6 ${
-        printModalOpen ? 'overflow-hidden' : 'overflow-y-auto'
-      }`}
-    >
-      <div
-        aria-hidden={printModalOpen}
-        className={`max-w-2xl mx-auto space-y-3 ${
-          printModalOpen ? 'invisible pointer-events-none select-none' : ''
-        }`}
-      >
+    <div className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-md overflow-y-auto p-3 sm:p-6">
+      <div className="max-w-2xl mx-auto space-y-3">
         {/* Top Controls Outside Print / JPG Capture Area */}
         <div className="no-print space-y-2.5">
           <div>
@@ -641,31 +622,40 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={handleSavePdf}
               disabled={savingPdf}
-              className="btn-glass-secondary min-h-[44px] px-3 py-2 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer bg-white/85 text-slate-900 disabled:opacity-60"
+              className="btn-glass-secondary min-h-[42px] px-3.5 py-2 text-xs sm:text-sm font-bold inline-flex items-center gap-2 cursor-pointer bg-white/85 text-slate-900 disabled:opacity-60"
             >
               <Icon3D name="pdf" size={28} />
-              <span>{savingPdf ? 'Đang tạo PDF...' : 'Lưu PDF'}</span>
+              <span>{savingPdf ? 'Đang tạo PDF...' : 'Lưu PDF (.pdf)'}</span>
             </button>
 
             <button
               type="button"
               onClick={() => setPrintModalOpen(true)}
-              className="btn-glass-secondary min-h-[44px] px-3 py-2 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer bg-white/85 text-slate-900"
+              className="btn-glass-secondary min-h-[42px] px-3.5 py-2 text-xs sm:text-sm font-bold inline-flex items-center gap-2 cursor-pointer bg-white/85 text-slate-900"
             >
               <Icon3D name="print" size={28} />
-              <span>In phiếu</span>
+              <span>In phiếu (BT / Wi-Fi)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setFilePrintOpen(true)}
+              className="btn-glass-secondary min-h-[42px] px-3.5 py-2 text-xs sm:text-sm font-bold inline-flex items-center gap-2 cursor-pointer bg-white/85 text-slate-900"
+            >
+              <Icon3D name="pdf" size={28} />
+              <span>Chọn file để in</span>
             </button>
 
             <button
               type="button"
               onClick={handleSaveJpg}
               disabled={savingJpg}
-              className="btn-glass-3d min-h-[44px] px-3 py-2 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60"
+              className="btn-glass-3d min-h-[42px] px-3.5 py-2 text-xs sm:text-sm font-bold inline-flex items-center gap-2 cursor-pointer disabled:opacity-60"
             >
               <Icon3D name="camera" size={28} />
               <span>{savingJpg ? 'Đang chụp JPG...' : 'Lưu đơn JPG'}</span>
@@ -674,16 +664,18 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="btn-glass-secondary min-h-[44px] px-4 py-2 text-xs sm:text-sm font-bold inline-flex items-center justify-center whitespace-nowrap cursor-pointer bg-white/85 text-slate-900"
+              className="btn-glass-secondary min-h-[42px] px-4 py-2 text-xs sm:text-sm font-bold cursor-pointer bg-white/85 text-slate-900"
             >
               Đóng
             </button>
           </div>
 
-          {/* Selectable Invoice Template Strip */}
+          {/* Selectable 20 Invoice Templates Strip */}
           <div className="app-card p-3 space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-extrabold">Chọn mẫu đơn in:</span>
+              <span className="text-xs font-extrabold">
+                Chọn mẫu đơn in ({Math.max(1, INVOICE_TEMPLATES.findIndex((t) => t.id === activeTemplateId) + 1)}/20):
+              </span>
               <span className="text-[11px] font-bold app-text-muted truncate">
                 {INVOICE_TEMPLATES.find((t) => t.id === activeTemplateId)?.description}
               </span>
@@ -696,7 +688,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                     key={tpl.id}
                     type="button"
                     onClick={() => handleSelectTemplate(tpl.id)}
-                    className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-extrabold whitespace-nowrap inline-flex items-center gap-2 shrink-0 cursor-pointer transition-all ${
+                    className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-extrabold whitespace-nowrap inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-all ${
                       isSelected
                         ? 'btn-glass-3d shadow-md ring-2 ring-white/90'
                         : 'btn-glass-secondary bg-white/85 text-slate-900'
@@ -707,6 +699,9 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                       style={{ backgroundColor: tpl.accentHex }}
                     />
                     <span>{tpl.shortLabel}</span>
+                    <span className="px-1.5 py-0.5 rounded bg-slate-900/10 text-[9px] font-black">
+                      {tpl.paperBadge}
+                    </span>
                   </button>
                 );
               })}
@@ -831,20 +826,26 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
           )}
         </div>
 
-        {/* Exact A4 White Print Sheet (Captured by html2canvas & window.print, using standard hex colors for crisp JPG) */}
+        {/* Exact A4 / A5 / Thermal Print Sheet (Captured by html2canvas & window.print, crisp white background) */}
         <div
           ref={sheetRef}
           id="invoice-print-sheet"
           className={`bg-[#ffffff] text-[#000000] rounded-2xl shadow-2xl font-sans ${
-            activeTemplateId === 'thermal_k80'
-              ? 'p-5 sm:p-6 max-w-[410px] mx-auto'
-              : activeTemplateId === 'compact_k58'
-                ? 'p-4 max-w-[315px] mx-auto'
-                : 'p-6 sm:p-8'
+            activeTemplateId === 'thermal_k58'
+              ? 'p-4 max-w-[300px] mx-auto'
+              : activeTemplateId === 'thermal_k80'
+                ? 'p-5 sm:p-6 max-w-[410px] mx-auto'
+                : activeTemplateId === 'shipping_cod_label' ||
+                    activeTemplateId === 'a5_compact' ||
+                    activeTemplateId === 'deposit_receipt' ||
+                    activeTemplateId === 'tech_service_ticket' ||
+                    activeTemplateId === 'qr_banking_focus'
+                  ? 'p-5 max-w-[540px] mx-auto'
+                  : 'p-6 sm:p-8'
           }`}
           style={{
             fontFamily:
-              activeTemplateId === 'thermal_k80'
+              activeTemplateId === 'thermal_k80' || activeTemplateId === 'thermal_k58'
                 ? 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
                 : 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
             backgroundColor: '#ffffff',
@@ -1078,13 +1079,13 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                         {showPriceShipping && (
                           <tr className="border-t border-[#e2e8f0]">
                             <td className="px-3 py-2 font-semibold text-[#334155]">Phí vận chuyển</td>
-                            <td className="px-3 py-2 text-right font-bold">{renderShippingDetailLine()}</td>
+                            <td className="px-3 py-2 text-right font-bold">{formatVND(order.shippingFee)}</td>
                           </tr>
                         )}
                         {showPriceTotal && (
                           <tr className="border-t border-[#e2e8f0] bg-[#f8fafc]">
                             <td className="px-3 py-2 font-bold text-[#0f172a]">Giá máy / Tổng đơn</td>
-                            <td className="px-3 py-2 text-right font-extrabold text-[#1d4ed8] whitespace-nowrap">
+                            <td className="px-3 py-2 text-right font-extrabold text-[#1d4ed8]">
                               {formatVND(order.totalPrice)}
                             </td>
                           </tr>
@@ -1203,15 +1204,15 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   {hasAnyVisiblePrice && (
                     <div className="space-y-1.5 pb-2.5 border-b border-dashed border-[#64748b] tabular-nums">
                       {showPriceShipping && (
-                        <div className="flex flex-wrap justify-between gap-2">
+                        <div className="flex justify-between gap-2">
                           <span>Phí ship:</span>
-                          {renderShippingDetailLine()}
+                          <span className="font-bold">{formatVND(order.shippingFee)}</span>
                         </div>
                       )}
                       {showPriceTotal && (
                         <div className="flex justify-between gap-2 text-[14px] font-extrabold">
                           <span>GIÁ MÁY:</span>
-                          <span className="whitespace-nowrap">{formatVND(order.totalPrice)}</span>
+                          <span>{formatVND(order.totalPrice)}</span>
                         </div>
                       )}
                       {showDepositLine && (
@@ -1327,15 +1328,15 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   {hasAnyVisiblePrice && (
                     <div className="border border-[#cbd5e1] rounded-xl p-4 space-y-2 text-[14px] tabular-nums">
                       {showPriceShipping && (
-                        <div className="flex flex-wrap justify-between gap-1.5">
+                        <div className="flex justify-between">
                           <span className="font-semibold text-[#475569]">Phí vận chuyển:</span>
-                          {renderShippingDetailLine()}
+                          <span className="font-bold">{formatVND(order.shippingFee)}</span>
                         </div>
                       )}
                       {showPriceTotal && (
                         <div className="flex justify-between text-[15px] font-extrabold">
                           <span>Giá máy / Tổng tiền:</span>
-                          <span className="text-[#0f766e] whitespace-nowrap">{formatVND(order.totalPrice)}</span>
+                          <span className="text-[#0f766e]">{formatVND(order.totalPrice)}</span>
                         </div>
                       )}
                       {showDepositLine && (
@@ -1446,15 +1447,15 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   {hasAnyVisiblePrice && (
                     <div className="border-t-2 border-b-2 border-[#e2e8f0] py-4 space-y-2 text-[14.5px] tabular-nums">
                       {showPriceShipping && (
-                        <div className="flex flex-wrap justify-between gap-1.5">
+                        <div className="flex justify-between">
                           <span className="text-[#475569] font-semibold">Phí vận chuyển</span>
-                          {renderShippingDetailLine()}
+                          <span className="font-bold">{formatVND(order.shippingFee)}</span>
                         </div>
                       )}
                       {showPriceTotal && (
                         <div className="flex justify-between">
                           <span className="text-[#475569] font-semibold">Giá máy / Tổng đơn</span>
-                          <span className="font-extrabold text-[16px] text-[#0f172a] whitespace-nowrap">
+                          <span className="font-extrabold text-[16px] text-[#0f172a]">
                             {formatVND(order.totalPrice)}
                           </span>
                         </div>
@@ -1496,412 +1497,417 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
               );
             }
 
-            /* TEMPLATE 6: RED VAT / COMPANY INVOICE */
-            if (activeTemplateId === 'red_vat') {
+            /* TEMPLATES 6–20: DISTINCT CUSTOM LAYOUTS */
+            if (activeTemplateId === 'thermal_k58') {
               return (
-                <div className="border-2 border-[#b91c1c] p-4 sm:p-5 space-y-4 text-[#0f172a]">
+                <div className="space-y-2.5 text-[12px] text-[#000000]">
                   {showSalesHeader && (
-                    <div className="flex items-center justify-between gap-3 pb-3 border-b-2 border-[#b91c1c]">
-                      <div className="flex items-center gap-3 min-w-0">
-                        {renderShopLogo('w-14 h-14')}
-                        <div className="min-w-0">
-                          <p className="text-[12px] font-extrabold uppercase tracking-wider text-[#b91c1c]">
-                            {shopNameDisplay}
-                          </p>
-                          <h1 className="text-[20px] sm:text-[23px] font-black uppercase text-[#991b1b]">
-                            HÓA ĐƠN BÁN HÀNG
-                          </h1>
-                          {(shopPhoneDisplay || shopAddressDisplay) && (
-                            <p className="text-[11px] text-[#475569]">
-                              {[shopPhoneDisplay ? `ĐT: ${shopPhoneDisplay}` : '', shopAddressDisplay]
-                                .filter(Boolean)
-                                .join(' • ')}
-                            </p>
-                          )}
-                        </div>
-                      </div>
-                      {(hasOrderCode || displayDeliveryDate) && (
-                        <div className="text-right text-[12px] shrink-0 bg-[#fef2f2] border border-[#fecaca] px-2.5 py-1.5 rounded">
-                          {hasOrderCode && <p className="font-extrabold text-[#991b1b]">{displayOrderCode}</p>}
-                          {displayDeliveryDate && <p className="text-[#475569]">Ngày: {displayDeliveryDate}</p>}
-                        </div>
-                      )}
+                    <div className="text-center pb-2 border-b border-dashed border-[#0f172a]">
+                      <p className="font-black text-[13px] uppercase">{shopNameDisplay}</p>
+                      <p className="font-bold text-[11px] uppercase">BIÊN NHẬN K58</p>
+                      {shopPhoneDisplay && <p className="text-[10.5px]">ĐT: {shopPhoneDisplay}</p>}
                     </div>
                   )}
-
-                  {hasCustomerInfoGrid && (
-                    <div className="space-y-1.5 text-[14px] bg-[#fffafa] border border-[#fecaca] rounded-lg p-3">
-                      {(hasCustomerName || hasPhone) && (
-                        <p><span className="font-bold text-[#991b1b]">Đơn vị / Khách hàng:</span> {order.customerName?.trim()}{hasPhone ? ` — ${order.phone.trim()}` : ''}</p>
-                      )}
-                      {hasAddress && <p><span className="font-bold text-[#991b1b]">Địa chỉ giao:</span> {order.address.trim()}</p>}
-                      {hasProductName && <p><span className="font-bold text-[#991b1b]">Tên hàng hóa / Máy:</span> <span className="font-bold">{order.productName.trim()}</span></p>}
-                      {showWarrantyLine && <p><span className="font-bold text-[#991b1b]">Thời hạn bảo hành:</span> {order.warranty?.trim()}</p>}
-                    </div>
-                  )}
-
-                  {order.productImage && printOptions.includeImage && (
-                    <div className="flex items-center gap-3">
-                      <img src={order.productImage} alt={order.productName} className="w-[74px] h-[102px] rounded-lg object-cover border border-[#fecaca]" referrerPolicy="no-referrer" />
-                    </div>
-                  )}
-
-                  {hasAnyVisiblePrice && (
-                    <div className="border border-[#fca5a5] rounded-lg overflow-hidden text-[14px] tabular-nums">
-                      {showPriceShipping && (
-                        <div className="flex flex-wrap justify-between gap-2 px-3 py-2 border-b border-[#fee2e2]">
-                          <span className="font-semibold text-[#7f1d1d]">Phí vận chuyển</span>
-                          {renderShippingDetailLine()}
-                        </div>
-                      )}
-                      {showPriceTotal && (
-                        <div className="flex justify-between px-3 py-2 border-b border-[#fee2e2] bg-[#fef2f2] font-extrabold text-[#991b1b]">
-                          <span>Thành tiền</span>
-                          <span className="whitespace-nowrap">{formatVND(order.totalPrice)}</span>
-                        </div>
-                      )}
-                      {showDepositLine && (
-                        <div className="flex flex-wrap justify-between gap-2 px-3 py-2 border-b border-[#fee2e2]">
-                          <span className="font-semibold text-[#7f1d1d]">Đã cọc / Tạm ứng</span>
-                          {renderPaymentDetailLine(order.paymentDeposit, effectiveDepositAmt, depositMethodLabel)}
-                        </div>
-                      )}
-                      {showRemainingLine && (
-                        <div className="flex flex-wrap justify-between gap-2 px-3 py-2 bg-[#fff1f2] font-extrabold text-[#b91c1c]">
-                          <span>Còn phải thanh toán</span>
-                          {renderPaymentDetailLine(order.paymentRemaining, effectiveRemainingAmt, remainingMethodLabel)}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="pt-2 grid grid-cols-2 gap-4 text-center">
-                    <div className="flex flex-col items-center justify-between min-h-[100px]">
-                      <p className="text-[13px] font-bold text-[#991b1b]">Người mua hàng</p>
-                      <p className="text-[11px] text-[#64748b] italic">(Ký, ghi rõ họ tên)</p>
-                    </div>
-                    <div className="flex flex-col items-center">
-                      <p className="text-[13px] font-bold text-[#991b1b]">Người bán hàng</p>
-                      {renderSignatureGraphic()}
-                      <p className="text-[14px] font-bold">{ownerNameDisplay}</p>
-                    </div>
-                  </div>
-                  {renderFragileNoticeBlock(false)}
-                </div>
-              );
-            }
-
-            /* TEMPLATE 7: GOLD VIP WARRANTY */
-            if (activeTemplateId === 'warranty_gold') {
-              return (
-                <div className="border-2 border-[#b45309] rounded-xl p-4 sm:p-5 space-y-4 text-[#0f172a]">
-                  {showSalesHeader && (
-                    <div className="rounded-xl bg-[#fffbeb] border border-[#f59e0b] p-3.5 flex items-center justify-between gap-3">
-                      <div>
-                        <p className="text-[11px] font-black uppercase tracking-widest text-[#b45309]">{shopNameDisplay}</p>
-                        <h1 className="text-[19px] sm:text-[22px] font-black uppercase text-[#78350f]">
-                          PHIẾU BẢO HÀNH VÀNG VIP
-                        </h1>
-                        {(hasOrderCode || displayDeliveryDate) && (
-                          <p className="text-[12px] font-semibold text-[#92400e]">
-                            {hasOrderCode ? `Mã: ${displayOrderCode}` : ''}
-                            {hasOrderCode && displayDeliveryDate ? ' • ' : ''}
-                            {displayDeliveryDate ? `Ngày giao: ${displayDeliveryDate}` : ''}
-                          </p>
-                        )}
-                      </div>
-                      {renderShopLogo('w-14 h-14')}
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-3 items-start text-[14px]">
-                    <div className="space-y-1.5">
-                      {(hasCustomerName || hasPhone) && (
-                        <p><span className="font-bold text-[#92400e]">Khách VIP:</span> <span className="font-bold">{order.customerName?.trim()}</span>{hasPhone ? ` (${order.phone.trim()})` : ''}</p>
-                      )}
-                      {hasAddress && <p><span className="font-bold text-[#92400e]">Địa chỉ:</span> {order.address.trim()}</p>}
-                      {hasProductName && <p><span className="font-bold text-[#92400e]">Thiết bị:</span> <span className="font-extrabold">{order.productName.trim()}</span></p>}
-                      {showWarrantyLine && (
-                        <p className="inline-block px-2.5 py-1 rounded-lg bg-[#b45309] text-[#ffffff] text-[12.5px] font-extrabold">
-                          Bảo hành chính hãng: {order.warranty?.trim()}
-                        </p>
-                      )}
-                    </div>
-                    {order.productImage && printOptions.includeImage && (
-                      <img src={order.productImage} alt={order.productName} className="w-[78px] h-[108px] rounded-xl object-cover border-2 border-[#f59e0b]" referrerPolicy="no-referrer" />
-                    )}
-                  </div>
-
-                  {hasAnyVisiblePrice && (
-                    <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl p-3.5 space-y-2 text-[14px] tabular-nums">
-                      {showPriceShipping && (
-                        <div className="flex flex-wrap justify-between gap-2">
-                          <span className="font-semibold text-[#92400e]">Phí vận chuyển</span>
-                          {renderShippingDetailLine()}
-                        </div>
-                      )}
-                      {showPriceTotal && (
-                        <div className="flex justify-between font-extrabold text-[15px]">
-                          <span>Giá máy / Tổng tiền</span>
-                          <span className="text-[#92400e] whitespace-nowrap">{formatVND(order.totalPrice)}</span>
-                        </div>
-                      )}
-                      {showDepositLine && (
-                        <div className="flex flex-wrap justify-between gap-1.5 pt-1 border-t border-[#fde68a]">
-                          <span className="font-semibold text-[#92400e]">Tiền cọc</span>
-                          {renderPaymentDetailLine(order.paymentDeposit, effectiveDepositAmt, depositMethodLabel)}
-                        </div>
-                      )}
-                      {showRemainingLine && (
-                        <div className="flex flex-wrap justify-between gap-1.5 pt-1 border-t border-[#fde68a] font-extrabold">
-                          <span>Còn lại thanh toán</span>
-                          {renderPaymentDetailLine(order.paymentRemaining, effectiveRemainingAmt, remainingMethodLabel)}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="pt-1 flex flex-col items-end text-right">
-                    <p className="text-[13.5px] font-bold text-[#78350f]">Đại diện bảo hành &amp; Xác nhận</p>
-                    {renderSignatureGraphic()}
-                    <p className="text-[15px] font-extrabold text-[#92400e]">{ownerNameDisplay}</p>
-                  </div>
-                  {renderFragileNoticeBlock(false)}
-                </div>
-              );
-            }
-
-            /* TEMPLATE 8: COD SHIPPING LABEL */
-            if (activeTemplateId === 'cod_shipping') {
-              return (
-                <div className="border-2 border-dashed border-[#ea580c] rounded-xl p-4 sm:p-5 space-y-3.5 text-[#0f172a]">
-                  {showSalesHeader && (
-                    <div className="flex items-center justify-between gap-3 pb-2.5 border-b-2 border-[#ea580c]">
-                      <div>
-                        <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#ea580c]">{shopNameDisplay}</p>
-                        <h1 className="text-[20px] sm:text-[23px] font-black uppercase text-[#9a3412]">
-                          PHIẾU GIAO HÀNG &amp; COD
-                        </h1>
-                      </div>
-                      {hasOrderCode && (
-                        <div className="px-3 py-1.5 rounded-lg bg-[#fff7ed] border border-[#fdba74] text-right">
-                          <p className="text-[10px] font-bold uppercase text-[#c2410c]">MÃ VẬN ĐƠN</p>
-                          <p className="text-[15px] font-black text-[#9a3412]">{displayOrderCode}</p>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[13.5px]">
-                    <div className="rounded-lg bg-[#fff7ed] border border-[#fed7aa] p-3 space-y-1">
-                      <p className="text-[11px] font-extrabold uppercase text-[#c2410c]">NGƯỜI GỬI</p>
-                      <p className="font-bold">{shopNameDisplay}</p>
-                      {shopPhoneDisplay && <p>ĐT: {shopPhoneDisplay}</p>}
-                      {shopAddressDisplay && <p className="text-[12px] text-[#475569]">{shopAddressDisplay}</p>}
-                    </div>
-                    <div className="rounded-lg bg-[#f8fafc] border-2 border-[#0f172a] p-3 space-y-1">
-                      <p className="text-[11px] font-extrabold uppercase text-[#0f172a]">NGƯỜI NHẬN</p>
-                      <p className="font-extrabold text-[15px]">{order.customerName?.trim()}</p>
-                      {hasPhone && <p className="font-extrabold text-[#ea580c]">SĐT: {order.phone.trim()}</p>}
-                      {hasAddress && <p className="font-medium">{order.address.trim()}</p>}
-                    </div>
-                  </div>
-
-                  <div className="rounded-lg border border-[#cbd5e1] p-3 flex items-center justify-between gap-3">
-                    <div className="space-y-1 text-[13.5px]">
-                      {hasProductName && <p><span className="font-bold">Hàng hóa:</span> {order.productName.trim()}</p>}
-                      {displayDeliveryDate && <p><span className="font-bold">Ngày giao:</span> {displayDeliveryDate}</p>}
-                      {showWarrantyLine && <p><span className="font-bold">Bảo hành:</span> {order.warranty?.trim()}</p>}
-                    </div>
-                    {order.productImage && printOptions.includeImage && (
-                      <img src={order.productImage} alt={order.productName} className="w-[68px] h-[92px] rounded-lg object-cover border border-[#cbd5e1] shrink-0" referrerPolicy="no-referrer" />
-                    )}
-                  </div>
-
-                  {hasAnyVisiblePrice && (
-                    <div className="rounded-xl bg-[#fff7ed] border-2 border-[#ea580c] p-3.5 space-y-1.5 text-[14px] tabular-nums">
-                      {showPriceShipping && (
-                        <div className="flex flex-wrap justify-between gap-2">
-                          <span className="font-bold text-[#9a3412]">Phí vận chuyển:</span>
-                          {renderShippingDetailLine()}
-                        </div>
-                      )}
-                      {showPriceTotal && (
-                        <div className="flex justify-between">
-                          <span className="font-bold">Giá trị đơn:</span>
-                          <span className="font-bold whitespace-nowrap">{formatVND(order.totalPrice)}</span>
-                        </div>
-                      )}
-                      {showDepositLine && (
-                        <div className="flex flex-wrap justify-between gap-1.5">
-                          <span className="font-bold">Đã cọc trước:</span>
-                          {renderPaymentDetailLine(order.paymentDeposit, effectiveDepositAmt, depositMethodLabel)}
-                        </div>
-                      )}
-                      {showRemainingLine && (
-                        <div className="flex flex-wrap justify-between gap-1.5 pt-2 border-t border-[#fdba74] text-[17px] font-black text-[#c2410c]">
-                          <span>TIỀN THU HỘ (COD):</span>
-                          {renderPaymentDetailLine(order.paymentRemaining, effectiveRemainingAmt, remainingMethodLabel)}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                  {renderFragileNoticeBlock(false)}
-                </div>
-              );
-            }
-
-            /* TEMPLATE 9: COMPACT K58 MINI BILL */
-            if (activeTemplateId === 'compact_k58') {
-              return (
-                <div className="space-y-2 text-[12px] text-[#000000] font-mono">
-                  {showSalesHeader && (
-                    <div className="text-center border-b border-dashed border-[#475569] pb-2 space-y-0.5">
-                      <p className="text-[14px] font-black uppercase">{shopNameDisplay}</p>
-                      <p className="text-[11px] font-bold">PHIẾU TÍNH TIỀN</p>
-                      {shopPhoneDisplay && <p className="text-[10px]">ĐT: {shopPhoneDisplay}</p>}
-                    </div>
-                  )}
-                  <div className="space-y-0.5 border-b border-dashed border-[#475569] pb-2">
-                    {hasOrderCode && <p><span className="font-bold">Đơn:</span> {displayOrderCode}</p>}
-                    {displayDeliveryDate && <p><span className="font-bold">Giao:</span> {displayDeliveryDate}</p>}
-                    {hasCustomerName && <p><span className="font-bold">KH:</span> {order.customerName?.trim()}</p>}
-                    {hasPhone && <p><span className="font-bold">SĐT:</span> {order.phone.trim()}</p>}
-                    {hasProductName && <p><span className="font-bold">SP:</span> {order.productName.trim()}</p>}
-                    {showWarrantyLine && <p><span className="font-bold">BH:</span> {order.warranty?.trim()}</p>}
+                  <div className="space-y-0.5 pb-2 border-b border-dashed border-[#64748b]">
+                    {hasOrderCode && <p className="font-extrabold">Mã: {displayOrderCode}</p>}
+                    {hasCustomerName && <p>Khách: {order.customerName}</p>}
+                    {hasPhone && <p>SĐT: {order.phone}</p>}
+                    {hasProductName && <p className="font-bold">Máy: {order.productName}</p>}
+                    {showWarrantyLine && <p>BH: {order.warranty}</p>}
                   </div>
                   {hasAnyVisiblePrice && (
-                    <div className="space-y-1 border-b border-dashed border-[#475569] pb-2 tabular-nums">
-                      {showPriceShipping && (
-                        <div className="flex justify-between gap-1">
-                          <span>Ship ({shippingPayerLabel}):</span>
-                          <span className="font-bold whitespace-nowrap">{formatVND(order.shippingFee)}</span>
-                        </div>
-                      )}
-                      {showPriceTotal && (
-                        <div className="flex justify-between gap-1 font-extrabold">
-                          <span>Tổng:</span>
-                          <span className="whitespace-nowrap">{formatVND(order.totalPrice)}</span>
-                        </div>
-                      )}
-                      {showDepositLine && (
-                        <div className="flex justify-between gap-1">
-                          <span>Cọc:</span>
-                          <span className="whitespace-nowrap">{formatVND(effectiveDepositAmt)}</span>
-                        </div>
-                      )}
-                      {showRemainingLine && (
-                        <div className="flex justify-between gap-1 text-[13px] font-black">
-                          <span>Còn lại:</span>
-                          <span className="whitespace-nowrap">{formatVND(effectiveRemainingAmt)}</span>
-                        </div>
-                      )}
+                    <div className="space-y-1 pb-2 border-b border-dashed border-[#64748b] tabular-nums">
+                      {showPriceTotal && <p className="font-extrabold">Tổng: {formatVND(order.totalPrice)}</p>}
+                      {showDepositLine && <p>Cọc: {formatVND(effectiveDepositAmt)}</p>}
+                      {showRemainingLine && <p className="font-black">Còn lại: {formatVND(effectiveRemainingAmt)}</p>}
                     </div>
                   )}
                   <div className="text-center pt-1">
-                    <p className="font-bold">{ownerNameDisplay}</p>
-                    <p className="text-[10px] text-[#475569]">Cảm ơn quý khách!</p>
+                    <p className="font-bold text-[11px]">{ownerNameDisplay}</p>
+                    <p className="text-[10px]">Cảm ơn quý khách!</p>
                   </div>
                   {renderFragileNoticeBlock(true)}
                 </div>
               );
             }
 
-            /* TEMPLATE 10: MODERN QR PAYMENT */
-            if (activeTemplateId === 'modern_qr') {
-              const qrBankName = order.paymentRemaining?.bankName || order.paymentDeposit?.bankName || order.bankName || 'Ngân hàng VĨ LƯƠNG';
-              const qrAccount = order.paymentRemaining?.accountNumber || order.paymentDeposit?.accountNumber || order.bankAccountNumber || '168889999';
-              const qrOwner = order.paymentRemaining?.accountName || order.paymentDeposit?.accountName || order.bankAccountOwner || 'TRAN VI LUONG';
+            if (activeTemplateId === 'shipping_cod_label') {
               return (
-                <div className="space-y-4 text-[#0f172a]">
-                  {showSalesHeader && (
-                    <div className="rounded-xl bg-[#0284c7] text-[#ffffff] p-4 flex items-center justify-between gap-3">
+                <div className="border-4 border-dashed border-[#111827] p-4 space-y-3 text-[#000000]">
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b-2 border-[#111827]">
+                    <div>
+                      <p className="text-[11px] font-black uppercase tracking-wider text-[#b45309]">
+                        {shopNameDisplay} {shopPhoneDisplay ? `· ${shopPhoneDisplay}` : ''}
+                      </p>
+                      <h1 className="text-[18px] font-black uppercase">TEM GIAO HÀNG / THU HỘ</h1>
+                    </div>
+                    {hasOrderCode && (
+                      <span className="px-2.5 py-1 rounded bg-[#111827] text-[#ffffff] font-mono text-xs font-black">
+                        {displayOrderCode}
+                      </span>
+                    )}
+                  </div>
+                  <div className="bg-[#fffbeb] border-2 border-[#f59e0b] rounded-xl p-3 space-y-1">
+                    <p className="text-[11px] font-black uppercase text-[#92400e]">NGƯỜI NHẬN HÀNG</p>
+                    <p className="text-[17px] font-black">{order.customerName} {hasPhone ? `· ${order.phone}` : ''}</p>
+                    {hasAddress && <p className="text-[13px] font-bold">{order.address}</p>}
+                  </div>
+                  {hasProductName && (
+                    <div className="border border-[#cbd5e1] rounded-xl p-3 flex items-center gap-3">
+                      {order.productImage && printOptions.includeImage && (
+                        <img
+                          src={order.productImage}
+                          alt={order.productName}
+                          className="w-16 h-20 rounded-lg object-cover border border-[#cbd5e1] shrink-0"
+                          referrerPolicy="no-referrer"
+                        />
+                      )}
                       <div>
-                        <p className="text-[11px] font-bold uppercase tracking-widest text-[#e0f2fe]">{shopNameDisplay}</p>
-                        <h1 className="text-[20px] sm:text-[23px] font-black uppercase">
-                          PHIẾU THANH TOÁN &amp; QR
+                        <p className="text-[11px] font-bold text-[#64748b] uppercase">NỘI DUNG HÀNG</p>
+                        <p className="text-[14px] font-black">{order.productName}</p>
+                        {showWarrantyLine && <p className="text-[12px]">BH: {order.warranty}</p>}
+                      </div>
+                    </div>
+                  )}
+                  {showRemainingLine && (
+                    <div className="rounded-xl bg-[#fef2f2] border-2 border-[#dc2626] p-3 text-center">
+                      <p className="text-[11px] font-black uppercase text-[#991b1b]">
+                        TIỀN THU HỘ ({remainingMethodLabel})
+                      </p>
+                      <p className="text-[24px] font-black text-[#dc2626] tabular-nums">
+                        {formatVND(effectiveRemainingAmt)}
+                      </p>
+                    </div>
+                  )}
+                  {renderFragileNoticeBlock(true)}
+                </div>
+              );
+            }
+
+            if (activeTemplateId === 'two_copy_carbon') {
+              const renderCopyBlock = (copyTitle: string, tintHex: string) => (
+                <div className="border-2 rounded-xl p-3.5 space-y-2" style={{ borderColor: tintHex }}>
+                  <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[#cbd5e1]">
+                    <div>
+                      <p className="text-[11px] font-black uppercase" style={{ color: tintHex }}>
+                        {copyTitle}
+                      </p>
+                      <p className="text-[15px] font-extrabold">{shopNameDisplay}</p>
+                    </div>
+                    <div className="text-right text-[12px]">
+                      {hasOrderCode && <p className="font-extrabold">{displayOrderCode}</p>}
+                      {displayDeliveryDate && <p>{displayDeliveryDate}</p>}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[12.5px]">
+                    <p><span className="font-bold">Khách:</span> {order.customerName} {hasPhone ? `(${order.phone})` : ''}</p>
+                    <p><span className="font-bold">Máy:</span> {order.productName}</p>
+                    {hasAddress && <p className="sm:col-span-2"><span className="font-bold">Địa chỉ:</span> {order.address}</p>}
+                  </div>
+                  {hasAnyVisiblePrice && (
+                    <div className="flex flex-wrap gap-4 pt-1 border-t border-[#e2e8f0] text-[12.5px] font-bold tabular-nums">
+                      {showPriceTotal && <span>Tổng: {formatVND(order.totalPrice)}</span>}
+                      {showDepositLine && <span>Đã cọc: {formatVND(effectiveDepositAmt)}</span>}
+                      {showRemainingLine && <span style={{ color: tintHex }}>Còn lại: {formatVND(effectiveRemainingAmt)}</span>}
+                    </div>
+                  )}
+                </div>
+              );
+              return (
+                <div className="space-y-3 text-[#0f172a]">
+                  {renderCopyBlock('LIÊN 1 · GIAO KHÁCH HÀNG (CUSTOMER COPY)', '#7c2d12')}
+                  <div className="border-t-2 border-dashed border-[#94a3b8] text-center text-[10px] font-bold text-[#64748b] py-0.5">
+                    ✂ Cắt theo đường nét đứt ✂
+                  </div>
+                  {renderCopyBlock('LIÊN 2 · CỬA HÀNG LƯU (MERCHANT ARCHIVE)', '#1e3a8a')}
+                  {renderFragileNoticeBlock(true)}
+                </div>
+              );
+            }
+
+            if (activeTemplateId === 'bilingual_en_vi') {
+              return (
+                <div className="border border-[#0f766e] rounded-xl p-5 space-y-4 text-[#0f172a]">
+                  {showSalesHeader && (
+                    <div className="flex items-center justify-between gap-3 pb-3 border-b-2 border-[#0f766e]">
+                      <div>
+                        <p className="text-[11px] font-extrabold uppercase tracking-widest text-[#0f766e]">
+                          {shopNameDisplay}
+                        </p>
+                        <h1 className="text-[20px] font-extrabold uppercase">
+                          HÓA ĐƠN BÁN HÀNG / SALES INVOICE
                         </h1>
                         {(hasOrderCode || displayDeliveryDate) && (
-                          <p className="text-[12px] text-[#e0f2fe]">
-                            {hasOrderCode ? displayOrderCode : ''}{hasOrderCode && displayDeliveryDate ? ' • ' : ''}{displayDeliveryDate}
+                          <p className="text-[12px] text-[#475569]">
+                            Invoice No: {displayOrderCode} • Delivery Date: {displayDeliveryDate || 'Today'}
                           </p>
                         )}
                       </div>
                       {renderShopLogo('w-14 h-14')}
                     </div>
                   )}
-
-                  <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-3 items-center bg-[#f0f9ff] border border-[#bae6fd] rounded-xl p-3.5 text-[14px]">
-                    <div className="space-y-1">
-                      {(hasCustomerName || hasPhone) && (
-                        <p><span className="font-bold text-[#0369a1]">Khách hàng:</span> <span className="font-bold">{order.customerName?.trim()}</span>{hasPhone ? ` (${order.phone.trim()})` : ''}</p>
-                      )}
-                      {hasAddress && <p><span className="font-bold text-[#0369a1]">Địa chỉ:</span> {order.address.trim()}</p>}
-                      {hasProductName && <p><span className="font-bold text-[#0369a1]">Máy:</span> <span className="font-bold">{order.productName.trim()}</span></p>}
-                      {showWarrantyLine && <p><span className="font-bold text-[#0369a1]">Bảo hành:</span> {order.warranty?.trim()}</p>}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-[#f0fdfa] rounded-xl p-3 text-[13px]">
+                    <div>
+                      <p className="text-[11px] font-bold uppercase text-[#0f766e]">Customer / Khách hàng</p>
+                      <p className="font-bold">{order.customerName} {hasPhone ? `· ${order.phone}` : ''}</p>
+                      {hasAddress && <p className="text-[#334155]">{order.address}</p>}
                     </div>
-                    {order.productImage && printOptions.includeImage && (
-                      <img src={order.productImage} alt={order.productName} className="w-[76px] h-[104px] rounded-xl object-cover border border-[#7dd3fc]" referrerPolicy="no-referrer" />
-                    )}
+                    <div>
+                      <p className="text-[11px] font-bold uppercase text-[#0f766e]">Product & Warranty / Thiết bị</p>
+                      <p className="font-bold">{order.productName}</p>
+                      {showWarrantyLine && <p>Warranty / Bảo hành: {order.warranty}</p>}
+                    </div>
                   </div>
-
                   {hasAnyVisiblePrice && (
-                    <div className="border border-[#cbd5e1] rounded-xl p-3.5 space-y-2 text-[14px] tabular-nums">
+                    <div className="border border-[#cbd5e1] rounded-xl overflow-hidden text-[13.5px] tabular-nums">
                       {showPriceShipping && (
-                        <div className="flex flex-wrap justify-between gap-2">
-                          <span className="font-semibold text-[#475569]">Phí vận chuyển:</span>
-                          {renderShippingDetailLine()}
+                        <div className="flex justify-between px-3 py-2 border-b border-[#e2e8f0]">
+                          <span>Shipping Fee / Phí vận chuyển</span>
+                          <span className="font-bold">{formatVND(order.shippingFee)}</span>
                         </div>
                       )}
                       {showPriceTotal && (
-                        <div className="flex justify-between font-extrabold">
-                          <span>Giá máy / Tổng tiền:</span>
-                          <span className="text-[#0284c7] whitespace-nowrap">{formatVND(order.totalPrice)}</span>
+                        <div className="flex justify-between px-3 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] font-extrabold">
+                          <span>Total Amount / Tổng tiền</span>
+                          <span className="text-[#0f766e]">{formatVND(order.totalPrice)}</span>
                         </div>
                       )}
                       {showDepositLine && (
-                        <div className="flex flex-wrap justify-between gap-1.5 pt-1 border-t border-[#e2e8f0]">
-                          <span className="font-semibold text-[#475569]">Tiền cọc:</span>
-                          {renderPaymentDetailLine(order.paymentDeposit, effectiveDepositAmt, depositMethodLabel)}
+                        <div className="flex justify-between px-3 py-2 border-b border-[#e2e8f0]">
+                          <span>Deposit Paid / Tiền cọc ({depositMethodLabel})</span>
+                          <span className="font-bold">{formatVND(effectiveDepositAmt)}</span>
                         </div>
                       )}
                       {showRemainingLine && (
-                        <div className="flex flex-wrap justify-between gap-1.5 pt-1 border-t border-[#e2e8f0] font-extrabold text-[15px]">
-                          <span>Thanh toán còn lại:</span>
-                          {renderPaymentDetailLine(order.paymentRemaining, effectiveRemainingAmt, remainingMethodLabel)}
+                        <div className="flex justify-between px-3 py-2 bg-[#ecfeff] font-extrabold">
+                          <span>Balance Due / Thanh toán còn lại ({remainingMethodLabel})</span>
+                          <span>{formatVND(effectiveRemainingAmt)}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <div className="flex justify-between items-end pt-2">
+                    <div className="text-[12px] text-[#475569]">
+                      <p className="font-bold text-[#0f172a]">Thank you for your business!</p>
+                      <p>Cảm ơn quý khách đã tin tưởng!</p>
+                    </div>
+                    <div className="text-right">
+                      <p className="text-[12px] font-bold">Authorized Signature / Người lập phiếu</p>
+                      {renderSignatureGraphic()}
+                      <p className="text-[14px] font-extrabold">{ownerNameDisplay}</p>
+                    </div>
+                  </div>
+                  {renderFragileNoticeBlock(false)}
+                </div>
+              );
+            }
+
+            if (activeTemplateId === 'qr_banking_focus') {
+              const transferBank = order.paymentRemaining?.bankName || order.paymentDeposit?.bankName || order.bankName || 'Ngân hàng';
+              const transferStk = order.paymentRemaining?.accountNumber || order.paymentDeposit?.accountNumber || order.bankAccountNumber || 'Liên hệ shop';
+              const transferOwner = order.paymentRemaining?.accountName || order.paymentDeposit?.accountName || order.bankAccountOwner || ownerNameDisplay.toUpperCase();
+              return (
+                <div className="border-2 border-[#0284c7] rounded-2xl p-4 space-y-3.5 text-[#0f172a]">
+                  {showSalesHeader && (
+                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#bae6fd]">
+                      <div>
+                        <p className="text-[11px] font-extrabold uppercase text-[#0284c7]">{shopNameDisplay}</p>
+                        <h1 className="text-[19px] font-black uppercase">PHIẾU THANH TOÁN CHUYỂN KHOẢN</h1>
+                      </div>
+                      {renderShopLogo('w-12 h-12')}
+                    </div>
+                  )}
+                  <div className="text-[13.5px] space-y-1">
+                    {hasOrderCode && <p><strong>Mã đơn:</strong> {displayOrderCode} {displayDeliveryDate ? `· Giao ${displayDeliveryDate}` : ''}</p>}
+                    <p><strong>Khách hàng:</strong> {order.customerName} {hasPhone ? `(${order.phone})` : ''}</p>
+                    <p><strong>Sản phẩm:</strong> {order.productName}</p>
+                  </div>
+                  <div className="rounded-xl bg-[#e0f2fe] border-2 border-[#0284c7] p-3.5 space-y-1">
+                    <p className="text-[11px] font-black uppercase tracking-wider text-[#0369a1]">
+                      THÔNG TIN TÀI KHOẢN NHẬN CHUYỂN KHOẢN
+                    </p>
+                    <p className="text-[15px] font-extrabold text-[#0c4a6e]">{transferBank}</p>
+                    <p className="text-[20px] font-mono font-black tracking-wide text-[#0f172a]">{transferStk}</p>
+                    <p className="text-[13px] font-extrabold uppercase">Chủ TK: {transferOwner}</p>
+                    {showRemainingLine && (
+                      <p className="text-[16px] font-black text-[#dc2626] pt-1">
+                        Số tiền cần thanh toán: {formatVND(effectiveRemainingAmt)}
+                      </p>
+                    )}
+                  </div>
+                  {hasAnyVisiblePrice && (
+                    <div className="text-[13px] space-y-1 tabular-nums">
+                      {showPriceTotal && <p>Tổng đơn: <strong>{formatVND(order.totalPrice)}</strong></p>}
+                      {showDepositLine && <p>Đã cọc: <strong>{formatVND(effectiveDepositAmt)}</strong></p>}
+                    </div>
+                  )}
+                  <div className="flex flex-col items-end">
+                    {renderSignatureGraphic()}
+                    <p className="text-[14px] font-extrabold">{ownerNameDisplay}</p>
+                  </div>
+                  {renderFragileNoticeBlock(true)}
+                </div>
+              );
+            }
+
+            if (
+              activeTemplateId === 'corporate_vat' ||
+              activeTemplateId === 'a5_compact' ||
+              activeTemplateId === 'deposit_receipt' ||
+              activeTemplateId === 'installment_ledger' ||
+              activeTemplateId === 'tech_service_ticket' ||
+              activeTemplateId === 'showroom_luxury' ||
+              activeTemplateId === 'modern_gradient' ||
+              activeTemplateId === 'factory_wholesale' ||
+              activeTemplateId === 'dark_monochrome' ||
+              activeTemplateId === 'gift_vip_care'
+            ) {
+              const tplMeta = INVOICE_TEMPLATES.find((t) => t.id === activeTemplateId) || INVOICE_TEMPLATES[0];
+              const isMono = activeTemplateId === 'dark_monochrome';
+              const isLuxury = activeTemplateId === 'showroom_luxury';
+              const accent = isMono ? '#111827' : tplMeta.accentHex;
+              return (
+                <div
+                  className={`rounded-xl p-4 sm:p-5 space-y-4 ${isMono ? 'border-4 border-[#111827]' : isLuxury ? 'border-4 border-double border-[#b45309]' : 'border-2'}`}
+                  style={{ borderColor: isMono ? '#111827' : isLuxury ? '#b45309' : accent }}
+                >
+                  {showSalesHeader && (
+                    <div
+                      className="rounded-xl p-3.5 text-[#ffffff] flex items-center justify-between gap-3"
+                      style={{
+                        background:
+                          activeTemplateId === 'modern_gradient'
+                            ? 'linear-gradient(135deg,#2563eb,#7c3aed)'
+                            : activeTemplateId === 'showroom_luxury'
+                              ? 'linear-gradient(135deg,#1e293b,#78350f)'
+                              : accent,
+                      }}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-extrabold uppercase tracking-wider opacity-90">
+                          {shopNameDisplay} {shopPhoneDisplay ? `· ĐT ${shopPhoneDisplay}` : ''}
+                        </p>
+                        <h1 className="text-[18px] sm:text-[21px] font-black uppercase leading-tight">
+                          {tplMeta.headingText}
+                        </h1>
+                        {(hasOrderCode || displayDeliveryDate) && (
+                          <p className="text-[11.5px] opacity-90 mt-0.5">
+                            {hasOrderCode ? `Mã: ${displayOrderCode}` : ''}
+                            {hasOrderCode && displayDeliveryDate ? ' • ' : ''}
+                            {displayDeliveryDate ? `Giao: ${displayDeliveryDate}` : ''}
+                          </p>
+                        )}
+                      </div>
+                      {renderShopLogo('w-13 h-13')}
+                    </div>
+                  )}
+
+                  {activeTemplateId === 'gift_vip_care' && (
+                    <div className="rounded-xl bg-[#fff1f2] border border-[#fecdd3] px-3 py-2 text-[12.5px] font-bold text-[#9f1239]">
+                      Trân trọng cảm ơn Quý khách hàng thân thiết đã đồng hành cùng {shopNameDisplay}. Hỗ trợ kỹ thuật ưu tiên 24/7!
+                    </div>
+                  )}
+
+                  {hasCustomerInfoGrid && (
+                    <div className="rounded-xl bg-[#f8fafc] border border-[#cbd5e1] p-3.5 flex items-start justify-between gap-3 text-[13.5px]">
+                      <div className="space-y-1">
+                        {(hasCustomerName || hasPhone) && (
+                          <p>
+                            <span className="font-bold">Khách hàng:</span> {order.customerName?.trim()}
+                            {hasPhone ? ` (${order.phone.trim()})` : ''}
+                          </p>
+                        )}
+                        {hasAddress && (
+                          <p>
+                            <span className="font-bold">Địa chỉ:</span> {order.address.trim()}
+                          </p>
+                        )}
+                        {hasProductName && (
+                          <p className="font-extrabold">
+                            <span className="font-bold">Sản phẩm / Máy:</span> {order.productName.trim()}
+                          </p>
+                        )}
+                        {showWarrantyLine && (
+                          <p>
+                            <span className="font-bold">Bảo hành:</span> {order.warranty?.trim()}
+                          </p>
+                        )}
+                      </div>
+                      {order.productImage && printOptions.includeImage && (
+                        <img
+                          src={order.productImage}
+                          alt={order.productName}
+                          className="w-[74px] h-[98px] rounded-lg object-cover border border-[#cbd5e1] shrink-0"
+                          referrerPolicy="no-referrer"
+                        />
+                      )}
+                    </div>
+                  )}
+
+                  {hasAnyVisiblePrice && (
+                    <div className="rounded-xl border border-[#cbd5e1] overflow-hidden text-[14px] tabular-nums">
+                      {showPriceShipping && (
+                        <div className="flex justify-between px-3 py-2 border-b border-[#e2e8f0]">
+                          <span className="font-semibold text-[#475569]">Phí vận chuyển</span>
+                          <span className="font-bold">{formatVND(order.shippingFee)}</span>
+                        </div>
+                      )}
+                      {showPriceTotal && (
+                        <div className="flex justify-between px-3 py-2 border-b border-[#e2e8f0] bg-[#f8fafc] font-extrabold">
+                          <span>Giá máy / Tổng giá trị</span>
+                          <span style={{ color: accent }}>{formatVND(order.totalPrice)}</span>
+                        </div>
+                      )}
+                      {showDepositLine && (
+                        <div className="flex flex-wrap justify-between gap-2 px-3 py-2 border-b border-[#e2e8f0]">
+                          <span className="font-semibold text-[#475569]">Đã đặt cọc / Thanh toán</span>
+                          {renderPaymentDetailLine(
+                            order.paymentDeposit,
+                            effectiveDepositAmt,
+                            depositMethodLabel
+                          )}
+                        </div>
+                      )}
+                      {showRemainingLine && (
+                        <div className="flex flex-wrap justify-between gap-2 px-3 py-2.5 bg-[#f1f5f9] font-black text-[15px]">
+                          <span>
+                            {activeTemplateId === 'installment_ledger'
+                              ? 'Dư nợ còn lại cần thu'
+                              : 'Thanh toán còn lại'}
+                          </span>
+                          <span style={{ color: accent }}>
+                            {renderPaymentDetailLine(
+                              order.paymentRemaining,
+                              effectiveRemainingAmt,
+                              remainingMethodLabel
+                            )}
+                          </span>
                         </div>
                       )}
                     </div>
                   )}
 
-                  <div className="grid grid-cols-[auto_1fr_auto] items-center gap-3 rounded-xl border border-[#7dd3fc] bg-[#f8fafc] p-3">
-                    <svg width="68" height="68" viewBox="0 0 28 28" className="rounded bg-white p-1 border border-[#cbd5e1] shrink-0">
-                      <rect x="2" y="2" width="8" height="8" fill="#0f172a" />
-                      <rect x="4" y="4" width="4" height="4" fill="#ffffff" />
-                      <rect x="5" y="5" width="2" height="2" fill="#0284c7" />
-                      <rect x="18" y="2" width="8" height="8" fill="#0f172a" />
-                      <rect x="20" y="4" width="4" height="4" fill="#ffffff" />
-                      <rect x="21" y="5" width="2" height="2" fill="#0284c7" />
-                      <rect x="2" y="18" width="8" height="8" fill="#0f172a" />
-                      <rect x="4" y="20" width="4" height="4" fill="#ffffff" />
-                      <rect x="5" y="21" width="2" height="2" fill="#0284c7" />
-                      <rect x="12" y="4" width="2" height="2" fill="#0f172a" />
-                      <rect x="12" y="10" width="4" height="4" fill="#0f172a" />
-                      <rect x="18" y="14" width="4" height="4" fill="#0f172a" />
-                      <rect x="14" y="18" width="4" height="4" fill="#0284c7" />
-                      <rect x="22" y="22" width="4" height="4" fill="#0f172a" />
-                    </svg>
-                    <div className="min-w-0 text-[12px] space-y-0.5">
-                      <p className="font-extrabold text-[#0369a1]">THÔNG TIN CHUYỂN KHOẢN</p>
-                      <p className="font-bold truncate">{qrBankName} · {qrAccount}</p>
-                      <p className="text-[#475569] truncate">Chủ TK: {qrOwner}</p>
+                  {activeTemplateId === 'tech_service_ticket' && (
+                    <div className="rounded-xl bg-[#eef2ff] border border-[#c7d2fe] p-3 text-[12px] text-[#312e81]">
+                      <p className="font-extrabold">Biên bản kiểm tra kỹ thuật:</p>
+                      <p>Máy đã được kỹ thuật viên căn chỉnh mô tơ, test thử tải và bàn giao đầy đủ phụ kiện đi kèm.</p>
                     </div>
-                    <div className="text-right shrink-0">
-                      <p className="text-[11px] font-bold text-[#475569]">Xác nhận</p>
-                      <p className="text-[13px] font-extrabold">{ownerNameDisplay}</p>
+                  )}
+
+                  <div className="pt-2 flex justify-between items-end">
+                    <div className="text-[12px] text-[#475569]">
+                      {shopAddressDisplay && <p>{shopAddressDisplay}</p>}
+                      <p className="italic">{tplMeta.name}</p>
+                    </div>
+                    <div className="text-right">
+                      <p className="text-[13px] font-bold">Người lập phiếu / Xác nhận</p>
+                      {renderSignatureGraphic()}
+                      <p className="text-[14.5px] font-extrabold" style={{ color: accent }}>
+                        {ownerNameDisplay}
+                      </p>
                     </div>
                   </div>
-                  {renderFragileNoticeBlock(false)}
+                  {renderFragileNoticeBlock(activeTemplateId === 'a5_compact' || activeTemplateId === 'deposit_receipt')}
                 </div>
               );
             }
@@ -1992,16 +1998,16 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                 {hasAnyVisiblePrice && (
                   <div className="space-y-2 text-[15px] leading-snug text-[#000000] tabular-nums">
                     {showPriceShipping && (
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <p>
                         <span className="font-bold">Phí vận chuyển:</span>{' '}
-                        {renderShippingDetailLine()}
-                      </div>
+                        {formatVND(order.shippingFee)}
+                      </p>
                     )}
 
                     {showPriceTotal && (
                       <p>
                         <span className="font-bold">Giá máy / Tổng tiền:</span>{' '}
-                        <span className="whitespace-nowrap">{formatVND(order.totalPrice)}</span>
+                        {formatVND(order.totalPrice)}
                       </p>
                     )}
 
@@ -2073,18 +2079,31 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
         </div>
       )}
 
-      {/* 3-Step Liquid Glass Bluetooth Printer Modal */}
+      {/* 3-Step Liquid Glass Bluetooth & Wi-Fi Printer Modal */}
       <BluetoothPrintModal
         isOpen={printModalOpen}
         order={order}
         ownerName={settings.ownerName || 'Trần Vĩ Lương'}
+        defaultWifiPrinter={settings.defaultWifiPrinter || null}
         printOptions={printOptions}
         speakPrompts={speakButtonPrompts}
         onChangePrintOptions={handleChangePrintOptions}
         onSavePdf={handleSavePdf}
         onSaveJpg={handleSaveJpg}
+        onOpenFilePrint={() => {
+          setPrintModalOpen(false);
+          setFilePrintOpen(true);
+        }}
         onClose={() => setPrintModalOpen(false)}
         onSpeakAction={onSpeakUrgent || onSpeakAction}
+      />
+
+      {/* File Print Modal (.pdf, .jpg, .png, .txt) */}
+      <FilePrintModal
+        isOpen={filePrintOpen}
+        onClose={() => setFilePrintOpen(false)}
+        defaultWifiPrinter={settings.defaultWifiPrinter || null}
+        onSpeakAction={onSpeakAction}
       />
     </div>
   );

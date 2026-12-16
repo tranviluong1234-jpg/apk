@@ -209,7 +209,7 @@ public class FloatingBubbleService extends Service {
         } catch (Exception e) {
             Log.w(TAG, "Unable to start FloatingBubbleService from background: " + e.getMessage());
             postWakeTapNotification(context, cleanRem, "Chạm để nói lệnh với Trợ lý Vĩ Lương");
-            AiForegroundService.setWakeListenerPaused(false);
+            AiForegroundService.syncWakePauseFromSavedState();
         }
         return sessionId;
     }
@@ -304,7 +304,7 @@ public class FloatingBubbleService extends Service {
         currentState = BubbleState.IDLE;
         currentCaption = "";
         overlayAttached = false;
-        AiForegroundService.setWakeListenerPaused(false);
+        AiForegroundService.syncWakePauseFromSavedState();
         if (context != null) {
             try {
                 context.getApplicationContext().stopService(new Intent(context.getApplicationContext(), FloatingBubbleService.class));
@@ -391,7 +391,7 @@ public class FloatingBubbleService extends Service {
         currentCaption = "";
         overlayAttached = false;
         activeService = null;
-        AiForegroundService.setWakeListenerPaused(false);
+        AiForegroundService.syncWakePauseFromSavedState();
         super.onDestroy();
     }
 
@@ -493,119 +493,91 @@ public class FloatingBubbleService extends Service {
             return;
         }
 
-        Runnable openCommandRecognizer = () -> {
-            if (currentSessionId != sessionId) return;
-            if (!FloatingBubbleService.isSessionActive()) return;
-            applyVisualStateOnMain(BubbleState.LISTENING, "Đang nghe lệnh...");
-            long silenceTimeoutMs = clampSilenceTimeout(AiForegroundService.bubbleSilenceTimeoutMs);
-            armSilenceTimeoutOnMain(sessionId, silenceTimeoutMs);
+        applyVisualStateOnMain(BubbleState.LISTENING, "Đang nghe anh nói...");
+        long silenceTimeoutMs = clampSilenceTimeout(AiForegroundService.bubbleSilenceTimeoutMs);
+        armSilenceTimeoutOnMain(sessionId, silenceTimeoutMs);
 
-            AudioCoordinator.getInstance(this).startBackgroundCommandRecognition(new AudioCoordinator.CommandSpeechCallback() {
-                @Override
-                public void onReady() {
-                    if (currentSessionId != sessionId) return;
-                    applyVisualStateOnMain(BubbleState.LISTENING, "Đang nghe lệnh...");
-                }
-
-                @Override
-                public void onBeginningOfSpeech() {
-                    if (currentSessionId != sessionId) return;
-                    speechDetectedInSession = true;
-                    // User is speaking: replace initial 6-8s silence timeout with generous active-speech safety cap
-                    armSilenceTimeoutOnMain(sessionId, ACTIVE_SPEECH_MAX_MS);
-                }
-
-                @Override
-                public void onRmsChanged(float rmsdB) {
-                    if (currentSessionId != sessionId || orbView == null) return;
-                    float normalized = Math.max(0f, Math.min(1f, (rmsdB + 2f) / 12f));
-                    orbView.setAudioLevel(normalized);
-                }
-
-                @Override
-                public void onPartial(String text) {
-                    if (currentSessionId != sessionId) return;
-                    String clean = text != null ? text.trim() : "";
-                    if (!clean.isEmpty()) {
-                        speechDetectedInSession = true;
-                        armSilenceTimeoutOnMain(sessionId, ACTIVE_SPEECH_MAX_MS);
-                        applyVisualStateOnMain(
-                            BubbleState.LISTENING,
-                            currentSessionLocked ? "Đang nghe..." : truncateCaption(clean)
-                        );
-                    }
-                }
-
-                @Override
-                public void onResult(String text) {
-                    if (currentSessionId != sessionId) return;
-                    cancelSilenceTimeoutOnMain();
-                    if (orbView != null) orbView.setAudioLevel(0f);
-
-                    String raw = text != null ? text.trim() : "";
-                    String stripped = AiForegroundService.extractAfterWakeWord(raw);
-                    String command = !stripped.isEmpty() ? stripped : raw;
-
-                    if (command.isEmpty()) {
-                        finishAndHideSessionOnMain(sessionId, true);
-                        return;
-                    }
-                    if (AiForegroundService.isEndConversationCommand(raw) || AiForegroundService.isEndConversationCommand(command)) {
-                        applyVisualStateOnMain(BubbleState.IDLE, "Đã đóng trợ lý");
-                        scheduleAutoDismissOnMain(sessionId, 550L);
-                        return;
-                    }
-                    dispatchTranscriptOnMain(sessionId, command);
-                }
-
-                @Override
-                public void onError(int errorCode) {
-                    if (currentSessionId != sessionId) return;
-                    cancelSilenceTimeoutOnMain();
-                    if (orbView != null) orbView.setAudioLevel(0f);
-
-                    // No speech / timeout -> hide cleanly without lingering
-                    if (errorCode == SpeechRecognizer.ERROR_NO_MATCH
-                        || errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                        finishAndHideSessionOnMain(sessionId, true);
-                        return;
-                    }
-
-                    String errMsg = mapSpeechErrorToVietnamese(errorCode);
-                    applyVisualStateOnMain(BubbleState.ERROR, errMsg);
-                    scheduleAutoDismissOnMain(sessionId, ERROR_DISPLAY_MS);
-                }
-
-                @Override
-                public void onEnded() {
-                    // Result/error already transitioned state
-                }
-            });
-        };
-
-        boolean shouldSpeakWakeGreeting = "wake_word".equals(currentTriggerSource)
-            || "system_assist".equals(currentTriggerSource)
-            || "voice_command".equals(currentTriggerSource);
-
-        if (shouldSpeakWakeGreeting) {
-            final String greeting = "Có tôi đây, bạn cần tôi giúp gì?";
-            applyVisualStateOnMain(BubbleState.SPEAKING, greeting);
-            armSilenceTimeoutOnMain(sessionId, 12000L);
-            AudioCoordinator.getInstance(this).enqueueAssistantSpeech(greeting, true, () -> {
+        AudioCoordinator.getInstance(this).startBackgroundCommandRecognition(new AudioCoordinator.CommandSpeechCallback() {
+            @Override
+            public void onReady() {
                 if (currentSessionId != sessionId) return;
-                if (mainHandler != null) {
-                    mainHandler.postDelayed(() -> {
-                        if (currentSessionId == sessionId) {
-                            openCommandRecognizer.run();
-                        }
-                    }, 260L);
-                } else {
-                    openCommandRecognizer.run();
+                applyVisualStateOnMain(BubbleState.LISTENING, "Đang nghe lệnh...");
+            }
+
+            @Override
+            public void onBeginningOfSpeech() {
+                if (currentSessionId != sessionId) return;
+                speechDetectedInSession = true;
+                // User is speaking: replace initial 6-8s silence timeout with generous active-speech safety cap
+                armSilenceTimeoutOnMain(sessionId, ACTIVE_SPEECH_MAX_MS);
+            }
+
+            @Override
+            public void onRmsChanged(float rmsdB) {
+                if (currentSessionId != sessionId || orbView == null) return;
+                float normalized = Math.max(0f, Math.min(1f, (rmsdB + 2f) / 12f));
+                orbView.setAudioLevel(normalized);
+            }
+
+            @Override
+            public void onPartial(String text) {
+                if (currentSessionId != sessionId) return;
+                String clean = text != null ? text.trim() : "";
+                if (!clean.isEmpty()) {
+                    speechDetectedInSession = true;
+                    armSilenceTimeoutOnMain(sessionId, ACTIVE_SPEECH_MAX_MS);
+                    applyVisualStateOnMain(
+                        BubbleState.LISTENING,
+                        currentSessionLocked ? "Đang nghe..." : truncateCaption(clean)
+                    );
                 }
-            });
-        } else {
-            openCommandRecognizer.run();
-        }
+            }
+
+            @Override
+            public void onResult(String text) {
+                if (currentSessionId != sessionId) return;
+                cancelSilenceTimeoutOnMain();
+                if (orbView != null) orbView.setAudioLevel(0f);
+
+                String raw = text != null ? text.trim() : "";
+                String stripped = AiForegroundService.extractAfterWakeWord(raw);
+                String command = !stripped.isEmpty() ? stripped : raw;
+
+                if (command.isEmpty()) {
+                    finishAndHideSessionOnMain(sessionId, true);
+                    return;
+                }
+                if (AiForegroundService.isEndConversationCommand(raw) || AiForegroundService.isEndConversationCommand(command)) {
+                    applyVisualStateOnMain(BubbleState.IDLE, "Đã đóng trợ lý");
+                    scheduleAutoDismissOnMain(sessionId, 550L);
+                    return;
+                }
+                dispatchTranscriptOnMain(sessionId, command);
+            }
+
+            @Override
+            public void onError(int errorCode) {
+                if (currentSessionId != sessionId) return;
+                cancelSilenceTimeoutOnMain();
+                if (orbView != null) orbView.setAudioLevel(0f);
+
+                // No speech / timeout -> hide cleanly without lingering
+                if (errorCode == SpeechRecognizer.ERROR_NO_MATCH
+                    || errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                    finishAndHideSessionOnMain(sessionId, true);
+                    return;
+                }
+
+                String errMsg = mapSpeechErrorToVietnamese(errorCode);
+                applyVisualStateOnMain(BubbleState.ERROR, errMsg);
+                scheduleAutoDismissOnMain(sessionId, ERROR_DISPLAY_MS);
+            }
+
+            @Override
+            public void onEnded() {
+                // Result/error already transitioned state
+            }
+        });
     }
 
     private void dispatchTranscriptOnMain(long sessionId, String command) {
@@ -875,7 +847,7 @@ public class FloatingBubbleService extends Service {
         cancelResumeWakeTimerOnMain();
         resumeWakeRunnable = () -> {
             if (currentSessionId == 0L) {
-                AiForegroundService.setWakeListenerPaused(false);
+                AiForegroundService.syncWakePauseFromSavedState();
             }
         };
         mainHandler.postDelayed(resumeWakeRunnable, WAKE_RESUME_COOLDOWN_MS);
