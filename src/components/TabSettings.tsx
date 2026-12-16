@@ -103,9 +103,18 @@ import {
   VOICE_PERSONAS,
 } from '../utils/tts';
 import { ApiKeyCard } from './ApiKeyCard';
+import { DiagnosticsCenterPanel } from './DiagnosticsCenterPanel';
 import { GoogleDriveSyncPanel } from './GoogleDriveSyncPanel';
 import { Icon3D } from './Icon3D';
 import { LiquidToggle } from './LiquidControls';
+import {
+  clearVoiceProfileSamples,
+  enrollOwnerVoiceSample,
+  getSavedVoiceProfile,
+  OwnerVoiceProfile,
+  setVoiceProfileEnabled,
+} from '../services/voiceProfileService';
+import { recordDiagnosticEvent } from '../services/systemDiagnostics';
 
 interface AiProviderStatusItem {
   id: string;
@@ -241,6 +250,9 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
   } | null>(null);
   const sigCanvasRef = useRef<HTMLCanvasElement>(null);
   const drawingRef = useRef(false);
+  const [voiceProfile, setVoiceProfile] = useState<OwnerVoiceProfile>(() => getSavedVoiceProfile());
+  const [enrollingVoice, setEnrollingVoice] = useState(false);
+  const [voiceProfileNotice, setVoiceProfileNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     setShopFormName(settings.businessName || '');
@@ -2034,6 +2046,31 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
               />
             </div>
 
+            <div className="app-card-muted px-4 py-2.5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <Icon3D name="mic" size={28} />
+                <div className="min-w-0">
+                  <p className="text-xs font-bold">Trợ lý cảm biến bỏ túi</p>
+                  <p className="text-[10.5px] app-text-muted leading-snug">
+                    Úp túi tự tạm dừng mic chờ lệnh, vẫn đọc thông báo
+                  </p>
+                </div>
+              </div>
+              <LiquidToggle
+                checked={settings.pocketSensorEnabled === true}
+                onChange={() => {
+                  const next = settings.pocketSensorEnabled !== true;
+                  onUpdateSettings({ pocketSensorEnabled: next });
+                  onSpeakText(
+                    next
+                      ? 'Đã bật trợ lý cảm biến bỏ túi, bỏ túi sẽ tạm dừng nghe lệnh và vẫn đọc thông báo'
+                      : 'Đã tắt trợ lý cảm biến bỏ túi'
+                  );
+                }}
+                ariaLabel="Bật hoặc tắt trợ lý cảm biến bỏ túi"
+              />
+            </div>
+
             <div className="app-card-muted px-4 py-2.5 flex items-center gap-3">
               <Icon3D name="music" size={28} />
               <span className="text-xs font-bold">Chống nhận nhầm nhạc của mình</span>
@@ -2760,7 +2797,151 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
             );
           })}
         </div>
+
+        {/* Owner Voice Profile Card (100% Local On-Device) */}
+        <div className="app-card-muted p-4 rounded-[22px] space-y-3 border border-indigo-200/60 dark:border-indigo-500/30">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5 min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-sm font-extrabold">
+                  🎙️ Hồ sơ giọng nói chủ nhân (VOICE PROFILE)
+                </h3>
+                <span className="px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-400/40 text-[10px] font-extrabold">
+                  100% CỤC BỘ · KHÔNG UPLOAD
+                </span>
+              </div>
+              <p className="text-xs app-text-muted">
+                Phương án B: Không chặn từ khóa "OK trợ lý" của người khác, nhưng nhận diện và gắn nhãn rõ <strong>Chủ nhân</strong> / <strong>Người khác</strong> theo đặc trưng âm thanh cục bộ trên máy.
+              </p>
+            </div>
+            <LiquidToggle
+              checked={voiceProfile.enabled}
+              onChange={() => {
+                const next = setVoiceProfileEnabled(!voiceProfile.enabled);
+                setVoiceProfile(next);
+                onUpdateSettings({ voiceProfileEnabled: next.enabled });
+                recordDiagnosticEvent({
+                  level: 'INFO',
+                  module: 'voice_profile',
+                  fn: 'toggleVoiceProfile',
+                  eventType: 'voice_profile_toggled',
+                  message: `Đã ${next.enabled ? 'bật' : 'tắt'} nhận diện giọng chủ nhân cục bộ.`,
+                });
+              }}
+              ariaLabel="Bật hoặc tắt hồ sơ giọng nói chủ nhân"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+            <div className="p-2.5 rounded-xl bg-white/55 dark:bg-slate-800/60 border border-white/60">
+              <span className="app-text-muted block text-[11px]">Số mẫu đã học</span>
+              <strong className="font-extrabold">{voiceProfile.samples.length} / 5 mẫu</strong>
+            </div>
+            <div className="p-2.5 rounded-xl bg-white/55 dark:bg-slate-800/60 border border-white/60">
+              <span className="app-text-muted block text-[11px]">Cập nhật gần nhất</span>
+              <strong className="font-extrabold">
+                {voiceProfile.updatedAt
+                  ? new Date(voiceProfile.updatedAt).toLocaleString('vi-VN')
+                  : 'Chưa học mẫu'}
+              </strong>
+            </div>
+            <div className="p-2.5 rounded-xl bg-white/55 dark:bg-slate-800/60 border border-white/60">
+              <span className="app-text-muted block text-[11px]">Trạng thái nhận diện</span>
+              <strong className="font-extrabold">
+                {!voiceProfile.enabled
+                  ? 'Đang tắt'
+                  : voiceProfile.samples.length > 0
+                    ? 'Sẵn sàng (Chủ nhân / Người khác)'
+                    : 'Chờ học mẫu giọng'}
+              </strong>
+            </div>
+          </div>
+
+          {voiceProfileNotice && (
+            <p
+              className={`text-xs font-bold ${
+                voiceProfileNotice.ok
+                  ? 'text-emerald-700 dark:text-emerald-300'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {voiceProfileNotice.ok ? '✅ ' : '⚠️ '}
+              {voiceProfileNotice.text}
+            </p>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={enrollingVoice}
+              onClick={async () => {
+                setEnrollingVoice(true);
+                setVoiceProfileNotice({
+                  ok: true,
+                  text: 'Đang thu âm 2.5 giây... Anh hãy nói rõ "OK trợ lý" vào micro.',
+                });
+                onSpeakText('Mời anh nói câu OK trợ lý để máy học mẫu giọng chủ nhân.');
+                try {
+                  const res = await enrollOwnerVoiceSample(false);
+                  setVoiceProfile(res.profile);
+                  setVoiceProfileNotice({ ok: res.ok, text: res.message });
+                  if (res.ok) {
+                    onUpdateSettings({ voiceProfileEnabled: true });
+                  }
+                  recordDiagnosticEvent({
+                    level: res.ok ? 'INFO' : 'WARN',
+                    module: 'voice_profile',
+                    fn: 'enrollOwnerVoiceSample',
+                    eventType: res.ok ? 'voice_enrolled' : 'voice_enroll_failed',
+                    message: res.message,
+                  });
+                } finally {
+                  setEnrollingVoice(false);
+                }
+              }}
+              className="btn-glass-3d min-h-[38px] px-3.5 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              <Mic className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {enrollingVoice
+                  ? 'Đang thu mẫu 2.5s...'
+                  : voiceProfile.samples.length > 0
+                    ? 'Học thêm / Cập nhật giọng chủ nhân'
+                    : 'Học giọng chủ nhân ngay'}
+              </span>
+            </button>
+
+            {voiceProfile.samples.length > 0 && (
+              <button
+                type="button"
+                disabled={enrollingVoice}
+                onClick={() => {
+                  const cleared = clearVoiceProfileSamples();
+                  setVoiceProfile(cleared);
+                  setVoiceProfileNotice({
+                    ok: true,
+                    text: 'Đã xóa toàn bộ mẫu giọng đã lưu trên máy.',
+                  });
+                  recordDiagnosticEvent({
+                    level: 'INFO',
+                    module: 'voice_profile',
+                    fn: 'clearVoiceProfileSamples',
+                    eventType: 'voice_samples_cleared',
+                    message: 'Đã xóa mẫu giọng nói chủ nhân khỏi bộ nhớ cục bộ.',
+                  });
+                }}
+                className="btn-glass-secondary min-h-[38px] px-3 text-xs font-bold text-rose-600 dark:text-rose-300 flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Xóa mẫu giọng</span>
+              </button>
+            )}
+          </div>
+        </div>
       </div>
+
+      {/* System Diagnostics & Persistent Error Log Center */}
+      <DiagnosticsCenterPanel onSpeakText={onSpeakText} />
 
       {/* Row 3: Logo & Signature Trần Vĩ Lương + 5 Themes + Capacitor */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

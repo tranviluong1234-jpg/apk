@@ -144,6 +144,39 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private int lastImeBottomPx = -1;
+    private static volatile int lastStatusBarTopPx = 0;
+    private static volatile int lastCutoutTopPx = 0;
+    private static volatile float lastDisplayDensity = 3.0f;
+
+    public static int getLastStatusBarTopPx() {
+        return lastStatusBarTopPx;
+    }
+
+    public static int getLastCutoutTopPx() {
+        return lastCutoutTopPx;
+    }
+
+    public static float getLastDisplayDensity() {
+        return lastDisplayDensity > 0f ? lastDisplayDensity : 3.0f;
+    }
+
+    private void syncCssSafeTopVar(int topPx, float density) {
+        try {
+            if (getBridge() != null && getBridge().getWebView() != null && density > 0f) {
+                int cssPx = Math.round(topPx / density);
+                String js = "try{document.documentElement.style.setProperty('--vl-safe-top','" + cssPx + "px');}catch(e){}";
+                getBridge().getWebView().post(() -> {
+                    try {
+                        getBridge().getWebView().evaluateJavascript(js, null);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     private void configureRealSystemBars() {
         try {
             Window window = getWindow();
@@ -154,12 +187,28 @@ public class MainActivity extends BridgeActivity {
             if (contentView != null) {
                 contentView.setBackgroundColor(Color.TRANSPARENT);
                 ViewCompat.setOnApplyWindowInsetsListener(contentView, (view, windowInsets) -> {
+                    Insets sysBars = windowInsets.getInsets(WindowInsetsCompat.Type.statusBars());
+                    Insets cutout = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout());
                     Insets sysInsets = windowInsets.getInsets(
                         WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
                     );
                     Insets imeInsets = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+                    float density = getResources().getDisplayMetrics().density;
+                    if (density > 0f) {
+                        lastDisplayDensity = density;
+                    }
+                    lastStatusBarTopPx = Math.max(sysBars.top, sysInsets.top);
+                    lastCutoutTopPx = Math.max(cutout.top, sysBars.top);
+                    syncCssSafeTopVar(Math.max(lastStatusBarTopPx, lastCutoutTopPx), getLastDisplayDensity());
+
                     int bottom = Math.max(sysInsets.bottom, imeInsets.bottom);
                     view.setPadding(sysInsets.left, sysInsets.top, sysInsets.right, bottom);
+                    boolean imeVisible = imeInsets.bottom > Math.max(sysInsets.bottom + 48, 100);
+                    if (imeInsets.bottom != lastImeBottomPx) {
+                        lastImeBottomPx = imeInsets.bottom;
+                        int heightDp = density > 0f ? Math.round(imeInsets.bottom / density) : imeInsets.bottom;
+                        ViLuongBridgePlugin.emitNativeKeyboardChange(imeVisible, heightDp);
+                    }
                     return WindowInsetsCompat.CONSUMED;
                 });
                 ViewCompat.requestApplyInsets(contentView);
@@ -353,6 +402,20 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onPause() {
+        boolean keepMediaAlive = false;
+        try {
+            keepMediaAlive = MediaPlaybackManager.getInstance(this).shouldKeepWebViewAliveInBackground();
+            if (keepMediaAlive && !AiForegroundService.isServiceRunning()) {
+                Intent svc = new Intent(this, AiForegroundService.class);
+                svc.setAction(AiForegroundService.ACTION_MEDIA_PLAYBACK_ACTIVE);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svc);
+                } else {
+                    startService(svc);
+                }
+            }
+        } catch (Exception ignored) {
+        }
         try {
             EmbeddedBrowserManager.getInstance().onActivityPause();
         } catch (Exception ignored) {
@@ -363,12 +426,26 @@ public class MainActivity extends BridgeActivity {
         } catch (Exception ignored) {
         }
         super.onPause();
+        if (keepMediaAlive) {
+            keepWebViewMediaTimersAlive();
+        }
+    }
+
+    private void keepWebViewMediaTimersAlive() {
         try {
-            if (MediaPlaybackManager.getInstance(this).shouldKeepWebViewAliveInBackground()
-                && getBridge() != null
-                && getBridge().getWebView() != null) {
-                getBridge().getWebView().onResume();
-                getBridge().getWebView().resumeTimers();
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                android.webkit.WebView wv = getBridge().getWebView();
+                wv.onResume();
+                wv.resumeTimers();
+                wv.postDelayed(() -> {
+                    try {
+                        if (MediaPlaybackManager.getInstance(this).shouldKeepWebViewAliveInBackground()) {
+                            wv.onResume();
+                            wv.resumeTimers();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }, 150L);
             }
         } catch (Exception ignored) {
         }
@@ -378,11 +455,17 @@ public class MainActivity extends BridgeActivity {
     public void onStop() {
         super.onStop();
         try {
-            if (MediaPlaybackManager.getInstance(this).shouldKeepWebViewAliveInBackground()
-                && getBridge() != null
-                && getBridge().getWebView() != null) {
-                getBridge().getWebView().onResume();
-                getBridge().getWebView().resumeTimers();
+            if (MediaPlaybackManager.getInstance(this).shouldKeepWebViewAliveInBackground()) {
+                keepWebViewMediaTimersAlive();
+                NativeDiagnostics.record(
+                    this,
+                    "media_background",
+                    "MainActivity.onStop",
+                    "media_keepalive",
+                    "INFO",
+                    "App backgrounded while media playing — kept WebView timers & ForegroundService active.",
+                    ""
+                );
             }
         } catch (Exception ignored) {
         }

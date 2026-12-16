@@ -2,7 +2,7 @@ import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Preferences } from '@capacitor/preferences';
 import { AppSettings, Order, VoicePersonaId } from '../types/app';
-import { setGlobalSelfAudioState } from './assistantEngine';
+import { getGlobalTingEnabled, setGlobalSelfAudioState } from './assistantEngine';
 import {
   getBridge,
   isNativeAndroid,
@@ -16,6 +16,7 @@ import {
   nativeUpdateFloatingBubbleState,
 } from './capacitorBridge';
 import { audioTaskManager, classifySpeechError } from '../services/audioTaskManager';
+import { recordDiagnosticEvent } from '../services/systemDiagnostics';
 
 export interface VoicePersonaProfile {
   id: VoicePersonaId;
@@ -1188,6 +1189,13 @@ export function speakVietnamese(
         const errMsg = 'Bộ đọc giọng nói trên thiết bị chưa phản hồi.';
         updateRuntimeState({ isSpeaking: false, lastError: errMsg });
         audioTaskManager.reportError(errMsg);
+        recordDiagnosticEvent({
+          module: channel === 'notification' ? 'notification_tts' : 'tts_playback',
+          severity: 'error',
+          code: 'NATIVE_TTS_UNRESPONSIVE',
+          message: errMsg,
+          detail: cleanText.slice(0, 80),
+        });
         const entry = nativeSpeechCallbacks.get(token);
         if (entry) {
           nativeSpeechCallbacks.delete(token);
@@ -1508,7 +1516,7 @@ export async function previewVoicePersona(
 }
 
 export function playTingChime(enabled = true) {
-  if (!enabled || typeof window === 'undefined') return;
+  if (!enabled || !getGlobalTingEnabled() || typeof window === 'undefined') return;
   if (!audioTaskManager.canPlayListeningTing('ting_chime')) return;
   try {
     const AudioCtx =
@@ -1574,7 +1582,12 @@ export function buildOrderReadBackSegments(order: Order): string[] {
     );
   }
   if (order.shippingFee > 0) {
-    segments.push(`Phí vận chuyển ${formatVNMoneySpeech(order.shippingFee)}`);
+    const payerText = order.shippingPayer === 'owner' ? 'chủ shop chịu' : 'khách trả';
+    const shipPayText =
+      order.shippingPaymentMethod === 'transfer' ? 'chuyển khoản' : 'tiền mặt';
+    segments.push(
+      `Phí vận chuyển ${formatVNMoneySpeech(order.shippingFee)}, ${payerText}, thanh toán ${shipPayText}`
+    );
   }
   segments.push(
     order.remainingAmount > 0

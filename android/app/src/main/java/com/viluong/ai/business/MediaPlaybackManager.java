@@ -10,12 +10,17 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -58,6 +63,29 @@ public final class MediaPlaybackManager {
     private volatile long currentPositionMs = 0L;
     private volatile boolean canSkipPrev = false;
     private volatile boolean canSkipNext = false;
+    private AudioFocusRequest mediaAudioFocusRequest;
+    private PowerManager.WakeLock mediaWakeLock;
+    private WifiManager.WifiLock mediaWifiLock;
+    private volatile boolean hasMediaAudioFocus = false;
+    private final AudioManager.OnAudioFocusChangeListener mediaFocusListener = focusChange -> {
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+            hasMediaAudioFocus = false;
+            if (sessionActive && playing) {
+                NativeDiagnostics.record(
+                    appContext,
+                    "media_background",
+                    "MediaPlaybackManager.audioFocus",
+                    "audio_focus_loss",
+                    "WARN",
+                    "Received permanent AUDIOFOCUS_LOSS — pausing media playback.",
+                    "AUDIOFOCUS_LOSS"
+                );
+                dispatchActionToJs("pause", -1L);
+            }
+        } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+            hasMediaAudioFocus = true;
+        }
+    };
 
     private MediaPlaybackManager(Context context) {
         this.appContext = context.getApplicationContext();
@@ -226,6 +254,7 @@ public final class MediaPlaybackManager {
     public void updatePlaybackState(boolean isPlaying, long positionMs, long durationMs, boolean active) {
         mainHandler.post(() -> {
             ensureSessionAndChannelOnMain();
+            boolean prevPlaying = playing;
             playing = isPlaying && active;
             sessionActive = active && !currentTitle.isEmpty();
             currentPositionMs = Math.max(0L, positionMs);
@@ -240,7 +269,25 @@ public final class MediaPlaybackManager {
                 return;
             }
 
-            if (playing && !AiForegroundService.isServiceRunning() && ViLuongBridgePlugin.isAppInForeground()) {
+            if (playing) {
+                requestMediaAudioFocusOnMain();
+                acquireMediaLocksOnMain();
+                if (!prevPlaying) {
+                    NativeDiagnostics.record(
+                        appContext,
+                        "media_background",
+                        "MediaPlaybackManager.updatePlaybackState",
+                        "media_started",
+                        "INFO",
+                        "Media playback active: " + currentTitle + " (" + currentSourceLabel + ")",
+                        ""
+                    );
+                }
+            } else {
+                releaseMediaLocksOnMain();
+            }
+
+            if (playing && (!AiForegroundService.isServiceRunning() || !ViLuongBridgePlugin.isAppInForeground())) {
                 try {
                     Intent svc = new Intent(appContext, AiForegroundService.class);
                     svc.setAction(AiForegroundService.ACTION_MEDIA_PLAYBACK_ACTIVE);
@@ -249,7 +296,16 @@ public final class MediaPlaybackManager {
                     } else {
                         appContext.startService(svc);
                     }
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    NativeDiagnostics.record(
+                        appContext,
+                        "media_background",
+                        "MediaPlaybackManager.startService",
+                        "fgs_warning",
+                        "WARN",
+                        "Could not refresh AiForegroundService for media playback: " + e.getMessage(),
+                        ""
+                    );
                 }
             }
 
@@ -261,7 +317,96 @@ public final class MediaPlaybackManager {
         mainHandler.post(this::clearSessionOnMain);
     }
 
+    private void requestMediaAudioFocusOnMain() {
+        try {
+            if (hasMediaAudioFocus) return;
+            AudioManager am = (AudioManager) appContext.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            int res;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (mediaAudioFocusRequest == null) {
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build();
+                    mediaAudioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(attrs)
+                        .setOnAudioFocusChangeListener(mediaFocusListener, mainHandler)
+                        .setWillPauseWhenDucked(false)
+                        .build();
+                }
+                res = am.requestAudioFocus(mediaAudioFocusRequest);
+            } else {
+                res = am.requestAudioFocus(mediaFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+            }
+            hasMediaAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void abandonMediaAudioFocusOnMain() {
+        try {
+            hasMediaAudioFocus = false;
+            AudioManager am = (AudioManager) appContext.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && mediaAudioFocusRequest != null) {
+                am.abandonAudioFocusRequest(mediaAudioFocusRequest);
+            } else {
+                am.abandonAudioFocus(mediaFocusListener);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void acquireMediaLocksOnMain() {
+        try {
+            if (mediaWakeLock == null) {
+                PowerManager pm = (PowerManager) appContext.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    mediaWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ViLuongAI::MediaPlaybackWakeLock");
+                    mediaWakeLock.setReferenceCounted(false);
+                }
+            }
+            if (mediaWakeLock != null) {
+                mediaWakeLock.acquire(20 * 60 * 1000L);
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (mediaWifiLock == null) {
+                WifiManager wm = (WifiManager) appContext.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    mediaWifiLock = wm.createWifiLock(mode, "ViLuongAI::MediaWifiLock");
+                    mediaWifiLock.setReferenceCounted(false);
+                }
+            }
+            if (mediaWifiLock != null && !mediaWifiLock.isHeld()) {
+                mediaWifiLock.acquire();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void releaseMediaLocksOnMain() {
+        try {
+            if (mediaWakeLock != null && mediaWakeLock.isHeld()) {
+                mediaWakeLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (mediaWifiLock != null && mediaWifiLock.isHeld()) {
+                mediaWifiLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     private void clearSessionOnMain() {
+        boolean wasActive = sessionActive;
         sessionActive = false;
         playing = false;
         currentTitle = "";
@@ -270,6 +415,19 @@ public final class MediaPlaybackManager {
         currentDurationMs = 0L;
         AudioCoordinator.getInstance(appContext).setMediaPlayingState(false);
         AiForegroundService.syncWakeLockForComponents(appContext);
+        releaseMediaLocksOnMain();
+        abandonMediaAudioFocusOnMain();
+        if (wasActive) {
+            NativeDiagnostics.record(
+                appContext,
+                "media_background",
+                "MediaPlaybackManager.clearSession",
+                "media_stopped",
+                "INFO",
+                "MediaSession stopped & cleared cleanly.",
+                ""
+            );
+        }
 
         if (mediaSession != null) {
             try {

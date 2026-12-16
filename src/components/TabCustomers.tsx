@@ -3,7 +3,12 @@ import { createPortal } from 'react-dom';
 import { CalendarReminderRecord, Customer, GoogleUserProfile, Order } from '../types/app';
 import { stripAccentsLower } from '../utils/assistantEngine';
 import { registerBackModalHandler } from '../utils/backNavigation';
-import { formatVND, normalizeVNPhone } from '../utils/format';
+import {
+  formatVND,
+  normalizeVietnameseAddressTitle,
+  normalizeVietnamesePersonNameUpper,
+  normalizeVNPhone,
+} from '../utils/format';
 import { buildGoogleCalendarPrefillUrl } from '../services/googleCalendar';
 import { nativeCallPhone, nativeOpenZalo } from '../utils/capacitorBridge';
 import { Icon3D } from './Icon3D';
@@ -235,36 +240,79 @@ export const TabCustomers: React.FC<TabCustomersProps> = ({
               matchingForCard.length > 0 &&
               matchingForCard.every((r) => r.syncStatus === 'synced');
             const hasWarrantyEvent = matchingForCard.some((r) => r.type === 'warranty');
+            const customerOrders = orders.filter((o) => doesRecordBelongToCustomer(o, customer));
+            const latestOrderWithPhoto = customerOrders.find((o) => Boolean(o.productImage));
+            const customerPhoto = latestOrderWithPhoto?.productImage;
+
+            const hasDebt = customer.totalDebt > 0;
+            const displayName = normalizeVietnamesePersonNameUpper(customer.name) || customer.name;
+            const displayAddress = customer.address
+              ? normalizeVietnameseAddressTitle(customer.address)
+              : '';
 
             return (
-              <div key={customer.id} className="app-card app-card-interactive p-5 space-y-4">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-xs app-text-muted font-semibold">
-                      {customer.orderCount} đơn · Gần nhất: #{customer.lastOrderCode}
-                    </div>
-                    <h3 className="text-base font-extrabold mt-1 truncate">{customer.name}</h3>
-                    <p className="text-sm font-mono tabular-nums app-text-muted">{customer.phone}</p>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <p className="text-xs app-text-muted">Tổng mua</p>
-                    <p className="text-sm font-extrabold font-mono tabular-nums">
-                      {formatVND(customer.totalSpent)}
-                    </p>
-                    {customer.totalDebt > 0 && (
-                      <p className="text-xs font-mono tabular-nums text-amber-600 dark:text-amber-300 font-bold">
-                        Nợ: {formatVND(customer.totalDebt)}
-                      </p>
+              <div
+                key={customer.id}
+                className={`app-card app-card-interactive p-4 sm:p-5 space-y-3.5 ${
+                  hasDebt
+                    ? 'border-2 border-rose-500 ring-2 ring-rose-500/25 bg-rose-500/[0.06]'
+                    : ''
+                }`}
+              >
+                <div className="flex items-start gap-3">
+                  <div className="w-16 h-24 rounded-xl overflow-hidden shrink-0 bg-white/45 dark:bg-slate-800/60 border border-white/75 flex items-center justify-center shadow-sm">
+                    {customerPhoto ? (
+                      <img
+                        src={customerPhoto}
+                        alt={customer.lastProduct || displayName}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <Icon3D name="customers" size={34} />
                     )}
                   </div>
-                </div>
 
-                <div className="app-card-muted p-3.5 text-xs space-y-1">
-                  <p className="font-bold">Máy đã mua: {customer.lastProduct}</p>
-                  <p className="app-text-muted">
-                    Ngày mua: {new Date(customer.lastOrderDate).toLocaleDateString('vi-VN')}
-                    {customer.address ? ` · ${customer.address}` : ''}
-                  </p>
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] app-text-muted font-semibold">
+                          <span className="truncate">
+                            {customer.orderCount} đơn · #{customer.lastOrderCode}
+                          </span>
+                          {hasDebt && (
+                            <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white text-[10px] font-black shrink-0">
+                              CÒN NỢ
+                            </span>
+                          )}
+                        </div>
+                        <h3 className="text-sm sm:text-base font-extrabold mt-0.5 truncate">
+                          {displayName}
+                        </h3>
+                        <p className="text-xs sm:text-sm font-mono tabular-nums app-text-muted">
+                          {customer.phone}
+                        </p>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <p className="text-[11px] app-text-muted">Tổng mua</p>
+                        <p className="text-sm font-extrabold font-mono tabular-nums whitespace-nowrap">
+                          {formatVND(customer.totalSpent)}
+                        </p>
+                        {hasDebt && (
+                          <p className="text-xs font-mono tabular-nums text-rose-600 dark:text-rose-400 font-extrabold whitespace-nowrap">
+                            Nợ: {formatVND(customer.totalDebt)}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="app-card-muted px-3 py-2 text-xs space-y-0.5">
+                      <p className="font-bold truncate">Máy: {customer.lastProduct}</p>
+                      <p className="app-text-muted text-[11px] line-clamp-1">
+                        {new Date(customer.lastOrderDate).toLocaleDateString('vi-VN')}
+                        {displayAddress ? ` · ${displayAddress}` : ''}
+                      </p>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">

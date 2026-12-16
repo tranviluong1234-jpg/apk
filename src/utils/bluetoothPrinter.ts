@@ -3,11 +3,13 @@ import {
   getBridge,
   isNativeAndroid,
   nativeGetBluetoothStatus,
+  nativePrintWifiEscPos,
   nativeRequestEnableBluetooth,
 } from './capacitorBridge';
 import { formatVND } from './format';
 
 export const SAVED_BT_PRINTER_KEY = 'vl_saved_bt_printer';
+export const SAVED_WIFI_PRINTER_KEY = 'vl_saved_wifi_printer';
 export const INVOICE_TEMPLATE_STORAGE_KEY = 'vl_invoice_template_v1';
 export const INVOICE_FIELDS_STORAGE_KEY = 'vl_invoice_fields_v1';
 
@@ -62,7 +64,12 @@ export type InvoiceTemplateId =
   | 'classic_table'
   | 'thermal_k80'
   | 'warranty_handover'
-  | 'minimal_vip';
+  | 'minimal_vip'
+  | 'red_vat'
+  | 'warranty_gold'
+  | 'cod_shipping'
+  | 'compact_k58'
+  | 'modern_qr';
 
 export interface InvoiceTemplateMeta {
   id: InvoiceTemplateId;
@@ -107,6 +114,41 @@ export const INVOICE_TEMPLATES: InvoiceTemplateMeta[] = [
     shortLabel: 'Tối Giản VIP',
     description: 'Phong cách studio sang trọng, chia 2 cột thanh lịch',
     accentHex: '#be185d',
+  },
+  {
+    id: 'red_vat',
+    name: 'Mẫu 6 · Hóa Đơn Đỏ / Công Ty',
+    shortLabel: 'Hóa Đơn Đỏ',
+    description: 'Khung đỏ trang trọng, phù hợp xuất giao công ty & xưởng',
+    accentHex: '#dc2626',
+  },
+  {
+    id: 'warranty_gold',
+    name: 'Mẫu 7 · Bảo Hành Vàng VIP',
+    shortLabel: 'Bảo Hành Vàng',
+    description: 'Viền vàng đồng cao cấp, nổi bật cam kết bảo hành máy',
+    accentHex: '#b45309',
+  },
+  {
+    id: 'cod_shipping',
+    name: 'Mẫu 8 · Phiếu Giao Hàng & COD',
+    shortLabel: 'Phiếu Giao COD',
+    description: 'Nổi bật địa chỉ nhận, số thu hộ COD & phí ship rõ ràng',
+    accentHex: '#ea580c',
+  },
+  {
+    id: 'compact_k58',
+    name: 'Mẫu 9 · Bill Siêu Gọn K58',
+    shortLabel: 'Siêu Gọn K58',
+    description: 'Khổ chữ hẹp tiết kiệm giấy, tối ưu máy in mini 58mm',
+    accentHex: '#334155',
+  },
+  {
+    id: 'modern_qr',
+    name: 'Mẫu 10 · Hiện Đại Kèm QR',
+    shortLabel: 'Hiện Đại QR',
+    description: 'Kèm khung quét mã thanh toán chuyển khoản & mã đơn',
+    accentHex: '#0284c7',
   },
 ];
 
@@ -221,6 +263,38 @@ export function saveBluetoothPrinter(printer: SavedBluetoothPrinter): void {
 export function clearSavedBluetoothPrinter(): void {
   localStorage.removeItem(SAVED_BT_PRINTER_KEY);
   activeWebBluetoothDevice = null;
+}
+
+export interface SavedWifiPrinter {
+  name: string;
+  host: string;
+  port: number;
+  connectedAt: string;
+}
+
+export function getSavedWifiPrinter(): SavedWifiPrinter | null {
+  try {
+    const raw = localStorage.getItem(SAVED_WIFI_PRINTER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedWifiPrinter;
+    if (!parsed?.host) return null;
+    return {
+      name: parsed.name || `Máy in Wi-Fi (${parsed.host})`,
+      host: parsed.host,
+      port: Number(parsed.port) || 9100,
+      connectedAt: parsed.connectedAt || new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveWifiPrinter(printer: SavedWifiPrinter): void {
+  localStorage.setItem(SAVED_WIFI_PRINTER_KEY, JSON.stringify(printer));
+}
+
+export function clearSavedWifiPrinter(): void {
+  localStorage.removeItem(SAVED_WIFI_PRINTER_KEY);
 }
 
 export function isWebBluetoothSupported(): boolean {
@@ -401,29 +475,38 @@ export function buildOrderLinesForEscPos(
   options: PrintOptionsConfig
 ): string[] {
   const lineWidth =
-    options.paperSize === '58mm'
+    options.paperSize === '58mm' || options.templateId === 'compact_k58'
       ? 32
-      : options.paperSize === '80mm'
+      : options.paperSize === '80mm' || options.templateId === 'thermal_k80'
         ? 48
         : options.paperSize === 'custom' && options.customWidthMm < 68
           ? 32
           : 48;
-  const divider = options.templateId === 'classic_table' ? '='.repeat(lineWidth) : '-'.repeat(lineWidth);
+  const divider =
+    options.templateId === 'classic_table' || options.templateId === 'red_vat'
+      ? '='.repeat(lineWidth)
+      : '-'.repeat(lineWidth);
   const fields: PrintFieldsSelection = { ...DEFAULT_PRINT_FIELDS, ...(options.fields || {}) };
   const lines: string[] = [];
 
   if (fields.showSalesHeader) {
-    if (options.templateId === 'warranty_handover') {
+    if (options.templateId === 'warranty_handover' || options.templateId === 'warranty_gold') {
       lines.push('PHIEU BAN GIAO & BAO HANH MAY');
       lines.push('VI LUONG BUSINESS');
-    } else if (options.templateId === 'classic_table') {
+    } else if (options.templateId === 'classic_table' || options.templateId === 'red_vat') {
       lines.push('HOA DON BAN HANG');
       lines.push('VI LUONG BUSINESS');
-    } else if (options.templateId === 'thermal_k80') {
+    } else if (options.templateId === 'thermal_k80' || options.templateId === 'compact_k58') {
       lines.push('BIEN NHAN BAN HANG');
+      lines.push('VI LUONG BUSINESS');
+    } else if (options.templateId === 'cod_shipping') {
+      lines.push('PHIEU GIAO HANG & THU HO COD');
       lines.push('VI LUONG BUSINESS');
     } else if (options.templateId === 'minimal_vip') {
       lines.push('PHIEU XAC NHAN DON HANG VIP');
+      lines.push('VI LUONG BUSINESS');
+    } else if (options.templateId === 'modern_qr') {
+      lines.push('PHIEU THANH TOAN & QR DON HANG');
       lines.push('VI LUONG BUSINESS');
     } else {
       lines.push('PHIEU BAN HANG');
@@ -467,7 +550,11 @@ export function buildOrderLinesForEscPos(
   }
 
   if (showShippingLine) {
-    lines.push(`Phi van chuyen: ${formatVND(order.shippingFee).replace('₫', 'd')}`);
+    const payerText = order.shippingPayer === 'owner' ? 'Chu tra' : 'Khach tra';
+    const shipMethod = order.shippingPaymentMethod === 'transfer' ? 'Chuyen khoan' : 'Tien mat';
+    lines.push(
+      `Phi van chuyen: ${formatVND(order.shippingFee).replace('₫', 'd')} (${payerText} - ${shipMethod})`
+    );
   }
   if (showPriceLine) {
     lines.push(`Tong tien: ${formatVND(order.totalPrice).replace('₫', 'd')}`);
@@ -644,3 +731,45 @@ export async function printOrderViaBluetooth(params: {
     message: 'Chưa kết nối máy in',
   };
 }
+
+export async function printOrderViaWifi(params: {
+  printer: SavedWifiPrinter;
+  order: Order;
+  ownerName: string;
+  options: PrintOptionsConfig;
+}): Promise<{ ok: boolean; message: string }> {
+  const { printer, order, ownerName, options } = params;
+  const host = printer.host?.trim();
+  const port = Number(printer.port) || 9100;
+  if (!host) {
+    return { ok: false, message: 'Anh chưa nhập địa chỉ IP máy in Wi-Fi.' };
+  }
+
+  const lines = buildOrderLinesForEscPos(order, ownerName, options);
+  const singleCopyText = lines.join('\n');
+  const fullPayloadText =
+    options.copies === 2
+      ? `${singleCopyText}\n--- LIEN 2 ---\n${singleCopyText}`
+      : singleCopyText;
+
+  if (isNativeAndroid()) {
+    const res = await nativePrintWifiEscPos({ host, port, text: fullPayloadText });
+    if (res?.printed) {
+      saveWifiPrinter({ ...printer, host, port, connectedAt: new Date().toISOString() });
+      return { ok: true, message: `Đã gửi lệnh in qua Wi-Fi (${host}:${port})` };
+    }
+    return {
+      ok: false,
+      message:
+        res?.error ||
+        `Không kết nối được máy in Wi-Fi tại ${host}:${port}. Anh kiểm tra lại IP hoặc dùng In hệ thống Android.`,
+    };
+  }
+
+  return {
+    ok: false,
+    message:
+      'Trên trình duyệt web không mở socket TCP 9100 trực tiếp được. Anh dùng nút In hệ thống / Trình duyệt bên dưới hoặc chạy trên APK Android.',
+  };
+}
+

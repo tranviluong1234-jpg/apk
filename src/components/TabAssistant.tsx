@@ -22,10 +22,15 @@ import {
   detectLocalIntent,
   detectSemanticShoppingOffline,
   extractAfterWakeWord,
+  fetchGeneralWebFallback,
   fetchLiveWeatherVietnam,
+  fetchLotteryDirect,
+  fetchProductSearchDirect,
   generateOfflineAssistantReply,
   getGlobalSelfAudioState,
   isExactWakeWord,
+  isLotteryQuery,
+  isProductLookupQuery,
   isSelfAudio,
   isStopMusicCommand,
   openDeepLink,
@@ -118,6 +123,35 @@ import {
   logAiDiagnostic,
   resolveApiUrl,
 } from '../utils/aiDiagnostics';
+import { recordDiagnosticEvent } from '../services/systemDiagnostics';
+import {
+  getSavedVoiceProfile,
+  SpeakerRecognitionOutcome,
+} from '../services/voiceProfileService';
+
+function getActionSummaryIcon(summary: string):
+  | 'phone'
+  | 'music'
+  | 'orders'
+  | 'key'
+  | 'weather'
+  | 'web'
+  | 'sparkle' {
+  const s = stripAccentsLower(summary || '');
+  if (s.includes('goi') || s.includes('zalo') || s.includes('tin nhan')) return 'phone';
+  if (s.includes('nhac') || s.includes('youtube') || s.includes('phim') || s.includes('audio')) {
+    return 'music';
+  }
+  if (s.includes('don') || s.includes('san pham') || s.includes('shopee') || s.includes('mua')) {
+    return 'orders';
+  }
+  if (s.includes('api key') || s.includes('chua cau hinh') || s.includes('loi')) return 'key';
+  if (s.includes('thoi tiet') || s.includes('mua') || s.includes('xo so')) return 'weather';
+  if (s.includes('web') || s.includes('tra cuu') || s.includes('ban do') || s.includes('gps')) {
+    return 'web';
+  }
+  return 'sparkle';
+}
 
 interface TabAssistantProps {
   settings: AppSettings;
@@ -130,7 +164,11 @@ interface TabAssistantProps {
   onAddMessage: (msg: ChatMessage) => void;
   onClearChat: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
-  onSpeakText: (text: string, onEnd?: () => void) => void;
+  onSpeakText: (
+    text: string,
+    onEnd?: () => void,
+    opts?: { isAlert?: boolean; rateOverride?: number }
+  ) => void;
   onReadNotifications: () => void;
   onSaveVoiceOrder: (
     payload: Omit<Order, 'id' | 'orderCode' | 'createdAt' | 'status'>
@@ -707,7 +745,6 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
             }
 
             if (afterWake.length > 3 && event.results[i].isFinal) {
-              hasPlayedStartTingRef.current = false;
               if (!hasPlayedStartTingRef.current && audioTaskManager.canPlayListeningTing('wake_cmd')) {
                 hasPlayedStartTingRef.current = true;
                 playTingSound(
@@ -826,7 +863,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
   const speakAndGlow = (
     text: string,
     autoFollowUp = false,
-    opts?: { isAlert?: boolean }
+    opts?: { isAlert?: boolean; rateOverride?: number }
   ) => {
     clearFollowUpTimer();
     const isAlertCtx = Boolean(opts?.isAlert);
@@ -891,11 +928,15 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     };
 
     setSpeakingGlow(true);
-    onSpeakText(text, () => {
-      setSpeakingGlow(false);
-      lastTtsCompletedAtRef.current = Date.now();
-      tryReopenAfterCooldown();
-    });
+    onSpeakText(
+      text,
+      () => {
+        setSpeakingGlow(false);
+        lastTtsCompletedAtRef.current = Date.now();
+        tryReopenAfterCooldown();
+      },
+      { isAlert: isAlertCtx, rateOverride: opts?.rateOverride }
+    );
     window.setTimeout(() => {
       setSpeakingGlow(false);
     }, Math.min(45000, Math.max(2500, text.length * 140)));
@@ -1086,11 +1127,42 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
     setInput('');
     try {
 
+    let voiceSpeakerBadge: ChatMessage['speakerLabel'] | undefined;
+    if (sendOpts?.source === 'voice') {
+      const vp = getSavedVoiceProfile();
+      if (vp.enabled) {
+        if (vp.samples.length === 0) {
+          voiceSpeakerBadge = 'Chưa xác định';
+        } else {
+          const fallbackMatch: SpeakerRecognitionOutcome = {
+            status: 'unknown',
+            label: 'Chưa xác định',
+            similarity: null,
+          };
+          voiceSpeakerBadge =
+            fallbackMatch.status === 'owner'
+              ? 'Chủ nhân'
+              : fallbackMatch.status === 'other'
+                ? 'Người khác'
+                : 'Chưa xác định';
+          recordDiagnosticEvent({
+            module: 'voice_profile',
+            fn: 'sendMessage',
+            eventType: 'VOICE_PROFILE_ACTIVE',
+            level: 'info',
+            code: 'VOICE_PROFILE_ACTIVE',
+            message: `Hồ sơ giọng nói đang bật (${vp.samples.length} mẫu) · Nhãn phiên thoại: ${voiceSpeakerBadge}`,
+          });
+        }
+      }
+    }
+
     const userMsg: ChatMessage = {
       id: `msg-${Date.now()}-u`,
       role: 'user',
       text,
       timestamp: new Date().toISOString(),
+      speakerLabel: voiceSpeakerBadge,
     };
     onAddMessage(userMsg);
 
@@ -1950,6 +2022,53 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
       return;
     }
 
+    // Independent Web Data Flows (work cleanly when online even without GEMINI_API_KEY)
+    if (isLotteryQuery(text)) {
+      setLoading(true);
+      try {
+        const lott = await fetchLotteryDirect(text);
+        onAddMessage({
+          id: `msg-${Date.now()}-lottery`,
+          role: 'assistant',
+          text: `${lott.title}\n${lott.summary}`,
+          timestamp: new Date().toISOString(),
+          embedUrl: lott.webUrl,
+          embedDestination: lott.title,
+          actionSummary: 'Xổ số trực tiếp (Không cần Key AI)',
+        });
+        if (settings.assistantReadAloud) {
+          const lotteryRate = Math.min(0.95, Math.max(0.88, (settings.speechRate ?? 1) * 0.92));
+          speakAndGlow(lott.speechText || lott.summary, false, { rateOverride: lotteryRate });
+        }
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
+    if (isProductLookupQuery(text)) {
+      setLoading(true);
+      try {
+        const prod = await fetchProductSearchDirect(text);
+        onAddMessage({
+          id: `msg-${Date.now()}-prod`,
+          role: 'assistant',
+          text: prod.summary,
+          timestamp: new Date().toISOString(),
+          shoppingItems: prod.shoppingItems,
+          embedType: 'shopping',
+          embedUrl: prod.webResults[0]?.url,
+          actionSummary: 'Tra cứu sản phẩm đa sàn (Không cần Key AI)',
+        });
+        if (settings.assistantReadAloud) {
+          speakAndGlow(prod.summary, false);
+        }
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
     if (localIntent?.kind === 'play_music') {
       setLoading(true);
       try {
@@ -2345,14 +2464,47 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
             message: data?.exhaustedMessage,
           });
         const isOffline = classified.category === 'offline';
+        const isMissingKey =
+          classified.category === 'missing_key' ||
+          (!isOffline && !hasConfiguredClientSlots() && isNativeAndroid() && !getApiBaseUrl());
+
+        if (!isOffline) {
+          const webFb = await fetchGeneralWebFallback(text);
+          if (webFb.ok && webFb.results.length > 0) {
+            const prefix = isMissingKey
+              ? 'Chưa cấu hình API Key AI — Em đã tra cứu Web trực tiếp cho anh:\n'
+              : `${classified.userMessage} — Em đã tra cứu Web trực tiếp thay thế:\n`;
+            onAddMessage({
+              id: `msg-${Date.now()}-webfb`,
+              role: 'assistant',
+              text: `${prefix}${webFb.summary}`,
+              timestamp: new Date().toISOString(),
+              embedUrl: webFb.fallbackUrl,
+              embedDestination: text,
+              actionSummary: isMissingKey
+                ? 'Tra cứu Web trực tiếp (Chưa có Key AI)'
+                : 'Tra cứu Web trực tiếp (Dự phòng)',
+            });
+            if (settings.assistantReadAloud) {
+              speakAndGlow(webFb.summary, false);
+            }
+            return;
+          }
+        }
+
+        const toastTitle = isMissingKey ? 'Chưa cấu hình API Key AI' : classified.shortLabel;
+        const toastMsg = isMissingKey
+          ? 'Đã kết nối Internet nhưng chưa có API Key Gemini/OpenAI. Vào Cài đặt để nhập Key nếu muốn AI hội thoại sâu.'
+          : classified.userMessage;
+
         showFloatingToast({
           severity: isOffline || classified.category === 'quota_exceeded' ? 'warning' : 'error',
-          title: classified.shortLabel,
-          message: classified.userMessage,
-          details: `${classified.userMessage}${classified.actionHint ? ` • Gợi ý: ${classified.actionHint}` : ''}`,
+          title: toastTitle,
+          message: toastMsg,
+          details: `${toastMsg}${classified.actionHint ? ` • Gợi ý: ${classified.actionHint}` : ''}`,
           showDiagnosticsButton: true,
           actions:
-            classified.category === 'missing_key' || classified.category === 'auth_invalid'
+            isMissingKey || classified.category === 'auth_invalid'
               ? [
                   {
                     label: 'Mở Cài đặt Key',
@@ -2379,7 +2531,7 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
         const shoppingItems = offlineShopQuery
           ? buildShoppingItemsForProduct(offlineShopQuery)
           : undefined;
-        const friendlyText = `[${classified.shortLabel}] ${classified.userMessage}\n\nTrả lời nhanh từ dữ liệu nội bộ:\n${offlineAnswer}`;
+        const friendlyText = `[${toastTitle}] ${toastMsg}\n\nTrả lời nhanh từ dữ liệu nội bộ:\n${offlineAnswer}`;
         onAddMessage({
           id: `msg-${Date.now()}-err`,
           role: 'assistant',
@@ -2387,10 +2539,13 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
           timestamp: new Date().toISOString(),
           shoppingItems,
           embedType: shoppingItems ? 'shopping' : undefined,
-          actionSummary: classified.shortLabel,
+          embedUrl: !isOffline
+            ? `https://www.google.com/search?q=${encodeURIComponent(text)}`
+            : undefined,
+          actionSummary: toastTitle,
         });
         if (settings.assistantReadAloud) {
-          speakAndGlow(isOffline ? classified.userMessage : `${classified.shortLabel}. ${offlineAnswer}`, false);
+          speakAndGlow(isOffline ? toastMsg : `${toastTitle}. ${offlineAnswer}`, false);
         }
         return;
       }
@@ -2963,7 +3118,9 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
                   ? `AI Online · Key #${Math.max(1, aiStatus.activeKeyIndex)}/${Math.max(1, aiStatus.totalKeys)}`
                   : aiStatus.connected === false
                     ? 'Không có Internet (Offline)'
-                    : aiStatus.message || 'API AI đang lỗi (vẫn có mạng)'}
+                    : aiStatus.errorCategory === 'missing_key'
+                      ? 'Chưa cấu hình API Key AI'
+                      : aiStatus.message || 'API AI đang lỗi (vẫn có mạng)'}
             </span>
           </div>
 
@@ -3332,9 +3489,15 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
               >
                 <p className="leading-relaxed whitespace-pre-line">{msg.text}</p>
 
+                {msg.speakerLabel && (
+                  <p className="text-[10.5px] font-bold opacity-80">
+                    Giọng nói: {msg.speakerLabel}
+                  </p>
+                )}
+
                 {msg.actionSummary && (
                   <p className="text-xs font-bold opacity-90 flex items-center gap-2 pt-1.5 border-t border-white/30">
-                    <Icon3D name="phone" size={28} />
+                    <Icon3D name={getActionSummaryIcon(msg.actionSummary)} size={28} />
                     <span>{msg.actionSummary}</span>
                   </p>
                 )}
@@ -3706,6 +3869,18 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
                   </div>
                 )}
 
+                {/* Direct Web Result Link when message carries embedUrl without map search */}
+                {msg.embedUrl && !msg.webQuery && (
+                  <button
+                    type="button"
+                    onClick={() => openDeepLink(msg.embedUrl!, msg.embedUrl!)}
+                    className="btn-glass-secondary min-h-[34px] px-3 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Globe className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                    <span>Mở trang kết quả trực tiếp ↗</span>
+                  </button>
+                )}
+
                 {/* Map Search Re-open Button if message had webQuery */}
                 {msg.webQuery && (
                   <button
@@ -3780,6 +3955,16 @@ export const TabAssistant: React.FC<TabAssistantProps> = ({
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onFocus={(e) => {
+              const formEl = e.currentTarget.closest('form');
+              window.setTimeout(() => {
+                try {
+                  formEl?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+                } catch {
+                  // Ignore older WebView scroll options
+                }
+              }, 180);
+            }}
             disabled={!settings.assistantEnabled}
             placeholder={
               settings.assistantEnabled

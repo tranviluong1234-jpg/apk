@@ -63,7 +63,7 @@ export const FloatingToastBubble: React.FC = () => {
   const [diagnostics, setDiagnostics] = useState<AiDiagnosticEntry[]>([]);
 
   const progressBarRef = useRef<HTMLDivElement | null>(null);
-  const remainingRef = useRef<number>(5000);
+  const remainingRef = useRef<number>(2800);
   const startedAtRef = useRef<number>(0);
 
   useEffect(() => {
@@ -71,7 +71,7 @@ export const FloatingToastBubble: React.FC = () => {
       setExiting(false);
       setToast(next);
       if (next) {
-        remainingRef.current = Math.max(1200, next.durationMs || 5000);
+        remainingRef.current = Math.max(1200, next.durationMs || 2800);
       }
     });
     return unsub;
@@ -164,7 +164,7 @@ export const FloatingToastBubble: React.FC = () => {
           onMouseLeave={() => setPaused(false)}
           onFocus={() => setPaused(true)}
           onBlur={() => setPaused(false)}
-          className={`fixed top-[72px] left-1/2 z-[75] w-[min(94vw,430px)] -translate-x-1/2 overflow-hidden rounded-2xl border backdrop-blur-xl shadow-2xl transition-all duration-200 ${
+          className={`fixed top-[calc(max(6px,env(safe-area-inset-top))+4px)] left-1/2 z-[52] w-[min(90vw,390px)] -translate-x-1/2 overflow-hidden rounded-2xl border backdrop-blur-xl shadow-xl transition-all duration-200 ${
             styles.shell
           } ${exiting ? 'opacity-0 -translate-y-2 scale-[0.98]' : 'toast-slide-in opacity-100'}`}
         >

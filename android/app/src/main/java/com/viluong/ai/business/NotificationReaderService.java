@@ -149,6 +149,15 @@ public class NotificationReaderService extends NotificationListenerService {
         activeInstance = this;
         listenerConnected = true;
         Log.i(TAG, "NotificationListenerService connected");
+        NativeDiagnostics.record(
+            this,
+            "notification_reader",
+            "NotificationReaderService.onListenerConnected",
+            "listener_connected",
+            "INFO",
+            "NotificationListenerService connected and ready.",
+            ""
+        );
         ensureForegroundServiceAlive(this);
         AudioCoordinator coordinator = AudioCoordinator.getInstance(this);
         coordinator.refreshTtsConfigFromPrefs();
@@ -159,6 +168,15 @@ public class NotificationReaderService extends NotificationListenerService {
     public void onListenerDisconnected() {
         listenerConnected = false;
         Log.w(TAG, "NotificationListenerService disconnected - requesting rebind");
+        NativeDiagnostics.record(
+            this,
+            "notification_reader",
+            "NotificationReaderService.onListenerDisconnected",
+            "listener_disconnected",
+            "WARN",
+            "NotificationListenerService disconnected — requesting rebind.",
+            "NLS_DISCONNECTED"
+        );
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
                 requestRebind(new ComponentName(this, NotificationReaderService.class));
@@ -593,8 +611,7 @@ public class NotificationReaderService extends NotificationListenerService {
         }
 
         Bundle extras = notification.extras;
-        // Đã sửa: dùng key chuẩn "android.showChronometer" thay cho hằng số không tồn tại EXTRA_USES_CHRONOMETER
-        if (extras != null && extras.getBoolean("android.showChronometer", false)) {
+        if (extras != null && extras.getBoolean(Notification.EXTRA_USES_CHRONOMETER, false)) {
             AudioCoordinator.getInstance(this).stopIncomingCallAnnouncement();
             return;
         }
@@ -809,7 +826,18 @@ public class NotificationReaderService extends NotificationListenerService {
         } else {
             matchesMode = isPackageMonitored(pkg, monitored, disabled);
         }
-        if (!matchesMode) return;
+        if (!matchesMode) {
+            NativeDiagnostics.record(
+                this,
+                "notification_reader",
+                "NotificationReaderService.onNotificationPosted",
+                "notification_skipped",
+                "INFO",
+                "Skipped notification from " + appName + " (" + pkg + "): readMode=" + readMode + " does not match.",
+                "SKIP_MODE_FILTER"
+            );
+            return;
+        }
 
         long now = System.currentTimeMillis();
         int notifId = sbn.getId();
@@ -842,11 +870,14 @@ public class NotificationReaderService extends NotificationListenerService {
         String logLine = "Đã nhận thông báo: " + appName + " - " + displayContent + " - " + timeStr;
         Log.i(TAG, logLine);
 
-        String spoken = "Thông báo từ " + appName + ". " + sender + ": " + message;
+        String spoken = (!sender.isEmpty() && !"Thông báo".equals(sender) && !sender.equals(appName))
+            ? ("Thông báo từ " + appName + ". " + sender + ": " + message)
+            : ("Thông báo từ " + appName + ". " + message);
         recordRecentNotification(uniqueKey, notifId, postTime, pkg, appName, sender, message, logLine, spoken);
 
         boolean ttsEnabled = prefs.getBoolean(KEY_TTS_ENABLED, true) && !"off".equals(readMode);
-        boolean willSpeakNative = ttsEnabled && !shouldSuppressSpeechForDnd(this);
+        boolean suppressedByDnd = shouldSuppressSpeechForDnd(this);
+        boolean willSpeakNative = ttsEnabled && !suppressedByDnd;
 
         // Emit to WebView/JS immediately in parallel whether app is foreground, background, or locked
         ViLuongBridgePlugin.emitNotificationEvent(
@@ -866,8 +897,36 @@ public class NotificationReaderService extends NotificationListenerService {
         if (willSpeakNative) {
             AudioCoordinator coordinator = AudioCoordinator.getInstance(this);
             coordinator.enqueueNotificationSpeech(spoken, coordinator.isReplayBatchActive());
-        } else if (ttsEnabled) {
+            NativeDiagnostics.record(
+                this,
+                "notification_reader",
+                "NotificationReaderService.enqueueNotificationSpeech",
+                "notification_tts_enqueued",
+                "INFO",
+                "Enqueued native TTS for " + appName + " (pkg=" + pkg + ", len=" + spoken.length() + ")",
+                ""
+            );
+        } else if (ttsEnabled && suppressedByDnd) {
             Log.i(TAG, "Skipped notification TTS because Android Do Not Disturb is active and override toggle is OFF.");
+            NativeDiagnostics.record(
+                this,
+                "notification_reader",
+                "NotificationReaderService.onNotificationPosted",
+                "notification_skipped_dnd",
+                "WARN",
+                "Skipped TTS for " + appName + ": Device DND is active & readDuringDnd=false.",
+                "SKIP_DND"
+            );
+        } else {
+            NativeDiagnostics.record(
+                this,
+                "notification_reader",
+                "NotificationReaderService.onNotificationPosted",
+                "notification_skipped_tts_off",
+                "INFO",
+                "Notification logged without TTS for " + appName + " (ttsEnabled=" + ttsEnabled + ", readMode=" + readMode + ").",
+                "SKIP_TTS_OFF"
+            );
         }
     }
 

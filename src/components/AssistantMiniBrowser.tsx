@@ -72,6 +72,7 @@ import {
   createUnifiedSpeechRecCtor,
   EmbeddedBrowserEventPayload,
   getBridge,
+  isNativeAndroid,
   nativeCloseEmbeddedBrowser,
   nativeGoBackEmbeddedBrowser,
   nativeGoForwardEmbeddedBrowser,
@@ -81,9 +82,11 @@ import {
   nativePauseEmbeddedBrowserMedia,
   nativeReloadEmbeddedBrowser,
   nativeSetEmbeddedBrowserBounds,
+  nativeWebSearch,
   supportsNativeEmbeddedBrowser,
 } from '../utils/capacitorBridge';
 import { pauseMusicForExternalWebMedia } from '../services/mediaPlayerStore';
+import { searchLegalMedia } from '../services/mediaSearchService';
 import { registerBackModalHandler } from '../utils/backNavigation';
 import { showFloatingToast } from '../services/toastBus';
 
@@ -417,13 +420,67 @@ export const AssistantMiniBrowser = forwardRef<
         }
       } catch (err) {
         if (ctrl.signal.aborted) return;
+        const aborted = err instanceof Error && err.name === 'AbortError';
+        if (!aborted) {
+          try {
+            const [nativeRes, mediaFallback] = await Promise.all([
+              apiSource === 'youtube' || !isNativeAndroid()
+                ? Promise.resolve(null)
+                : nativeWebSearch(effectiveQ, 8),
+              apiSource === 'web'
+                ? Promise.resolve(null)
+                : searchLegalMedia(cleanQ, 'music', 6),
+            ]);
+            if (ctrl.signal.aborted) return;
+            const mappedWeb: RealWebSearchResult[] =
+              nativeRes?.ok && Array.isArray(nativeRes.results)
+                ? nativeRes.results.map((r) => ({
+                    title: r.title,
+                    url: r.url,
+                    domain: r.domain,
+                    snippet: r.snippet,
+                    sourcePlatform: r.sourcePlatform || 'web',
+                  }))
+                : [];
+            const mappedYt: RealYouTubeVideoResult[] = (mediaFallback?.playableItems || [])
+              .filter((m) => Boolean(m.youtubeVideoId))
+              .map((m) => ({
+                videoId: m.youtubeVideoId!,
+                title: m.title,
+                channel: m.artist,
+                channelTitle: m.artist,
+                thumbnailUrl: m.thumbnailUrl || '',
+                watchUrl: m.externalUrl,
+              }));
+
+            if (mappedWeb.length > 0 || mappedYt.length > 0 || nativeRes?.summary) {
+              updateTab(tabId, (prev) => ({
+                ...prev,
+                loadingSearch: false,
+                searchError: null,
+                webStatus:
+                  apiSource === 'youtube'
+                    ? prev.webStatus
+                    : mappedWeb.length > 0 || nativeRes?.summary
+                      ? 'live'
+                      : 'unavailable',
+                webSummary: apiSource === 'youtube' ? prev.webSummary : nativeRes?.summary,
+                webNotice: undefined,
+                webResults: apiSource === 'youtube' ? prev.webResults : mappedWeb,
+                youtubeResults: apiSource === 'web' ? prev.youtubeResults : mappedYt,
+              }));
+              return;
+            }
+          } catch {
+            // Fall through to honest error state below
+          }
+        }
         updateTab(tabId, (prev) => ({
           ...prev,
           loadingSearch: false,
-          searchError:
-            err instanceof Error && err.name === 'AbortError'
-              ? null
-              : 'Chưa kết nối được máy chủ tìm kiếm trực tuyến. Bạn vẫn có thể mở trực tiếp trang tìm kiếm công khai của từng nền tảng bên dưới.',
+          searchError: aborted
+            ? null
+            : 'Chưa kết nối được máy chủ tìm kiếm trực tuyến. Bạn vẫn có thể mở trực tiếp trang tìm kiếm công khai của từng nền tảng bên dưới.',
         }));
       }
     },
@@ -2132,15 +2189,21 @@ export const AssistantMiniBrowser = forwardRef<
               <p className="text-[11px] font-extrabold uppercase tracking-wide opacity-75">
                 Mở nhanh sàn chính thức
               </p>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                {visiblePlatformShortcuts.map((p) => {
+              <div className="grid grid-cols-6 sm:grid-cols-5 gap-2">
+                {visiblePlatformShortcuts.map((p, idx) => {
                   const homeUrl = buildPlatformSearchUrl(p.id, '', DEFAULT_BROWSER_FILTERS, customSources);
+                  const spanCls =
+                    visiblePlatformShortcuts.length === 5
+                      ? idx < 2
+                        ? 'col-span-3 sm:col-span-1'
+                        : 'col-span-2 sm:col-span-1'
+                      : 'col-span-3 sm:col-span-1';
                   return (
                     <button
                       key={p.id}
                       type="button"
                       onClick={() => openPageInternally(homeUrl, p.name, p.id)}
-                      className={`rounded-2xl p-2.5 text-left text-white bg-gradient-to-br ${p.accentClass} shadow-md hover:brightness-105 transition cursor-pointer`}
+                      className={`${spanCls} rounded-2xl p-2.5 text-left text-white bg-gradient-to-br ${p.accentClass} shadow-md hover:brightness-105 transition cursor-pointer`}
                     >
                       <p className="text-xs font-extrabold truncate">{p.name}</p>
                       <p className="text-[10px] opacity-85 truncate">{p.domain}</p>
@@ -2281,20 +2344,28 @@ export const AssistantMiniBrowser = forwardRef<
                   </p>
                   <span className="text-[10px] app-text-muted">Liên kết công khai</span>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  {visiblePlatformShortcuts.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => handleSelectSource(p.id)}
-                      className={`rounded-2xl p-2.5 text-left text-white bg-gradient-to-br ${p.accentClass} shadow-md hover:brightness-105 transition cursor-pointer`}
-                    >
-                      <p className="text-xs font-extrabold truncate">{p.name}</p>
-                      <p className="text-[10px] opacity-90 truncate">
-                        Tìm &ldquo;{activeTab.query}&rdquo;
-                      </p>
-                    </button>
-                  ))}
+                <div className="grid grid-cols-6 sm:grid-cols-5 gap-2">
+                  {visiblePlatformShortcuts.map((p, idx) => {
+                    const spanCls =
+                      visiblePlatformShortcuts.length === 5
+                        ? idx < 2
+                          ? 'col-span-3 sm:col-span-1'
+                          : 'col-span-2 sm:col-span-1'
+                        : 'col-span-3 sm:col-span-1';
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => handleSelectSource(p.id)}
+                        className={`${spanCls} rounded-2xl p-2.5 text-left text-white bg-gradient-to-br ${p.accentClass} shadow-md hover:brightness-105 transition cursor-pointer`}
+                      >
+                        <p className="text-xs font-extrabold truncate">{p.name}</p>
+                        <p className="text-[10px] opacity-90 truncate">
+                          Tìm &ldquo;{activeTab.query}&rdquo;
+                        </p>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}

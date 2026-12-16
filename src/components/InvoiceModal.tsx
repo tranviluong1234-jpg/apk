@@ -480,7 +480,8 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
         ].filter(Boolean);
         return (
           <span className="inline-flex flex-wrap items-center gap-1.5">
-            <span>{formatVND(detail.amount)} (Chuyển khoản)</span>
+            <span className="whitespace-nowrap">{formatVND(detail.amount)}</span>{' '}
+            <span>(Chuyển khoản)</span>
             {printOptions.includeBankLogo &&
               detail.bankLogo &&
               bankTextParts.length > 0 && (
@@ -501,19 +502,55 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
           </span>
         );
       }
-      return <span>{formatVND(detail.amount)} (Tiền mặt)</span>;
+      return (
+        <span>
+          <span className="whitespace-nowrap">{formatVND(detail.amount)}</span> (Tiền mặt)
+        </span>
+      );
     }
 
     return (
       <span>
-        {formatVND(fallbackAmt)} ({fallbackMethodLabel})
+        <span className="whitespace-nowrap">{formatVND(fallbackAmt)}</span> ({fallbackMethodLabel})
+      </span>
+    );
+  };
+
+  const shippingPayerLabel = order.shippingPayer === 'owner' ? 'Chủ trả' : 'Khách trả';
+  const shippingPayMethodLabel =
+    order.shippingPaymentMethod === 'transfer' ? 'Chuyển khoản' : 'Tiền mặt';
+
+  const renderShippingDetailLine = () => {
+    const shipBank = order.paymentShipping;
+    const shipBankParts = shipBank
+      ? [shipBank.bankName?.trim(), shipBank.accountNumber?.trim(), shipBank.accountName?.trim()].filter(Boolean)
+      : [];
+    return (
+      <span className="inline-flex flex-wrap items-center gap-1.5">
+        <span className="whitespace-nowrap font-bold">{formatVND(order.shippingFee)}</span>
+        <span className="text-[12.5px] text-[#334155]">
+          ({shippingPayerLabel} · {shippingPayMethodLabel}
+          {order.shippingPaymentMethod === 'transfer' && shipBankParts.length > 0
+            ? ` — ${shipBankParts.join(' - ')}`
+            : ''}
+          )
+        </span>
       </span>
     );
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-md overflow-y-auto p-3 sm:p-6">
-      <div className="max-w-2xl mx-auto space-y-3">
+    <div
+      className={`fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-md p-3 sm:p-6 ${
+        printModalOpen ? 'overflow-hidden' : 'overflow-y-auto'
+      }`}
+    >
+      <div
+        aria-hidden={printModalOpen}
+        className={`max-w-2xl mx-auto space-y-3 ${
+          printModalOpen ? 'invisible pointer-events-none select-none' : ''
+        }`}
+      >
         {/* Top Controls Outside Print / JPG Capture Area */}
         <div className="no-print space-y-2.5">
           <div>
@@ -604,21 +641,21 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={handleSavePdf}
               disabled={savingPdf}
-              className="btn-glass-secondary min-h-[42px] px-3.5 py-2 text-xs sm:text-sm font-bold inline-flex items-center gap-2 cursor-pointer bg-white/85 text-slate-900 disabled:opacity-60"
+              className="btn-glass-secondary min-h-[44px] px-3 py-2 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer bg-white/85 text-slate-900 disabled:opacity-60"
             >
               <Icon3D name="pdf" size={28} />
-              <span>{savingPdf ? 'Đang tạo PDF...' : 'Lưu PDF (.pdf)'}</span>
+              <span>{savingPdf ? 'Đang tạo PDF...' : 'Lưu PDF'}</span>
             </button>
 
             <button
               type="button"
               onClick={() => setPrintModalOpen(true)}
-              className="btn-glass-secondary min-h-[42px] px-3.5 py-2 text-xs sm:text-sm font-bold inline-flex items-center gap-2 cursor-pointer bg-white/85 text-slate-900"
+              className="btn-glass-secondary min-h-[44px] px-3 py-2 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer bg-white/85 text-slate-900"
             >
               <Icon3D name="print" size={28} />
               <span>In phiếu</span>
@@ -628,7 +665,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
               type="button"
               onClick={handleSaveJpg}
               disabled={savingJpg}
-              className="btn-glass-3d min-h-[42px] px-3.5 py-2 text-xs sm:text-sm font-bold inline-flex items-center gap-2 cursor-pointer disabled:opacity-60"
+              className="btn-glass-3d min-h-[44px] px-3 py-2 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60"
             >
               <Icon3D name="camera" size={28} />
               <span>{savingJpg ? 'Đang chụp JPG...' : 'Lưu đơn JPG'}</span>
@@ -637,7 +674,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="btn-glass-secondary min-h-[42px] px-4 py-2 text-xs sm:text-sm font-bold cursor-pointer bg-white/85 text-slate-900"
+              className="btn-glass-secondary min-h-[44px] px-4 py-2 text-xs sm:text-sm font-bold inline-flex items-center justify-center whitespace-nowrap cursor-pointer bg-white/85 text-slate-900"
             >
               Đóng
             </button>
@@ -799,7 +836,11 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
           ref={sheetRef}
           id="invoice-print-sheet"
           className={`bg-[#ffffff] text-[#000000] rounded-2xl shadow-2xl font-sans ${
-            activeTemplateId === 'thermal_k80' ? 'p-5 sm:p-6 max-w-[410px] mx-auto' : 'p-6 sm:p-8'
+            activeTemplateId === 'thermal_k80'
+              ? 'p-5 sm:p-6 max-w-[410px] mx-auto'
+              : activeTemplateId === 'compact_k58'
+                ? 'p-4 max-w-[315px] mx-auto'
+                : 'p-6 sm:p-8'
           }`}
           style={{
             fontFamily:
@@ -1037,13 +1078,13 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                         {showPriceShipping && (
                           <tr className="border-t border-[#e2e8f0]">
                             <td className="px-3 py-2 font-semibold text-[#334155]">Phí vận chuyển</td>
-                            <td className="px-3 py-2 text-right font-bold">{formatVND(order.shippingFee)}</td>
+                            <td className="px-3 py-2 text-right font-bold">{renderShippingDetailLine()}</td>
                           </tr>
                         )}
                         {showPriceTotal && (
                           <tr className="border-t border-[#e2e8f0] bg-[#f8fafc]">
                             <td className="px-3 py-2 font-bold text-[#0f172a]">Giá máy / Tổng đơn</td>
-                            <td className="px-3 py-2 text-right font-extrabold text-[#1d4ed8]">
+                            <td className="px-3 py-2 text-right font-extrabold text-[#1d4ed8] whitespace-nowrap">
                               {formatVND(order.totalPrice)}
                             </td>
                           </tr>
@@ -1162,15 +1203,15 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   {hasAnyVisiblePrice && (
                     <div className="space-y-1.5 pb-2.5 border-b border-dashed border-[#64748b] tabular-nums">
                       {showPriceShipping && (
-                        <div className="flex justify-between gap-2">
+                        <div className="flex flex-wrap justify-between gap-2">
                           <span>Phí ship:</span>
-                          <span className="font-bold">{formatVND(order.shippingFee)}</span>
+                          {renderShippingDetailLine()}
                         </div>
                       )}
                       {showPriceTotal && (
                         <div className="flex justify-between gap-2 text-[14px] font-extrabold">
                           <span>GIÁ MÁY:</span>
-                          <span>{formatVND(order.totalPrice)}</span>
+                          <span className="whitespace-nowrap">{formatVND(order.totalPrice)}</span>
                         </div>
                       )}
                       {showDepositLine && (
@@ -1286,15 +1327,15 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   {hasAnyVisiblePrice && (
                     <div className="border border-[#cbd5e1] rounded-xl p-4 space-y-2 text-[14px] tabular-nums">
                       {showPriceShipping && (
-                        <div className="flex justify-between">
+                        <div className="flex flex-wrap justify-between gap-1.5">
                           <span className="font-semibold text-[#475569]">Phí vận chuyển:</span>
-                          <span className="font-bold">{formatVND(order.shippingFee)}</span>
+                          {renderShippingDetailLine()}
                         </div>
                       )}
                       {showPriceTotal && (
                         <div className="flex justify-between text-[15px] font-extrabold">
                           <span>Giá máy / Tổng tiền:</span>
-                          <span className="text-[#0f766e]">{formatVND(order.totalPrice)}</span>
+                          <span className="text-[#0f766e] whitespace-nowrap">{formatVND(order.totalPrice)}</span>
                         </div>
                       )}
                       {showDepositLine && (
@@ -1405,15 +1446,15 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   {hasAnyVisiblePrice && (
                     <div className="border-t-2 border-b-2 border-[#e2e8f0] py-4 space-y-2 text-[14.5px] tabular-nums">
                       {showPriceShipping && (
-                        <div className="flex justify-between">
+                        <div className="flex flex-wrap justify-between gap-1.5">
                           <span className="text-[#475569] font-semibold">Phí vận chuyển</span>
-                          <span className="font-bold">{formatVND(order.shippingFee)}</span>
+                          {renderShippingDetailLine()}
                         </div>
                       )}
                       {showPriceTotal && (
                         <div className="flex justify-between">
                           <span className="text-[#475569] font-semibold">Giá máy / Tổng đơn</span>
-                          <span className="font-extrabold text-[16px] text-[#0f172a]">
+                          <span className="font-extrabold text-[16px] text-[#0f172a] whitespace-nowrap">
                             {formatVND(order.totalPrice)}
                           </span>
                         </div>
@@ -1449,6 +1490,416 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                     <p className="text-[15px] font-extrabold text-[#0f172a]">
                       {ownerNameDisplay}
                     </p>
+                  </div>
+                  {renderFragileNoticeBlock(false)}
+                </div>
+              );
+            }
+
+            /* TEMPLATE 6: RED VAT / COMPANY INVOICE */
+            if (activeTemplateId === 'red_vat') {
+              return (
+                <div className="border-2 border-[#b91c1c] p-4 sm:p-5 space-y-4 text-[#0f172a]">
+                  {showSalesHeader && (
+                    <div className="flex items-center justify-between gap-3 pb-3 border-b-2 border-[#b91c1c]">
+                      <div className="flex items-center gap-3 min-w-0">
+                        {renderShopLogo('w-14 h-14')}
+                        <div className="min-w-0">
+                          <p className="text-[12px] font-extrabold uppercase tracking-wider text-[#b91c1c]">
+                            {shopNameDisplay}
+                          </p>
+                          <h1 className="text-[20px] sm:text-[23px] font-black uppercase text-[#991b1b]">
+                            HÓA ĐƠN BÁN HÀNG
+                          </h1>
+                          {(shopPhoneDisplay || shopAddressDisplay) && (
+                            <p className="text-[11px] text-[#475569]">
+                              {[shopPhoneDisplay ? `ĐT: ${shopPhoneDisplay}` : '', shopAddressDisplay]
+                                .filter(Boolean)
+                                .join(' • ')}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      {(hasOrderCode || displayDeliveryDate) && (
+                        <div className="text-right text-[12px] shrink-0 bg-[#fef2f2] border border-[#fecaca] px-2.5 py-1.5 rounded">
+                          {hasOrderCode && <p className="font-extrabold text-[#991b1b]">{displayOrderCode}</p>}
+                          {displayDeliveryDate && <p className="text-[#475569]">Ngày: {displayDeliveryDate}</p>}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {hasCustomerInfoGrid && (
+                    <div className="space-y-1.5 text-[14px] bg-[#fffafa] border border-[#fecaca] rounded-lg p-3">
+                      {(hasCustomerName || hasPhone) && (
+                        <p><span className="font-bold text-[#991b1b]">Đơn vị / Khách hàng:</span> {order.customerName?.trim()}{hasPhone ? ` — ${order.phone.trim()}` : ''}</p>
+                      )}
+                      {hasAddress && <p><span className="font-bold text-[#991b1b]">Địa chỉ giao:</span> {order.address.trim()}</p>}
+                      {hasProductName && <p><span className="font-bold text-[#991b1b]">Tên hàng hóa / Máy:</span> <span className="font-bold">{order.productName.trim()}</span></p>}
+                      {showWarrantyLine && <p><span className="font-bold text-[#991b1b]">Thời hạn bảo hành:</span> {order.warranty?.trim()}</p>}
+                    </div>
+                  )}
+
+                  {order.productImage && printOptions.includeImage && (
+                    <div className="flex items-center gap-3">
+                      <img src={order.productImage} alt={order.productName} className="w-[74px] h-[102px] rounded-lg object-cover border border-[#fecaca]" referrerPolicy="no-referrer" />
+                    </div>
+                  )}
+
+                  {hasAnyVisiblePrice && (
+                    <div className="border border-[#fca5a5] rounded-lg overflow-hidden text-[14px] tabular-nums">
+                      {showPriceShipping && (
+                        <div className="flex flex-wrap justify-between gap-2 px-3 py-2 border-b border-[#fee2e2]">
+                          <span className="font-semibold text-[#7f1d1d]">Phí vận chuyển</span>
+                          {renderShippingDetailLine()}
+                        </div>
+                      )}
+                      {showPriceTotal && (
+                        <div className="flex justify-between px-3 py-2 border-b border-[#fee2e2] bg-[#fef2f2] font-extrabold text-[#991b1b]">
+                          <span>Thành tiền</span>
+                          <span className="whitespace-nowrap">{formatVND(order.totalPrice)}</span>
+                        </div>
+                      )}
+                      {showDepositLine && (
+                        <div className="flex flex-wrap justify-between gap-2 px-3 py-2 border-b border-[#fee2e2]">
+                          <span className="font-semibold text-[#7f1d1d]">Đã cọc / Tạm ứng</span>
+                          {renderPaymentDetailLine(order.paymentDeposit, effectiveDepositAmt, depositMethodLabel)}
+                        </div>
+                      )}
+                      {showRemainingLine && (
+                        <div className="flex flex-wrap justify-between gap-2 px-3 py-2 bg-[#fff1f2] font-extrabold text-[#b91c1c]">
+                          <span>Còn phải thanh toán</span>
+                          {renderPaymentDetailLine(order.paymentRemaining, effectiveRemainingAmt, remainingMethodLabel)}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="pt-2 grid grid-cols-2 gap-4 text-center">
+                    <div className="flex flex-col items-center justify-between min-h-[100px]">
+                      <p className="text-[13px] font-bold text-[#991b1b]">Người mua hàng</p>
+                      <p className="text-[11px] text-[#64748b] italic">(Ký, ghi rõ họ tên)</p>
+                    </div>
+                    <div className="flex flex-col items-center">
+                      <p className="text-[13px] font-bold text-[#991b1b]">Người bán hàng</p>
+                      {renderSignatureGraphic()}
+                      <p className="text-[14px] font-bold">{ownerNameDisplay}</p>
+                    </div>
+                  </div>
+                  {renderFragileNoticeBlock(false)}
+                </div>
+              );
+            }
+
+            /* TEMPLATE 7: GOLD VIP WARRANTY */
+            if (activeTemplateId === 'warranty_gold') {
+              return (
+                <div className="border-2 border-[#b45309] rounded-xl p-4 sm:p-5 space-y-4 text-[#0f172a]">
+                  {showSalesHeader && (
+                    <div className="rounded-xl bg-[#fffbeb] border border-[#f59e0b] p-3.5 flex items-center justify-between gap-3">
+                      <div>
+                        <p className="text-[11px] font-black uppercase tracking-widest text-[#b45309]">{shopNameDisplay}</p>
+                        <h1 className="text-[19px] sm:text-[22px] font-black uppercase text-[#78350f]">
+                          PHIẾU BẢO HÀNH VÀNG VIP
+                        </h1>
+                        {(hasOrderCode || displayDeliveryDate) && (
+                          <p className="text-[12px] font-semibold text-[#92400e]">
+                            {hasOrderCode ? `Mã: ${displayOrderCode}` : ''}
+                            {hasOrderCode && displayDeliveryDate ? ' • ' : ''}
+                            {displayDeliveryDate ? `Ngày giao: ${displayDeliveryDate}` : ''}
+                          </p>
+                        )}
+                      </div>
+                      {renderShopLogo('w-14 h-14')}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-3 items-start text-[14px]">
+                    <div className="space-y-1.5">
+                      {(hasCustomerName || hasPhone) && (
+                        <p><span className="font-bold text-[#92400e]">Khách VIP:</span> <span className="font-bold">{order.customerName?.trim()}</span>{hasPhone ? ` (${order.phone.trim()})` : ''}</p>
+                      )}
+                      {hasAddress && <p><span className="font-bold text-[#92400e]">Địa chỉ:</span> {order.address.trim()}</p>}
+                      {hasProductName && <p><span className="font-bold text-[#92400e]">Thiết bị:</span> <span className="font-extrabold">{order.productName.trim()}</span></p>}
+                      {showWarrantyLine && (
+                        <p className="inline-block px-2.5 py-1 rounded-lg bg-[#b45309] text-[#ffffff] text-[12.5px] font-extrabold">
+                          Bảo hành chính hãng: {order.warranty?.trim()}
+                        </p>
+                      )}
+                    </div>
+                    {order.productImage && printOptions.includeImage && (
+                      <img src={order.productImage} alt={order.productName} className="w-[78px] h-[108px] rounded-xl object-cover border-2 border-[#f59e0b]" referrerPolicy="no-referrer" />
+                    )}
+                  </div>
+
+                  {hasAnyVisiblePrice && (
+                    <div className="bg-[#fffbeb] border border-[#fcd34d] rounded-xl p-3.5 space-y-2 text-[14px] tabular-nums">
+                      {showPriceShipping && (
+                        <div className="flex flex-wrap justify-between gap-2">
+                          <span className="font-semibold text-[#92400e]">Phí vận chuyển</span>
+                          {renderShippingDetailLine()}
+                        </div>
+                      )}
+                      {showPriceTotal && (
+                        <div className="flex justify-between font-extrabold text-[15px]">
+                          <span>Giá máy / Tổng tiền</span>
+                          <span className="text-[#92400e] whitespace-nowrap">{formatVND(order.totalPrice)}</span>
+                        </div>
+                      )}
+                      {showDepositLine && (
+                        <div className="flex flex-wrap justify-between gap-1.5 pt-1 border-t border-[#fde68a]">
+                          <span className="font-semibold text-[#92400e]">Tiền cọc</span>
+                          {renderPaymentDetailLine(order.paymentDeposit, effectiveDepositAmt, depositMethodLabel)}
+                        </div>
+                      )}
+                      {showRemainingLine && (
+                        <div className="flex flex-wrap justify-between gap-1.5 pt-1 border-t border-[#fde68a] font-extrabold">
+                          <span>Còn lại thanh toán</span>
+                          {renderPaymentDetailLine(order.paymentRemaining, effectiveRemainingAmt, remainingMethodLabel)}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="pt-1 flex flex-col items-end text-right">
+                    <p className="text-[13.5px] font-bold text-[#78350f]">Đại diện bảo hành &amp; Xác nhận</p>
+                    {renderSignatureGraphic()}
+                    <p className="text-[15px] font-extrabold text-[#92400e]">{ownerNameDisplay}</p>
+                  </div>
+                  {renderFragileNoticeBlock(false)}
+                </div>
+              );
+            }
+
+            /* TEMPLATE 8: COD SHIPPING LABEL */
+            if (activeTemplateId === 'cod_shipping') {
+              return (
+                <div className="border-2 border-dashed border-[#ea580c] rounded-xl p-4 sm:p-5 space-y-3.5 text-[#0f172a]">
+                  {showSalesHeader && (
+                    <div className="flex items-center justify-between gap-3 pb-2.5 border-b-2 border-[#ea580c]">
+                      <div>
+                        <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#ea580c]">{shopNameDisplay}</p>
+                        <h1 className="text-[20px] sm:text-[23px] font-black uppercase text-[#9a3412]">
+                          PHIẾU GIAO HÀNG &amp; COD
+                        </h1>
+                      </div>
+                      {hasOrderCode && (
+                        <div className="px-3 py-1.5 rounded-lg bg-[#fff7ed] border border-[#fdba74] text-right">
+                          <p className="text-[10px] font-bold uppercase text-[#c2410c]">MÃ VẬN ĐƠN</p>
+                          <p className="text-[15px] font-black text-[#9a3412]">{displayOrderCode}</p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[13.5px]">
+                    <div className="rounded-lg bg-[#fff7ed] border border-[#fed7aa] p-3 space-y-1">
+                      <p className="text-[11px] font-extrabold uppercase text-[#c2410c]">NGƯỜI GỬI</p>
+                      <p className="font-bold">{shopNameDisplay}</p>
+                      {shopPhoneDisplay && <p>ĐT: {shopPhoneDisplay}</p>}
+                      {shopAddressDisplay && <p className="text-[12px] text-[#475569]">{shopAddressDisplay}</p>}
+                    </div>
+                    <div className="rounded-lg bg-[#f8fafc] border-2 border-[#0f172a] p-3 space-y-1">
+                      <p className="text-[11px] font-extrabold uppercase text-[#0f172a]">NGƯỜI NHẬN</p>
+                      <p className="font-extrabold text-[15px]">{order.customerName?.trim()}</p>
+                      {hasPhone && <p className="font-extrabold text-[#ea580c]">SĐT: {order.phone.trim()}</p>}
+                      {hasAddress && <p className="font-medium">{order.address.trim()}</p>}
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-[#cbd5e1] p-3 flex items-center justify-between gap-3">
+                    <div className="space-y-1 text-[13.5px]">
+                      {hasProductName && <p><span className="font-bold">Hàng hóa:</span> {order.productName.trim()}</p>}
+                      {displayDeliveryDate && <p><span className="font-bold">Ngày giao:</span> {displayDeliveryDate}</p>}
+                      {showWarrantyLine && <p><span className="font-bold">Bảo hành:</span> {order.warranty?.trim()}</p>}
+                    </div>
+                    {order.productImage && printOptions.includeImage && (
+                      <img src={order.productImage} alt={order.productName} className="w-[68px] h-[92px] rounded-lg object-cover border border-[#cbd5e1] shrink-0" referrerPolicy="no-referrer" />
+                    )}
+                  </div>
+
+                  {hasAnyVisiblePrice && (
+                    <div className="rounded-xl bg-[#fff7ed] border-2 border-[#ea580c] p-3.5 space-y-1.5 text-[14px] tabular-nums">
+                      {showPriceShipping && (
+                        <div className="flex flex-wrap justify-between gap-2">
+                          <span className="font-bold text-[#9a3412]">Phí vận chuyển:</span>
+                          {renderShippingDetailLine()}
+                        </div>
+                      )}
+                      {showPriceTotal && (
+                        <div className="flex justify-between">
+                          <span className="font-bold">Giá trị đơn:</span>
+                          <span className="font-bold whitespace-nowrap">{formatVND(order.totalPrice)}</span>
+                        </div>
+                      )}
+                      {showDepositLine && (
+                        <div className="flex flex-wrap justify-between gap-1.5">
+                          <span className="font-bold">Đã cọc trước:</span>
+                          {renderPaymentDetailLine(order.paymentDeposit, effectiveDepositAmt, depositMethodLabel)}
+                        </div>
+                      )}
+                      {showRemainingLine && (
+                        <div className="flex flex-wrap justify-between gap-1.5 pt-2 border-t border-[#fdba74] text-[17px] font-black text-[#c2410c]">
+                          <span>TIỀN THU HỘ (COD):</span>
+                          {renderPaymentDetailLine(order.paymentRemaining, effectiveRemainingAmt, remainingMethodLabel)}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {renderFragileNoticeBlock(false)}
+                </div>
+              );
+            }
+
+            /* TEMPLATE 9: COMPACT K58 MINI BILL */
+            if (activeTemplateId === 'compact_k58') {
+              return (
+                <div className="space-y-2 text-[12px] text-[#000000] font-mono">
+                  {showSalesHeader && (
+                    <div className="text-center border-b border-dashed border-[#475569] pb-2 space-y-0.5">
+                      <p className="text-[14px] font-black uppercase">{shopNameDisplay}</p>
+                      <p className="text-[11px] font-bold">PHIẾU TÍNH TIỀN</p>
+                      {shopPhoneDisplay && <p className="text-[10px]">ĐT: {shopPhoneDisplay}</p>}
+                    </div>
+                  )}
+                  <div className="space-y-0.5 border-b border-dashed border-[#475569] pb-2">
+                    {hasOrderCode && <p><span className="font-bold">Đơn:</span> {displayOrderCode}</p>}
+                    {displayDeliveryDate && <p><span className="font-bold">Giao:</span> {displayDeliveryDate}</p>}
+                    {hasCustomerName && <p><span className="font-bold">KH:</span> {order.customerName?.trim()}</p>}
+                    {hasPhone && <p><span className="font-bold">SĐT:</span> {order.phone.trim()}</p>}
+                    {hasProductName && <p><span className="font-bold">SP:</span> {order.productName.trim()}</p>}
+                    {showWarrantyLine && <p><span className="font-bold">BH:</span> {order.warranty?.trim()}</p>}
+                  </div>
+                  {hasAnyVisiblePrice && (
+                    <div className="space-y-1 border-b border-dashed border-[#475569] pb-2 tabular-nums">
+                      {showPriceShipping && (
+                        <div className="flex justify-between gap-1">
+                          <span>Ship ({shippingPayerLabel}):</span>
+                          <span className="font-bold whitespace-nowrap">{formatVND(order.shippingFee)}</span>
+                        </div>
+                      )}
+                      {showPriceTotal && (
+                        <div className="flex justify-between gap-1 font-extrabold">
+                          <span>Tổng:</span>
+                          <span className="whitespace-nowrap">{formatVND(order.totalPrice)}</span>
+                        </div>
+                      )}
+                      {showDepositLine && (
+                        <div className="flex justify-between gap-1">
+                          <span>Cọc:</span>
+                          <span className="whitespace-nowrap">{formatVND(effectiveDepositAmt)}</span>
+                        </div>
+                      )}
+                      {showRemainingLine && (
+                        <div className="flex justify-between gap-1 text-[13px] font-black">
+                          <span>Còn lại:</span>
+                          <span className="whitespace-nowrap">{formatVND(effectiveRemainingAmt)}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <div className="text-center pt-1">
+                    <p className="font-bold">{ownerNameDisplay}</p>
+                    <p className="text-[10px] text-[#475569]">Cảm ơn quý khách!</p>
+                  </div>
+                  {renderFragileNoticeBlock(true)}
+                </div>
+              );
+            }
+
+            /* TEMPLATE 10: MODERN QR PAYMENT */
+            if (activeTemplateId === 'modern_qr') {
+              const qrBankName = order.paymentRemaining?.bankName || order.paymentDeposit?.bankName || order.bankName || 'Ngân hàng VĨ LƯƠNG';
+              const qrAccount = order.paymentRemaining?.accountNumber || order.paymentDeposit?.accountNumber || order.bankAccountNumber || '168889999';
+              const qrOwner = order.paymentRemaining?.accountName || order.paymentDeposit?.accountName || order.bankAccountOwner || 'TRAN VI LUONG';
+              return (
+                <div className="space-y-4 text-[#0f172a]">
+                  {showSalesHeader && (
+                    <div className="rounded-xl bg-[#0284c7] text-[#ffffff] p-4 flex items-center justify-between gap-3">
+                      <div>
+                        <p className="text-[11px] font-bold uppercase tracking-widest text-[#e0f2fe]">{shopNameDisplay}</p>
+                        <h1 className="text-[20px] sm:text-[23px] font-black uppercase">
+                          PHIẾU THANH TOÁN &amp; QR
+                        </h1>
+                        {(hasOrderCode || displayDeliveryDate) && (
+                          <p className="text-[12px] text-[#e0f2fe]">
+                            {hasOrderCode ? displayOrderCode : ''}{hasOrderCode && displayDeliveryDate ? ' • ' : ''}{displayDeliveryDate}
+                          </p>
+                        )}
+                      </div>
+                      {renderShopLogo('w-14 h-14')}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-3 items-center bg-[#f0f9ff] border border-[#bae6fd] rounded-xl p-3.5 text-[14px]">
+                    <div className="space-y-1">
+                      {(hasCustomerName || hasPhone) && (
+                        <p><span className="font-bold text-[#0369a1]">Khách hàng:</span> <span className="font-bold">{order.customerName?.trim()}</span>{hasPhone ? ` (${order.phone.trim()})` : ''}</p>
+                      )}
+                      {hasAddress && <p><span className="font-bold text-[#0369a1]">Địa chỉ:</span> {order.address.trim()}</p>}
+                      {hasProductName && <p><span className="font-bold text-[#0369a1]">Máy:</span> <span className="font-bold">{order.productName.trim()}</span></p>}
+                      {showWarrantyLine && <p><span className="font-bold text-[#0369a1]">Bảo hành:</span> {order.warranty?.trim()}</p>}
+                    </div>
+                    {order.productImage && printOptions.includeImage && (
+                      <img src={order.productImage} alt={order.productName} className="w-[76px] h-[104px] rounded-xl object-cover border border-[#7dd3fc]" referrerPolicy="no-referrer" />
+                    )}
+                  </div>
+
+                  {hasAnyVisiblePrice && (
+                    <div className="border border-[#cbd5e1] rounded-xl p-3.5 space-y-2 text-[14px] tabular-nums">
+                      {showPriceShipping && (
+                        <div className="flex flex-wrap justify-between gap-2">
+                          <span className="font-semibold text-[#475569]">Phí vận chuyển:</span>
+                          {renderShippingDetailLine()}
+                        </div>
+                      )}
+                      {showPriceTotal && (
+                        <div className="flex justify-between font-extrabold">
+                          <span>Giá máy / Tổng tiền:</span>
+                          <span className="text-[#0284c7] whitespace-nowrap">{formatVND(order.totalPrice)}</span>
+                        </div>
+                      )}
+                      {showDepositLine && (
+                        <div className="flex flex-wrap justify-between gap-1.5 pt-1 border-t border-[#e2e8f0]">
+                          <span className="font-semibold text-[#475569]">Tiền cọc:</span>
+                          {renderPaymentDetailLine(order.paymentDeposit, effectiveDepositAmt, depositMethodLabel)}
+                        </div>
+                      )}
+                      {showRemainingLine && (
+                        <div className="flex flex-wrap justify-between gap-1.5 pt-1 border-t border-[#e2e8f0] font-extrabold text-[15px]">
+                          <span>Thanh toán còn lại:</span>
+                          {renderPaymentDetailLine(order.paymentRemaining, effectiveRemainingAmt, remainingMethodLabel)}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-[auto_1fr_auto] items-center gap-3 rounded-xl border border-[#7dd3fc] bg-[#f8fafc] p-3">
+                    <svg width="68" height="68" viewBox="0 0 28 28" className="rounded bg-white p-1 border border-[#cbd5e1] shrink-0">
+                      <rect x="2" y="2" width="8" height="8" fill="#0f172a" />
+                      <rect x="4" y="4" width="4" height="4" fill="#ffffff" />
+                      <rect x="5" y="5" width="2" height="2" fill="#0284c7" />
+                      <rect x="18" y="2" width="8" height="8" fill="#0f172a" />
+                      <rect x="20" y="4" width="4" height="4" fill="#ffffff" />
+                      <rect x="21" y="5" width="2" height="2" fill="#0284c7" />
+                      <rect x="2" y="18" width="8" height="8" fill="#0f172a" />
+                      <rect x="4" y="20" width="4" height="4" fill="#ffffff" />
+                      <rect x="5" y="21" width="2" height="2" fill="#0284c7" />
+                      <rect x="12" y="4" width="2" height="2" fill="#0f172a" />
+                      <rect x="12" y="10" width="4" height="4" fill="#0f172a" />
+                      <rect x="18" y="14" width="4" height="4" fill="#0f172a" />
+                      <rect x="14" y="18" width="4" height="4" fill="#0284c7" />
+                      <rect x="22" y="22" width="4" height="4" fill="#0f172a" />
+                    </svg>
+                    <div className="min-w-0 text-[12px] space-y-0.5">
+                      <p className="font-extrabold text-[#0369a1]">THÔNG TIN CHUYỂN KHOẢN</p>
+                      <p className="font-bold truncate">{qrBankName} · {qrAccount}</p>
+                      <p className="text-[#475569] truncate">Chủ TK: {qrOwner}</p>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <p className="text-[11px] font-bold text-[#475569]">Xác nhận</p>
+                      <p className="text-[13px] font-extrabold">{ownerNameDisplay}</p>
+                    </div>
                   </div>
                   {renderFragileNoticeBlock(false)}
                 </div>
@@ -1541,16 +1992,16 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                 {hasAnyVisiblePrice && (
                   <div className="space-y-2 text-[15px] leading-snug text-[#000000] tabular-nums">
                     {showPriceShipping && (
-                      <p>
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-bold">Phí vận chuyển:</span>{' '}
-                        {formatVND(order.shippingFee)}
-                      </p>
+                        {renderShippingDetailLine()}
+                      </div>
                     )}
 
                     {showPriceTotal && (
                       <p>
                         <span className="font-bold">Giá máy / Tổng tiền:</span>{' '}
-                        {formatVND(order.totalPrice)}
+                        <span className="whitespace-nowrap">{formatVND(order.totalPrice)}</span>
                       </p>
                     )}
 

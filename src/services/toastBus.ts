@@ -20,7 +20,7 @@ export interface FloatingToastPayload {
 
 type ToastListener = (toast: FloatingToastPayload | null) => void;
 
-const DEFAULT_TOAST_DURATION_MS = 5000;
+const DEFAULT_TOAST_DURATION_MS = 2800;
 
 let activeToast: FloatingToastPayload | null = null;
 const listeners = new Set<ToastListener>();
@@ -49,7 +49,7 @@ export function triggerOpenDiagnosticsDrawer(): void {
 
 /**
  * Displays a single floating toast bubble (immediately replacing any previous toast, never stacking).
- * Automatically dismisses after 5 seconds by default.
+ * Automatically dismisses cleanly after 2.5-3 seconds by default.
  */
 export function showFloatingToast(input: {
   severity?: ToastSeverity;
@@ -60,12 +60,16 @@ export function showFloatingToast(input: {
   showDiagnosticsButton?: boolean;
   actions?: ToastAction[];
 }): FloatingToastPayload {
+  const defaultMs =
+    !input.actions?.length && !input.showDiagnosticsButton && (input.severity === 'info' || input.severity === 'success' || !input.severity)
+      ? 2500
+      : DEFAULT_TOAST_DURATION_MS;
   const next: FloatingToastPayload = {
     id: `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     severity: input.severity || 'info',
     title: input.title,
     message: input.message,
-    durationMs: input.durationMs ?? DEFAULT_TOAST_DURATION_MS,
+    durationMs: input.durationMs ?? defaultMs,
     details: input.details,
     showDiagnosticsButton: input.showDiagnosticsButton,
     actions: input.actions,

@@ -36,6 +36,7 @@ export interface InventoryItem {
   name: string;
   price: number;
   stock: number;
+  lowStockThreshold?: number;
   imageUrl?: string;
   condition?: string;
   createdAt: string;
@@ -53,6 +54,8 @@ export interface Order {
   depositAmount: number;
   depositMethod: PaymentMethod;
   shippingFee: number;
+  shippingPayer?: 'customer' | 'owner';
+  shippingPaymentMethod?: PaymentMethod;
   remainingAmount: number;
   remainingMethod: RemainingMethod;
   deliveryDate: string;
@@ -62,6 +65,7 @@ export interface Order {
   bankAccountOwner?: string;
   paymentDeposit?: PaymentDetail;
   paymentRemaining?: PaymentDetail;
+  paymentShipping?: PaymentDetail;
   warranty?: string;
   notes?: string;
   createdAt: string;
@@ -197,6 +201,8 @@ export interface ParsedTransferAlert {
   productHint?: string;
   noteContent: string;
   notificationId: string;
+  receivedAtMs?: number;
+  paymentVerified?: boolean;
 }
 
 export interface ChatMessage {
@@ -204,6 +210,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   text: string;
   timestamp: string;
+  speakerLabel?: 'Chủ nhân' | 'Người khác' | 'Chưa xác định';
   music?: {
     title: string;
     artist: string;
@@ -380,6 +387,7 @@ export interface AppSettings {
   shakeAndPowerFallbackEnabled?: boolean;
   lockScreenPermissionsDone?: boolean;
   tingSoundEnabled?: boolean;
+  pocketSensorEnabled?: boolean;
   antiSelfAudioEnabled?: boolean;
   assistantVolume: number;
   mediaVolume: number;
@@ -387,6 +395,7 @@ export interface AppSettings {
   speechRate?: number;
   shareSpeechRateWithNotifications?: boolean;
   readNotificationsDuringDnd?: boolean;
+  voiceProfileEnabled?: boolean;
   manualWeatherLocation?: string;
   downloadedVoices: VoicePersonaId[];
   hourlyAnnouncementHours: number[];

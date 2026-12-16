@@ -22,6 +22,8 @@ import {
   formatMoneyInput,
   formatVND,
   isValidVNPhone,
+  normalizeVietnameseAddressTitle,
+  normalizeVietnamesePersonNameUpper,
   normalizeVNPhoneInput,
   parseMoneyInput,
 } from '../utils/format';
@@ -29,13 +31,19 @@ import {
   buildTransferPairKey,
   compareTransferAmountMismatch,
   computeOrderRemaining,
+  computeOwnerNetAfterShipping,
   OrderFieldIssue,
   OrderValidationField,
   TransferMismatchWarning,
   validateOrderAmountRules,
 } from '../utils/orderFormLogic';
 import { formatVNMoneySpeech } from '../utils/tts';
-import { createUnifiedSpeechRecCtor } from '../utils/capacitorBridge';
+import {
+  createUnifiedSpeechRecCtor,
+  isNativeAndroid,
+  nativeGetDeviceContacts,
+  nativePickDeviceContact,
+} from '../utils/capacitorBridge';
 import {
   matchCustomerDetails,
   parseVoiceOrderDraft,
@@ -53,6 +61,7 @@ import {
   ONLINE_AI_TIMEOUT_MS,
 } from '../services/apiKeyManager';
 import { audioTaskManager } from '../services/audioTaskManager';
+import { recordDiagnosticEvent } from '../services/systemDiagnostics';
 
 const ORDER_DRAFT_STORAGE_KEY = 'vl_order_draft';
 
@@ -70,6 +79,9 @@ interface OrderDraftState {
   depositStr: string;
   depositMethod: PaymentMethod;
   shippingStr: string;
+  shippingPayer?: 'customer' | 'owner';
+  shippingPaymentMethod?: PaymentMethod;
+  paymentShipping?: PaymentDetail;
   remainingStr: string;
   isRemainingManuallyEdited: boolean;
   remainingMethod: RemainingMethod;
@@ -150,6 +162,9 @@ export interface OrderPrefill {
   depositMethod?: PaymentMethod;
   remainingMethod?: RemainingMethod;
   shippingFee?: number;
+  shippingPayer?: 'customer' | 'owner';
+  shippingPaymentMethod?: PaymentMethod;
+  paymentShipping?: PaymentDetail;
   deliveryDate?: string;
   bankId?: string;
   bankName?: string;
@@ -160,6 +175,8 @@ export interface OrderPrefill {
   warranty?: string;
   notes?: string;
   autoFillNotice?: string;
+  sourceLabel?: string;
+  paymentVerified?: boolean;
 }
 
 type ValidationField = OrderValidationField | 'remainingAmount';
@@ -250,6 +267,15 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     initialDraft?.depositMethod ?? 'cash'
   );
   const [shippingStr, setShippingStr] = useState(initialDraft?.shippingStr ?? '');
+  const [shippingPayer, setShippingPayer] = useState<'customer' | 'owner'>(
+    initialDraft?.shippingPayer ?? 'customer'
+  );
+  const [shippingPaymentMethod, setShippingPaymentMethod] = useState<PaymentMethod>(
+    initialDraft?.shippingPaymentMethod ?? 'cash'
+  );
+  const [paymentShipping, setPaymentShipping] = useState<PaymentDetail | undefined>(
+    initialDraft?.paymentShipping
+  );
   const [remainingStr, setRemainingStr] = useState(initialDraft?.remainingStr ?? '');
   const [isRemainingManuallyEdited, setIsRemainingManuallyEdited] = useState<boolean>(
     Boolean(initialDraft?.isRemainingManuallyEdited)
@@ -278,7 +304,10 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
   const [paymentRemaining, setPaymentRemaining] = useState<PaymentDetail | undefined>(
     initialDraft?.paymentRemaining
   );
-  const [activePaymentSheet, setActivePaymentSheet] = useState<'deposit' | 'remaining' | null>(null);
+  const [activePaymentSheet, setActivePaymentSheet] = useState<{
+    field: 'deposit' | 'remaining' | 'shipping';
+    initialStep: 'method_and_amount' | 'bank_list';
+  } | null>(null);
 
   const [aiPasteText, setAiPasteText] = useState(initialDraft?.aiPasteText ?? '');
   const [aiParsing, setAiParsing] = useState(false);
@@ -287,12 +316,39 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
 
   const [showNameSug, setShowNameSug] = useState(false);
   const [showAddressSug, setShowAddressSug] = useState(false);
+  const [showInventoryPicker, setShowInventoryPicker] = useState(false);
+  const [inventorySearch, setInventorySearch] = useState('');
   const [showOrderMapModal, setShowOrderMapModal] = useState(false);
   const [contactPickerOpen, setContactPickerOpen] = useState(false);
   const [contactSearch, setContactSearch] = useState('');
   const [deviceContacts, setDeviceContacts] = useState<Array<{ name: string; phone: string }>>([]);
   const [loadingContacts, setLoadingContacts] = useState(false);
   const [contactError, setContactError] = useState('');
+
+  const inventoryPickerRef = useRef<HTMLDivElement | null>(null);
+  const orderSessionStartedAtMsRef = useRef<number>(Date.now());
+  const attachedPrefillNotifMsRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!showInventoryPicker) return;
+    const handlePointerDown = (ev: PointerEvent) => {
+      if (
+        inventoryPickerRef.current &&
+        !inventoryPickerRef.current.contains(ev.target as Node)
+      ) {
+        setShowInventoryPicker(false);
+      }
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setShowInventoryPicker(false);
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showInventoryPicker]);
 
   useEffect(() => {
     if (!activePaymentSheet) return;
@@ -317,7 +373,7 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
       setFieldIssues((prev) => ({ ...prev, phone: undefined }));
     }
     if (!customerName.trim() && pickedName.trim()) {
-      setCustomerName(pickedName.trim());
+      setCustomerName(normalizeVietnamesePersonNameUpper(pickedName));
       setFieldIssues((prev) => ({ ...prev, customerName: undefined }));
     }
     setContactPickerOpen(false);
@@ -333,71 +389,167 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
       .filter((c) => Boolean(c.phone && c.phone.trim()))
       .map((c) => ({ name: c.name, phone: c.phone }));
 
-    if (Capacitor.isNativePlatform()) {
+    const mergeUniqueContacts = (
+      primary: Array<{ name: string; phone: string }>,
+      secondary: Array<{ name: string; phone: string }>
+    ) => {
+      const list: Array<{ name: string; phone: string }> = [];
+      const seen = new Set<string>();
+      for (const item of [...primary, ...secondary]) {
+        const num = normalizeVNPhoneInput(item.phone || '');
+        if (num && !seen.has(num)) {
+          seen.add(num);
+          list.push({ name: (item.name || '').trim() || 'Liên hệ', phone: num });
+        }
+      }
+      return list;
+    };
+
+    if (isNativeAndroid() || Capacitor.isNativePlatform()) {
+      // 1) Try custom Android bridge picker first (handles READ_CONTACTS cleanly)
+      if (isNativeAndroid()) {
+        try {
+          const pickedNative = await nativePickDeviceContact();
+          if (pickedNative.picked && pickedNative.phone) {
+            recordDiagnosticEvent({
+              level: 'INFO',
+              module: 'contacts_picker',
+              functionName: 'nativePickDeviceContact',
+              eventType: 'contact_picked_native',
+              message: 'Chọn thành công số điện thoại từ danh bạ Android.',
+            });
+            applyPickedContact(pickedNative.name || '', pickedNative.phone);
+            return;
+          }
+          if (pickedNative.errorCode === 'CANCELLED') {
+            recordDiagnosticEvent({
+              level: 'INFO',
+              module: 'contacts_picker',
+              functionName: 'nativePickDeviceContact',
+              eventType: 'contact_pick_cancelled',
+              message: 'Người dùng đóng hộp thoại chọn danh bạ (giữ nguyên dữ liệu đơn hiện tại).',
+            });
+            return;
+          }
+          if (pickedNative.errorCode === 'NO_PHONE_NUMBER') {
+            recordDiagnosticEvent({
+              level: 'WARN',
+              module: 'contacts_picker',
+              functionName: 'nativePickDeviceContact',
+              eventType: 'contact_no_phone',
+              message: pickedNative.message || 'Liên hệ được chọn không có số điện thoại.',
+            });
+            setDeviceContacts(shopList);
+            setContactError('Liên hệ anh vừa chọn chưa có số điện thoại. Anh hãy chọn liên hệ khác.');
+            setContactPickerOpen(true);
+            return;
+          }
+          if (pickedNative.errorCode === 'PERMISSION_DENIED') {
+            recordDiagnosticEvent({
+              level: 'WARN',
+              module: 'contacts_picker',
+              functionName: 'nativePickDeviceContact',
+              eventType: 'permission_denied',
+              message: 'Từ chối quyền READ_CONTACTS khi chọn danh bạ.',
+            });
+            setDeviceContacts(shopList);
+            setContactError(
+              'Chưa cấp quyền đọc Danh bạ (READ_CONTACTS). Anh cấp quyền trong Cài đặt ứng dụng — tạm thời đang hiển thị danh sách khách của shop.'
+            );
+            setContactPickerOpen(true);
+            return;
+          }
+        } catch (err) {
+          recordDiagnosticEvent({
+            level: 'WARN',
+            module: 'contacts_picker',
+            functionName: 'nativePickDeviceContact',
+            eventType: 'native_picker_fallback',
+            message: err instanceof Error ? err.message : 'Chuyển sang đọc danh sách danh bạ.',
+          });
+        }
+      }
+
+      // 2) Try native bridge full list + Capacitor Contacts fallback
+      setLoadingContacts(true);
+      setContactPickerOpen(true);
       try {
+        if (isNativeAndroid()) {
+          const direct = await nativeGetDeviceContacts();
+          if (direct.ok && direct.contacts.length > 0) {
+            const merged = mergeUniqueContacts(direct.contacts, shopList);
+            setDeviceContacts(merged);
+            recordDiagnosticEvent({
+              level: 'INFO',
+              module: 'contacts_picker',
+              functionName: 'nativeGetDeviceContacts',
+              eventType: 'contacts_loaded',
+              message: `Đã tải ${direct.contacts.length} liên hệ từ thiết bị.`,
+            });
+            return;
+          }
+          if (direct.errorCode === 'PERMISSION_DENIED') {
+            setDeviceContacts(shopList);
+            setContactError(
+              'Chưa cấp quyền đọc Danh bạ trên máy — đang hiển thị danh sách khách đã lưu của shop.'
+            );
+            return;
+          }
+        }
+
         const perm = await Contacts.checkPermissions();
         if (perm.contacts !== 'granted') {
           const req = await Contacts.requestPermissions();
           if (req.contacts !== 'granted') {
+            recordDiagnosticEvent({
+              level: 'WARN',
+              module: 'contacts_picker',
+              functionName: 'Contacts.requestPermissions',
+              eventType: 'permission_denied',
+              message: 'Capacitor Contacts chưa được cấp quyền READ_CONTACTS.',
+            });
             setDeviceContacts(shopList);
-            setContactError('Chưa cấp quyền Danh bạ trên máy — đang hiển thị danh sách khách của shop.');
-            setContactPickerOpen(true);
+            setContactError(
+              'Chưa cấp quyền Danh bạ trên máy — đang hiển thị danh sách khách của shop.'
+            );
             return;
           }
         }
 
-        // Try native OS 1-tap Contact Picker first
-        try {
-          const picked = await Contacts.pickContact({
-            projection: { name: true, phones: true },
-          });
-          const rawPhone = picked?.contact?.phones?.[0]?.number || '';
-          const rawName = picked?.contact?.name?.display || '';
-          if (rawPhone.trim()) {
-            applyPickedContact(rawName, rawPhone);
-            return;
-          }
-        } catch {
-          // Some ROMs require Contacts.getContacts list modal instead of OS pickContact
-        }
-
-        setLoadingContacts(true);
-        setContactPickerOpen(true);
         const res = await Contacts.getContacts({
           projection: { name: true, phones: true },
         });
-        const list: Array<{ name: string; phone: string }> = [];
-        const seen = new Set<string>();
+        const capContacts: Array<{ name: string; phone: string }> = [];
         for (const c of res.contacts || []) {
           const display = c.name?.display || 'Liên hệ';
           for (const p of c.phones || []) {
-            const num = normalizeVNPhoneInput(p.number || '');
-            if (num && !seen.has(num)) {
-              seen.add(num);
-              list.push({ name: display, phone: num });
-            }
+            if (p.number) capContacts.push({ name: display, phone: p.number });
           }
         }
-        for (const sc of shopList) {
-          const num = normalizeVNPhoneInput(sc.phone);
-          if (num && !seen.has(num)) {
-            seen.add(num);
-            list.push({ name: sc.name, phone: num });
-          }
+        const merged = mergeUniqueContacts(capContacts, shopList);
+        setDeviceContacts(merged);
+        if (capContacts.length === 0) {
+          setContactError('Danh bạ thiết bị chưa có số điện thoại — đang hiển thị khách của shop.');
         }
-        setDeviceContacts(list);
-      } catch {
+      } catch (err) {
+        recordDiagnosticEvent({
+          level: 'ERROR',
+          module: 'contacts_picker',
+          functionName: 'handlePickPhoneFromContacts',
+          eventType: 'contacts_read_error',
+          message: err instanceof Error ? err.message : 'Lỗi không xác định khi đọc danh bạ.',
+        });
         setDeviceContacts(shopList);
         setContactError('Không đọc được danh bạ thiết bị — đang hiển thị danh sách khách của shop.');
-        setContactPickerOpen(true);
       } finally {
         setLoadingContacts(false);
       }
       return;
     }
 
-    // Web preview fallback: pick from saved shop customer contacts
+    // Web preview fallback: keep existing draft intact and show saved shop customer contacts
     setDeviceContacts(shopList);
+    setContactError('Đang ở chế độ Web Preview (trên Android APK sẽ mở trực tiếp danh bạ thiết bị).');
     setContactPickerOpen(true);
   };
 
@@ -473,6 +625,9 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
       depositStr,
       depositMethod,
       shippingStr,
+      shippingPayer,
+      shippingPaymentMethod,
+      paymentShipping,
       remainingStr,
       isRemainingManuallyEdited,
       remainingMethod,
@@ -500,6 +655,9 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     depositStr,
     depositMethod,
     shippingStr,
+    shippingPayer,
+    shippingPaymentMethod,
+    paymentShipping,
     remainingStr,
     isRemainingManuallyEdited,
     remainingMethod,
@@ -514,6 +672,9 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
   ]);
 
   const resetOrderForm = () => {
+    orderSessionStartedAtMsRef.current = Date.now();
+    attachedPrefillNotifMsRef.current = null;
+    lastSpokenTransferSigRef.current = '';
     setEditingOrderId(null);
     setEditingOrderCode(null);
     setPrefillNotice('');
@@ -531,6 +692,9 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     setTotalPriceStr('');
     setDepositStr('');
     setShippingStr('');
+    setShippingPayer('customer');
+    setShippingPaymentMethod('cash');
+    setPaymentShipping(undefined);
     setRemainingStr('');
     setIsRemainingManuallyEdited(false);
     setDepositMethod('cash');
@@ -546,6 +710,10 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
 
   useEffect(() => {
     if (prefill) {
+      orderSessionStartedAtMsRef.current = Date.now();
+      attachedPrefillNotifMsRef.current =
+        prefill.paymentVerified === true ? Date.now() : null;
+      lastSpokenTransferSigRef.current = '';
       const isEditingTarget = Boolean(prefill.editingOrderId);
       setEditingOrderId(prefill.editingOrderId || null);
       setEditingOrderCode(prefill.editingOrderCode || null);
@@ -553,9 +721,17 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
       setBypassedValidation(false);
       setFieldIssues({});
       if (isEditingTarget) {
-        setCustomerName(prefill.customerName || '');
+        setCustomerName(
+          prefill.customerName
+            ? normalizeVietnamesePersonNameUpper(prefill.customerName)
+            : ''
+        );
         setPhone(prefill.phone || '');
-        setAddress(prefill.address || '');
+        setAddress(
+          prefill.address
+            ? normalizeVietnameseAddressTitle(prefill.address)
+            : ''
+        );
         setProductName(prefill.productName || '');
         setProductImage(prefill.productImage || '');
         setTotalPriceStr(
@@ -571,12 +747,19 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
             ? formatMoneyInput(prefill.shippingFee)
             : ''
         );
+        setShippingPayer(prefill.shippingPayer || 'customer');
+        setShippingPaymentMethod(prefill.shippingPaymentMethod || 'cash');
+        setPaymentShipping(prefill.paymentShipping);
         setWarranty(prefill.warranty || '');
         setNotes(prefill.notes || '');
       } else {
-        if (prefill.customerName !== undefined) setCustomerName(prefill.customerName);
+        if (prefill.customerName !== undefined) {
+          setCustomerName(normalizeVietnamesePersonNameUpper(prefill.customerName));
+        }
         if (prefill.phone !== undefined) setPhone(prefill.phone);
-        if (prefill.address !== undefined) setAddress(prefill.address);
+        if (prefill.address !== undefined) {
+          setAddress(normalizeVietnameseAddressTitle(prefill.address));
+        }
         if (prefill.productName !== undefined) setProductName(prefill.productName);
         if (prefill.productImage !== undefined) setProductImage(prefill.productImage);
         if (prefill.totalPrice !== undefined) {
@@ -588,6 +771,11 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
         if (prefill.shippingFee !== undefined) {
           setShippingStr(prefill.shippingFee > 0 ? formatMoneyInput(prefill.shippingFee) : '');
         }
+        if (prefill.shippingPayer !== undefined) setShippingPayer(prefill.shippingPayer);
+        if (prefill.shippingPaymentMethod !== undefined) {
+          setShippingPaymentMethod(prefill.shippingPaymentMethod);
+        }
+        if (prefill.paymentShipping !== undefined) setPaymentShipping(prefill.paymentShipping);
         if (prefill.warranty !== undefined) setWarranty(prefill.warranty);
         if (prefill.notes !== undefined) setNotes(prefill.notes);
       }
@@ -635,7 +823,8 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
       const initTotal = prefill.totalPrice ?? 0;
       const initShip = prefill.shippingFee ?? 0;
       const initDep = prefill.depositAmount ?? 0;
-      const autoRem = computeOrderRemaining(initTotal, initShip, initDep);
+      const initPayer = prefill.shippingPayer || 'customer';
+      const autoRem = computeOrderRemaining(initTotal, initShip, initDep, initPayer);
       if (prefill.paymentRemaining && prefill.paymentRemaining.amount !== autoRem) {
         setIsRemainingManuallyEdited(true);
         setRemainingStr(
@@ -653,6 +842,9 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
   }, [prefill, onClearPrefill, savedBank]);
 
   const startEditingOrder = (order: Order) => {
+    orderSessionStartedAtMsRef.current = Date.now();
+    attachedPrefillNotifMsRef.current = null;
+    lastSpokenTransferSigRef.current = '';
     setEditingOrderId(order.id);
     setEditingOrderCode(order.orderCode);
     setPrefillNotice(
@@ -663,14 +855,19 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     setFieldIssues({});
     setTransferMismatch(null);
 
-    setCustomerName(order.customerName || '');
+    setCustomerName(
+      order.customerName ? normalizeVietnamesePersonNameUpper(order.customerName) : ''
+    );
     setPhone(order.phone || '');
-    setAddress(order.address || '');
+    setAddress(order.address ? normalizeVietnameseAddressTitle(order.address) : '');
     setProductName(order.productName || '');
     setProductImage(order.productImage || '');
     setTotalPriceStr(order.totalPrice > 0 ? formatMoneyInput(order.totalPrice) : '');
     setDepositStr(order.depositAmount > 0 ? formatMoneyInput(order.depositAmount) : '');
     setShippingStr(order.shippingFee > 0 ? formatMoneyInput(order.shippingFee) : '');
+    setShippingPayer(order.shippingPayer || 'customer');
+    setShippingPaymentMethod(order.shippingPaymentMethod || 'cash');
+    setPaymentShipping(order.paymentShipping);
     setDepositMethod(order.depositMethod || 'cash');
     setRemainingMethod(order.remainingMethod || 'cash');
     setDeliveryDate(order.deliveryDate || new Date().toISOString().slice(0, 10));
@@ -714,7 +911,8 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     const autoRem = computeOrderRemaining(
       order.totalPrice || 0,
       order.shippingFee || 0,
-      order.depositAmount || 0
+      order.depositAmount || 0,
+      order.shippingPayer || 'customer'
     );
     const orderRem = order.paymentRemaining ? order.paymentRemaining.amount : order.remainingAmount;
     if (typeof orderRem === 'number' && orderRem !== autoRem) {
@@ -734,26 +932,35 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
   const totalPrice = parseMoneyInput(totalPriceStr);
   const depositAmount = parseMoneyInput(depositStr);
   const shippingFee = parseMoneyInput(shippingStr);
-  const autoRemainingAmount = computeOrderRemaining(totalPrice, shippingFee, depositAmount);
+  const autoRemainingAmount = computeOrderRemaining(
+    totalPrice,
+    shippingFee,
+    depositAmount,
+    shippingPayer
+  );
   const manualRemainingAmount = parseMoneyInput(remainingStr);
   const remainingAmount = isRemainingManuallyEdited ? manualRemainingAmount : autoRemainingAmount;
 
   useEffect(() => {
     if (isRemainingManuallyEdited) return;
-    const nextAuto = computeOrderRemaining(totalPrice, shippingFee, depositAmount);
+    const nextAuto = computeOrderRemaining(totalPrice, shippingFee, depositAmount, shippingPayer);
     const nextStr = nextAuto > 0 ? formatMoneyInput(nextAuto) : totalPrice > 0 ? '0' : '';
     setRemainingStr(nextStr);
     setPaymentRemaining((prev) => (prev ? { ...prev, amount: nextAuto } : prev));
-  }, [totalPrice, shippingFee, depositAmount, isRemainingManuallyEdited]);
+  }, [totalPrice, shippingFee, depositAmount, shippingPayer, isRemainingManuallyEdited]);
 
   const selectedBank = VIETNAMESE_BANKS.find((b) => b.id === selectedBankId) || VIETNAMESE_BANKS[0];
-  const usesTransfer = depositMethod === 'transfer' || remainingMethod === 'transfer';
+  const usesTransfer =
+    depositMethod === 'transfer' ||
+    remainingMethod === 'transfer' ||
+    shippingPaymentMethod === 'transfer';
 
   const validateLiveRules = (): Partial<Record<ValidationField, FieldValidationIssue>> => {
     const issues: Partial<Record<ValidationField, FieldValidationIssue>> = {};
     const amountIssues = validateOrderAmountRules({
       totalPrice,
       shippingFee,
+      shippingPayer,
       depositAmount,
       manualRemainingAmount,
       isRemainingManuallyEdited,
@@ -794,30 +1001,43 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
     if (editingOrderId || !recentTransferAlert || recentTransferAlert.amount <= 0) {
       return null;
     }
+    // Strictly ignore unverified Zalo chat messages or non-bank notifications
+    if (recentTransferAlert.source !== 'bank' || recentTransferAlert.paymentVerified === false) {
+      return null;
+    }
     const ackSet = new Set(acknowledgedTransferPairs);
     const effectiveDep = paymentDeposit ? paymentDeposit.amount : depositAmount;
     const effectiveRem = paymentRemaining ? paymentRemaining.amount : remainingAmount;
+    const isDepTransfer =
+      depositMethod === 'transfer' || paymentDeposit?.method === 'transfer';
+    const isRemTransfer =
+      remainingMethod === 'transfer' || paymentRemaining?.method === 'transfer';
+    const allowPrefillLinked = attachedPrefillNotifMsRef.current !== null;
 
-    if (
-      effectiveDep > 0 &&
-      (depositMethod === 'transfer' || paymentDeposit?.method === 'transfer' || Boolean(recentTransferAlert))
-    ) {
+    if (effectiveDep > 0 && isDepTransfer) {
       return compareTransferAmountMismatch({
         enteredAmount: effectiveDep,
         notifAmount: recentTransferAlert.amount,
         field: 'deposit',
         acknowledgedPairs: ackSet,
+        isTransferMethod: isDepTransfer,
+        paymentVerified: recentTransferAlert.paymentVerified,
+        notifTimestampMs: recentTransferAlert.receivedAtMs,
+        sessionStartedAtMs: orderSessionStartedAtMsRef.current,
+        allowPrefillLinked,
       });
     }
-    if (
-      effectiveRem > 0 &&
-      (remainingMethod === 'transfer' || paymentRemaining?.method === 'transfer')
-    ) {
+    if (effectiveRem > 0 && isRemTransfer) {
       return compareTransferAmountMismatch({
         enteredAmount: effectiveRem,
         notifAmount: recentTransferAlert.amount,
         field: 'remaining',
         acknowledgedPairs: ackSet,
+        isTransferMethod: isRemTransfer,
+        paymentVerified: recentTransferAlert.paymentVerified,
+        notifTimestampMs: recentTransferAlert.receivedAtMs,
+        sessionStartedAtMs: orderSessionStartedAtMsRef.current,
+        allowPrefillLinked,
       });
     }
     return null;
@@ -1264,16 +1484,43 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
       });
     }
 
+    const finalPaymentShipping: PaymentDetail | undefined =
+      shippingFee > 0
+        ? shippingPaymentMethod === 'transfer'
+          ? {
+              method: 'transfer',
+              amount: shippingFee,
+              bankName: paymentShipping?.bankName || selectedBank.shortName,
+              bankCode: paymentShipping?.bankCode || selectedBank.code,
+              bankLogo: paymentShipping?.bankLogo || selectedBank.logo,
+              accountNumber:
+                paymentShipping?.accountNumber || bankAccountNumber.trim() || savedBank.accountNumber,
+              accountName:
+                paymentShipping?.accountName ||
+                bankAccountOwner.trim() ||
+                savedBank.accountOwner ||
+                OWNER_IDENTITY.accountOwner,
+            }
+          : { method: 'cash', amount: shippingFee }
+        : undefined;
+
+    const normalizedCustomerName =
+      normalizeVietnamesePersonNameUpper(customerName) || 'KHÁCH LẺ';
+    const normalizedCustomerAddress = normalizeVietnameseAddressTitle(address);
+
     const orderPayload: Omit<Order, 'id' | 'orderCode' | 'createdAt' | 'status'> = {
-      customerName: customerName.trim() || 'Khách lẻ',
+      customerName: normalizedCustomerName,
       phone: phone.trim() || '0900000000',
-      address: address.trim(),
+      address: normalizedCustomerAddress,
       productName: productName.trim() || 'Máy chưa đặt tên',
       productImage: productImage || undefined,
       totalPrice,
       depositAmount: finalDepositAmount,
       depositMethod: finalDepositMethod,
       shippingFee,
+      shippingPayer,
+      shippingPaymentMethod,
+      paymentShipping: finalPaymentShipping,
       remainingAmount: finalRemainingAmount,
       remainingMethod: finalRemainingMethod,
       deliveryDate,
@@ -1514,7 +1761,10 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                 type="text"
                 value={customerName}
                 onFocus={() => setShowNameSug(true)}
-                onBlur={() => setTimeout(() => setShowNameSug(false), 180)}
+                onBlur={() => {
+                  window.setTimeout(() => setShowNameSug(false), 180);
+                  setCustomerName((prev) => normalizeVietnamesePersonNameUpper(prev));
+                }}
                 onChange={(e) => {
                   setCustomerName(e.target.value);
                   setShowNameSug(true);
@@ -1534,14 +1784,14 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                       type="button"
                       onMouseDown={(e) => {
                         e.preventDefault();
-                        setCustomerName(c.name);
+                        setCustomerName(normalizeVietnamesePersonNameUpper(c.name));
                         setPhone(c.phone);
-                        if (c.address) setAddress(c.address);
+                        if (c.address) setAddress(normalizeVietnameseAddressTitle(c.address));
                         setShowNameSug(false);
                       }}
                       className="w-full px-3.5 py-2.5 text-left text-xs hover:bg-violet-50 dark:hover:bg-slate-800 flex items-center justify-between gap-2 cursor-pointer"
                     >
-                      <span className="font-bold truncate">{c.name}</span>
+                      <span className="font-bold truncate">{normalizeVietnamesePersonNameUpper(c.name)}</span>
                       <span className="font-mono app-text-muted shrink-0">{c.phone}</span>
                     </button>
                   ))}
@@ -1598,7 +1848,10 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                 type="text"
                 value={address}
                 onFocus={() => setShowAddressSug(true)}
-                onBlur={() => setTimeout(() => setShowAddressSug(false), 180)}
+                onBlur={() => {
+                  window.setTimeout(() => setShowAddressSug(false), 180);
+                  setAddress((prev) => normalizeVietnameseAddressTitle(prev));
+                }}
                 onChange={(e) => {
                   setAddress(e.target.value);
                   setShowAddressSug(true);
@@ -1627,53 +1880,128 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                     type="button"
                     onMouseDown={(e) => {
                       e.preventDefault();
-                      setAddress(addr);
+                      setAddress(normalizeVietnameseAddressTitle(addr));
                       setShowAddressSug(false);
                     }}
                     className="w-full px-3.5 py-2.5 text-left text-xs hover:bg-violet-50 dark:hover:bg-slate-800 cursor-pointer"
                   >
-                    {addr}
+                    {normalizeVietnameseAddressTitle(addr)}
                   </button>
                 ))}
               </div>
             )}
           </div>
 
-          <div className="space-y-2">
+          <div ref={inventoryPickerRef} className="space-y-2 relative">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <label className="text-xs font-bold">Tên máy & Hình ảnh máy</label>
-              <select
+              <label className="text-xs font-bold">Tên máy &amp; Hình ảnh máy</label>
+              <button
+                type="button"
                 aria-label="Chọn nhanh máy từ Kho"
-                value=""
-                onChange={(e) => {
-                  const val = e.target.value;
-                  const foundInv = inventory.find((i) => i.id === val);
-                  if (foundInv) {
-                    setProductName(foundInv.name);
-                    setTotalPriceStr(formatMoneyInput(foundInv.price));
-                    if (foundInv.imageUrl) setProductImage(foundInv.imageUrl);
-                    const condWarranty = foundInv.condition?.match(
-                      /bảo hành\s+([^,.;]+)/i
-                    )?.[1];
-                    if (condWarranty) {
-                      setWarranty(condWarranty.trim());
-                    }
-                  }
+                onClick={() => {
+                  setInventorySearch('');
+                  setShowInventoryPicker((prev) => !prev);
                 }}
-                className="text-xs px-3 py-1.5 app-input cursor-pointer"
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white text-slate-900 border border-slate-300 shadow-sm hover:bg-slate-50 text-xs font-extrabold inline-flex items-center gap-2 cursor-pointer"
               >
-                <option value="">
+                <span>📦</span>
+                <span>
                   {inventory.length > 0
-                    ? `-- Chọn nhanh từ Kho (${inventory.length}) --`
-                    : '-- Kho chưa có máy (thêm ở tab Kho) --'}
-                </option>
-                {inventory.map((i) => (
-                  <option key={i.id} value={i.id}>
-                    {i.name} ({formatVND(i.price)})
-                  </option>
-                ))}
-              </select>
+                    ? `Chọn nhanh từ Kho (${inventory.length})`
+                    : 'Kho chưa có máy'}
+                </span>
+                <span className="text-[10px] text-slate-500">▾</span>
+              </button>
             </div>
+
+            {showInventoryPicker && (
+              <div className="rounded-2xl bg-white text-slate-900 border border-slate-200 shadow-2xl p-3 space-y-2.5 z-30 relative">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold text-slate-900">
+                    Chọn máy từ Kho ({inventory.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowInventoryPicker(false)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-[11px] font-bold cursor-pointer"
+                  >
+                    Đóng
+                  </button>
+                </div>
+                {inventory.length > 0 ? (
+                  <>
+                    <input
+                      type="text"
+                      value={inventorySearch}
+                      onChange={(e) => setInventorySearch(e.target.value)}
+                      placeholder="Tìm nhanh tên máy trong kho..."
+                      className="w-full min-h-[38px] px-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-purple-400"
+                    />
+                    <div className="max-h-60 overflow-y-auto divide-y divide-slate-100">
+                      {inventory
+                        .filter((item) => {
+                          const q = stripAccentsLower(inventorySearch);
+                          if (!q) return true;
+                          return (
+                            stripAccentsLower(item.name).includes(q) ||
+                            stripAccentsLower(item.condition || '').includes(q)
+                          );
+                        })
+                        .map((foundInv) => (
+                          <button
+                            key={foundInv.id}
+                            type="button"
+                            onClick={() => {
+                              setProductName(foundInv.name);
+                              setTotalPriceStr(formatMoneyInput(foundInv.price));
+                              setBypassedValidation(false);
+                              if (foundInv.imageUrl) setProductImage(foundInv.imageUrl);
+                              const condWarranty = foundInv.condition?.match(
+                                /bảo hành\s+([^,.;]+)/i
+                              )?.[1];
+                              if (condWarranty) {
+                                setWarranty(condWarranty.trim());
+                              }
+                              setShowInventoryPicker(false);
+                              onSpeakAction(`Đã chọn ${foundInv.name}`);
+                            }}
+                            className="w-full py-2 px-1.5 text-left hover:bg-violet-50 rounded-xl flex items-center gap-2.5 cursor-pointer"
+                          >
+                            <div className="w-10 h-10 rounded-lg overflow-hidden bg-slate-100 border border-slate-200 shrink-0 flex items-center justify-center">
+                              {foundInv.imageUrl ? (
+                                <img
+                                  src={foundInv.imageUrl}
+                                  alt={foundInv.name}
+                                  className="w-full h-full object-cover"
+                                  referrerPolicy="no-referrer"
+                                />
+                              ) : (
+                                <span className="text-sm">⚙️</span>
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-extrabold text-slate-900 truncate">
+                                {foundInv.name}
+                              </p>
+                              <p className="text-[11px] text-slate-500 truncate">
+                                Còn {foundInv.stock} máy
+                                {foundInv.condition ? ` · ${foundInv.condition}` : ''}
+                              </p>
+                            </div>
+                            <span className="text-xs font-mono font-extrabold text-purple-700 whitespace-nowrap shrink-0">
+                              {formatVND(foundInv.price)}
+                            </span>
+                          </button>
+                        ))}
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-xs text-slate-500 py-3 text-center">
+                    Kho chưa có máy. Anh hãy thêm máy ở tab Kho hàng.
+                  </p>
+                )}
+              </div>
+            )}
 
             <div className="flex gap-2 items-center">
               <input
@@ -1711,7 +2039,8 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
+          {/* Inline 1-Line Financial & Payment Method Controls */}
+          <div className="space-y-4">
             <div className="space-y-1.5">
               <label className="text-xs font-bold">Giá bán máy (₫)</label>
               <input
@@ -1735,71 +2064,228 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                 }`}
               />
               {totalPrice > 0 && (
-                <p className="text-xs font-mono font-bold text-purple-700 dark:text-purple-300">
+                <p className="text-xs font-mono font-bold text-purple-700 dark:text-purple-300 whitespace-nowrap">
                   = {formatVND(totalPrice)}
                 </p>
               )}
               {renderFieldErrorBubble('totalPrice')}
             </div>
 
+            {/* Row: Tiền khách cọc + 1-line Tiền mặt | Chuyển khoản */}
             <div className="space-y-1.5">
               <label className="text-xs font-bold">Tiền khách cọc (₫)</label>
-              <input
-                ref={(el) => {
-                  fieldRefs.current.depositAmount = el;
-                }}
-                type="text"
-                inputMode="numeric"
-                value={depositStr}
-                onChange={(e) => {
-                  const formatted = formatMoneyInput(e.target.value);
-                  setDepositStr(formatted);
-                  setBypassedValidation(false);
-                  pendingSubmitAfterTransferAckRef.current = false;
-                  if (fieldIssues.depositAmount) {
-                    setFieldIssues((prev) => ({ ...prev, depositAmount: undefined }));
-                  }
-                  if (transferMismatch?.field === 'deposit') {
+              <div className="flex items-center gap-1.5">
+                <input
+                  ref={(el) => {
+                    fieldRefs.current.depositAmount = el;
+                  }}
+                  type="text"
+                  inputMode="numeric"
+                  value={depositStr}
+                  onChange={(e) => {
+                    const formatted = formatMoneyInput(e.target.value);
+                    setDepositStr(formatted);
+                    setBypassedValidation(false);
+                    pendingSubmitAfterTransferAckRef.current = false;
+                    if (fieldIssues.depositAmount) {
+                      setFieldIssues((prev) => ({ ...prev, depositAmount: undefined }));
+                    }
+                    if (transferMismatch?.field === 'deposit') {
+                      setTransferMismatch(null);
+                    }
+                    if (paymentDeposit) {
+                      setPaymentDeposit({
+                        ...paymentDeposit,
+                        amount: parseMoneyInput(formatted),
+                      });
+                    }
+                  }}
+                  onBlur={() => runDeferredValidation(true)}
+                  placeholder="500.000"
+                  className={`flex-1 min-w-0 min-h-[44px] px-3 text-sm font-mono font-bold tabular-nums app-input scroll-mt-16 ${
+                    fieldIssues.depositAmount ? 'input-error-shake' : ''
+                  }`}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDepositMethod('cash');
+                    setPaymentDeposit({ method: 'cash', amount: depositAmount });
                     setTransferMismatch(null);
-                  }
-                  if (paymentDeposit) {
-                    setPaymentDeposit({
-                      ...paymentDeposit,
-                      amount: parseMoneyInput(formatted),
-                    });
-                  }
-                }}
-                onBlur={() => runDeferredValidation(true)}
-                placeholder="500.000"
-                className={`w-full min-h-[44px] px-3.5 text-sm font-mono font-bold tabular-nums app-input scroll-mt-16 ${
-                  fieldIssues.depositAmount ? 'input-error-shake' : ''
-                }`}
-              />
-              {depositAmount > 0 && (
-                <p className="text-xs font-mono app-text-muted">= {formatVND(depositAmount)}</p>
-              )}
+                  }}
+                  className={`min-h-[44px] px-2.5 rounded-xl text-[11px] font-extrabold border whitespace-nowrap shrink-0 transition cursor-pointer ${
+                    depositMethod === 'cash'
+                      ? 'bg-emerald-600 text-white border-emerald-300 shadow'
+                      : 'app-card-muted border-white/60 hover:bg-white/50'
+                  }`}
+                >
+                  Tiền mặt
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDepositMethod('transfer');
+                    setActivePaymentSheet({ field: 'deposit', initialStep: 'bank_list' });
+                  }}
+                  className={`min-h-[44px] px-2.5 rounded-xl text-[11px] font-extrabold border whitespace-nowrap shrink-0 transition cursor-pointer ${
+                    depositMethod === 'transfer'
+                      ? 'bg-sky-600 text-white border-sky-300 shadow'
+                      : 'app-card-muted border-white/60 hover:bg-white/50'
+                  }`}
+                >
+                  Chuyển khoản
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                <span className="font-mono app-text-muted whitespace-nowrap">
+                  {depositAmount > 0 ? `= ${formatVND(depositAmount)} · ` : ''}
+                  {depositMethod === 'cash' ? 'Tiền mặt' : 'Chuyển khoản'}
+                </span>
+                {depositMethod === 'transfer' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActivePaymentSheet({ field: 'deposit', initialStep: 'bank_list' })
+                    }
+                    className="inline-flex items-center gap-1.5 font-bold text-sky-700 dark:text-sky-300 cursor-pointer"
+                  >
+                    <BankLogoBadge
+                      logo={paymentDeposit?.bankLogo || selectedBank.logo}
+                      name={paymentDeposit?.bankName || selectedBank.shortName}
+                      code={paymentDeposit?.bankCode || selectedBank.code}
+                      color={selectedBank.color}
+                      size="sm"
+                    />
+                    <span className="truncate max-w-[200px]">
+                      {paymentDeposit?.bankName || selectedBank.shortName} ·{' '}
+                      {paymentDeposit?.accountNumber || bankAccountNumber || savedBank.accountNumber}
+                    </span>
+                  </button>
+                )}
+              </div>
               {renderFieldErrorBubble('depositAmount')}
             </div>
 
+            {/* Row: Phí vận chuyển + 1-line Tiền mặt | Chuyển khoản + Khách/Chủ trả */}
             <div className="space-y-1.5">
-              <label className="text-xs font-bold">Phí vận chuyển (₫)</label>
-              <input
-                type="text"
-                inputMode="numeric"
-                value={shippingStr}
-                onChange={(e) => {
-                  setShippingStr(formatMoneyInput(e.target.value));
-                  setBypassedValidation(false);
-                }}
-                onBlur={() => runDeferredValidation(true)}
-                placeholder="30.000"
-                className="w-full min-h-[44px] px-3.5 text-sm font-mono font-bold tabular-nums app-input scroll-mt-16"
-              />
-              {shippingFee > 0 && (
-                <p className="text-xs font-mono app-text-muted">= {formatVND(shippingFee)}</p>
-              )}
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-bold">Phí vận chuyển (₫)</label>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setShippingPayer('customer')}
+                    className={`min-h-[28px] px-2.5 rounded-lg text-[11px] font-extrabold border transition cursor-pointer ${
+                      shippingPayer === 'customer'
+                        ? 'bg-gradient-to-r from-violet-600 to-purple-600 text-white border-purple-300 shadow'
+                        : 'app-card-muted border-white/60 hover:bg-white/50'
+                    }`}
+                  >
+                    Khách trả
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShippingPayer('owner')}
+                    className={`min-h-[28px] px-2.5 rounded-lg text-[11px] font-extrabold border transition cursor-pointer ${
+                      shippingPayer === 'owner'
+                        ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-white border-amber-200 shadow'
+                        : 'app-card-muted border-white/60 hover:bg-white/50'
+                    }`}
+                  >
+                    Chủ trả
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={shippingStr}
+                  onChange={(e) => {
+                    const formatted = formatMoneyInput(e.target.value);
+                    setShippingStr(formatted);
+                    setBypassedValidation(false);
+                    if (paymentShipping) {
+                      setPaymentShipping({
+                        ...paymentShipping,
+                        amount: parseMoneyInput(formatted),
+                      });
+                    }
+                  }}
+                  onBlur={() => runDeferredValidation(true)}
+                  placeholder="30.000"
+                  className="flex-1 min-w-0 min-h-[44px] px-3 text-sm font-mono font-bold tabular-nums app-input scroll-mt-16"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShippingPaymentMethod('cash');
+                    setPaymentShipping({ method: 'cash', amount: shippingFee });
+                  }}
+                  className={`min-h-[44px] px-2.5 rounded-xl text-[11px] font-extrabold border whitespace-nowrap shrink-0 transition cursor-pointer ${
+                    shippingPaymentMethod === 'cash'
+                      ? 'bg-emerald-600 text-white border-emerald-300 shadow'
+                      : 'app-card-muted border-white/60 hover:bg-white/50'
+                  }`}
+                >
+                  Tiền mặt
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShippingPaymentMethod('transfer');
+                    setActivePaymentSheet({ field: 'shipping', initialStep: 'bank_list' });
+                  }}
+                  className={`min-h-[44px] px-2.5 rounded-xl text-[11px] font-extrabold border whitespace-nowrap shrink-0 transition cursor-pointer ${
+                    shippingPaymentMethod === 'transfer'
+                      ? 'bg-sky-600 text-white border-sky-300 shadow'
+                      : 'app-card-muted border-white/60 hover:bg-white/50'
+                  }`}
+                >
+                  Chuyển khoản
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                <span className="font-mono app-text-muted">
+                  {shippingFee > 0 ? (
+                    <>
+                      <span className="whitespace-nowrap">= {formatVND(shippingFee)}</span> ·{' '}
+                      {shippingPayer === 'owner'
+                        ? 'Chủ trả (không cộng vào tiền khách)'
+                        : 'Khách trả'}{' '}
+                      · {shippingPaymentMethod === 'cash' ? 'Tiền mặt' : 'Chuyển khoản'}
+                    </>
+                  ) : (
+                    <span>
+                      {shippingPayer === 'owner' ? 'Chủ trả' : 'Khách trả'} ·{' '}
+                      {shippingPaymentMethod === 'cash' ? 'Tiền mặt' : 'Chuyển khoản'}
+                    </span>
+                  )}
+                </span>
+                {shippingPaymentMethod === 'transfer' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActivePaymentSheet({ field: 'shipping', initialStep: 'bank_list' })
+                    }
+                    className="inline-flex items-center gap-1.5 font-bold text-sky-700 dark:text-sky-300 cursor-pointer"
+                  >
+                    <BankLogoBadge
+                      logo={paymentShipping?.bankLogo || selectedBank.logo}
+                      name={paymentShipping?.bankName || selectedBank.shortName}
+                      code={paymentShipping?.bankCode || selectedBank.code}
+                      color={selectedBank.color}
+                      size="sm"
+                    />
+                    <span className="truncate max-w-[200px]">
+                      {paymentShipping?.bankName || selectedBank.shortName} ·{' '}
+                      {paymentShipping?.accountNumber || bankAccountNumber || savedBank.accountNumber}
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
 
+            {/* Row: Thanh toán còn lại + 1-line Tiền mặt | Chuyển khoản | COD */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <label className="text-xs font-bold">Thanh toán còn lại (₫)</label>
@@ -1809,7 +2295,12 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                     onClick={() => {
                       setIsRemainingManuallyEdited(false);
                       setBypassedValidation(false);
-                      const nextAuto = computeOrderRemaining(totalPrice, shippingFee, depositAmount);
+                      const nextAuto = computeOrderRemaining(
+                        totalPrice,
+                        shippingFee,
+                        depositAmount,
+                        shippingPayer
+                      );
                       setRemainingStr(nextAuto > 0 ? formatMoneyInput(nextAuto) : totalPrice > 0 ? '0' : '');
                       setPaymentRemaining((prev) => (prev ? { ...prev, amount: nextAuto } : prev));
                       setFieldIssues((prev) => ({ ...prev, paymentSplit: undefined }));
@@ -1820,43 +2311,114 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                   </button>
                 )}
               </div>
-              <input
-                ref={(el) => {
-                  fieldRefs.current.remainingAmount = el;
-                }}
-                type="text"
-                inputMode="numeric"
-                value={remainingStr}
-                onChange={(e) => {
-                  const formatted = formatMoneyInput(e.target.value);
-                  setIsRemainingManuallyEdited(true);
-                  setRemainingStr(formatted);
-                  setBypassedValidation(false);
-                  pendingSubmitAfterTransferAckRef.current = false;
-                  if (fieldIssues.paymentSplit) {
-                    setFieldIssues((prev) => ({ ...prev, paymentSplit: undefined }));
-                  }
-                  if (transferMismatch?.field === 'remaining') {
-                    setTransferMismatch(null);
-                  }
-                  if (paymentRemaining) {
-                    setPaymentRemaining({
-                      ...paymentRemaining,
-                      amount: parseMoneyInput(formatted),
-                    });
-                  }
-                }}
-                onBlur={() => runDeferredValidation(true)}
-                placeholder={autoRemainingAmount > 0 ? formatMoneyInput(autoRemainingAmount) : '0'}
-                className={`w-full min-h-[44px] px-3.5 text-sm font-mono font-bold tabular-nums app-input scroll-mt-16 ${
-                  fieldIssues.paymentSplit ? 'input-error-shake' : ''
-                }`}
-              />
-              {remainingAmount > 0 && (
-                <p className="text-xs font-mono app-text-muted">
-                  = {formatVND(remainingAmount)}{isRemainingManuallyEdited ? ' (đã sửa tay)' : ' (tự tính)'}
-                </p>
-              )}
+              <div className="flex items-center gap-1.5">
+                <input
+                  ref={(el) => {
+                    fieldRefs.current.remainingAmount = el;
+                  }}
+                  type="text"
+                  inputMode="numeric"
+                  value={remainingStr}
+                  onChange={(e) => {
+                    const formatted = formatMoneyInput(e.target.value);
+                    setIsRemainingManuallyEdited(true);
+                    setRemainingStr(formatted);
+                    setBypassedValidation(false);
+                    pendingSubmitAfterTransferAckRef.current = false;
+                    if (fieldIssues.paymentSplit) {
+                      setFieldIssues((prev) => ({ ...prev, paymentSplit: undefined }));
+                    }
+                    if (transferMismatch?.field === 'remaining') {
+                      setTransferMismatch(null);
+                    }
+                    if (paymentRemaining) {
+                      setPaymentRemaining({
+                        ...paymentRemaining,
+                        amount: parseMoneyInput(formatted),
+                      });
+                    }
+                  }}
+                  onBlur={() => runDeferredValidation(true)}
+                  placeholder={autoRemainingAmount > 0 ? formatMoneyInput(autoRemainingAmount) : '0'}
+                  className={`flex-1 min-w-0 min-h-[44px] px-3 text-sm font-mono font-bold tabular-nums app-input scroll-mt-16 ${
+                    fieldIssues.paymentSplit ? 'input-error-shake' : ''
+                  }`}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRemainingMethod('cash');
+                    setPaymentRemaining({ method: 'cash', amount: remainingAmount });
+                  }}
+                  className={`min-h-[44px] px-2.5 rounded-xl text-[11px] font-extrabold border whitespace-nowrap shrink-0 transition cursor-pointer ${
+                    remainingMethod === 'cash'
+                      ? 'bg-emerald-600 text-white border-emerald-300 shadow'
+                      : 'app-card-muted border-white/60 hover:bg-white/50'
+                  }`}
+                >
+                  Tiền mặt
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRemainingMethod('transfer');
+                    setActivePaymentSheet({ field: 'remaining', initialStep: 'bank_list' });
+                  }}
+                  className={`min-h-[44px] px-2.5 rounded-xl text-[11px] font-extrabold border whitespace-nowrap shrink-0 transition cursor-pointer ${
+                    remainingMethod === 'transfer'
+                      ? 'bg-sky-600 text-white border-sky-300 shadow'
+                      : 'app-card-muted border-white/60 hover:bg-white/50'
+                  }`}
+                >
+                  Chuyển khoản
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRemainingMethod('cod');
+                    setPaymentRemaining(undefined);
+                  }}
+                  className={`min-h-[44px] px-2 rounded-xl text-[11px] font-extrabold border whitespace-nowrap shrink-0 transition cursor-pointer ${
+                    remainingMethod === 'cod'
+                      ? 'bg-amber-600 text-white border-amber-300 shadow'
+                      : 'app-card-muted border-white/60 hover:bg-white/50'
+                  }`}
+                >
+                  COD
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                <span className="font-mono app-text-muted whitespace-nowrap">
+                  {remainingAmount > 0 ? `= ${formatVND(remainingAmount)} · ` : ''}
+                  {remainingMethod === 'transfer'
+                    ? 'Chuyển khoản'
+                    : remainingMethod === 'cod'
+                      ? 'Thu hộ COD'
+                      : 'Tiền mặt'}
+                  {isRemainingManuallyEdited ? ' (đã sửa tay)' : ' (tự tính)'}
+                </span>
+                {remainingMethod === 'transfer' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActivePaymentSheet({ field: 'remaining', initialStep: 'bank_list' })
+                    }
+                    className="inline-flex items-center gap-1.5 font-bold text-sky-700 dark:text-sky-300 cursor-pointer"
+                  >
+                    <BankLogoBadge
+                      logo={paymentRemaining?.bankLogo || selectedBank.logo}
+                      name={paymentRemaining?.bankName || selectedBank.shortName}
+                      code={paymentRemaining?.bankCode || selectedBank.code}
+                      color={selectedBank.color}
+                      size="sm"
+                    />
+                    <span className="truncate max-w-[200px]">
+                      {paymentRemaining?.bankName || selectedBank.shortName} ·{' '}
+                      {paymentRemaining?.accountNumber || bankAccountNumber || savedBank.accountNumber}
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
@@ -1904,99 +2466,15 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
             </div>
           )}
 
-          {/* 2 Ô Hình thức nhận cọc & Thanh toán còn lại */}
+          {/* Split error anchor & Delivery date */}
           <div
             ref={(el) => {
               fieldRefs.current.paymentSplit = el;
             }}
-            className={`space-y-4 rounded-2xl ${
+            className={`space-y-3 rounded-2xl ${
               fieldIssues.paymentSplit ? 'p-2 border border-red-400/80 input-error-shake' : ''
             }`}
           >
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold block">Hình thức nhận cọc</label>
-              <button
-                type="button"
-                onClick={() => setActivePaymentSheet('deposit')}
-                className="w-full app-card-muted min-h-[54px] px-3.5 py-2.5 text-left flex items-center justify-between gap-2.5 cursor-pointer hover:bg-white/45 transition-all duration-300 active:scale-[0.99]"
-              >
-                {!paymentDeposit ? (
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Icon3D name="cash" size={28} />
-                    <span className="text-sm font-bold app-text-muted truncate">
-                      Bấm để chọn Tiền mặt / Chuyển khoản & số tiền cọc
-                    </span>
-                  </div>
-                ) : paymentDeposit.method === 'cash' ? (
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Icon3D name="cash" size={28} />
-                    <span className="text-sm font-extrabold truncate">
-                      Tiền mặt - {formatVND(paymentDeposit.amount).replace('₫', 'đ')}
-                    </span>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <BankLogoBadge
-                      logo={paymentDeposit.bankLogo}
-                      name={paymentDeposit.bankName || 'Bank'}
-                      code={paymentDeposit.bankCode}
-                      size="sm"
-                    />
-                    <span className="text-xs sm:text-sm font-extrabold truncate">
-                      Chuyển khoản - {formatVND(paymentDeposit.amount).replace('₫', 'đ')} -{' '}
-                      {paymentDeposit.bankName} - {paymentDeposit.accountNumber} -{' '}
-                      {paymentDeposit.accountName}
-                    </span>
-                  </div>
-                )}
-                <span className="text-xs font-extrabold text-purple-700 dark:text-purple-300 shrink-0">
-                  {paymentDeposit ? 'Sửa' : 'Chọn'}
-                </span>
-              </button>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-bold block">Thanh toán còn lại</label>
-              <button
-                type="button"
-                onClick={() => setActivePaymentSheet('remaining')}
-                className="w-full app-card-muted min-h-[54px] px-3.5 py-2.5 text-left flex items-center justify-between gap-2.5 cursor-pointer hover:bg-white/45 transition-all duration-300 active:scale-[0.99]"
-              >
-                {!paymentRemaining ? (
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Icon3D name="transfer" size={28} />
-                    <span className="text-sm font-bold app-text-muted truncate">
-                      Bấm để chọn Tiền mặt / Chuyển khoản & số tiền còn lại
-                    </span>
-                  </div>
-                ) : paymentRemaining.method === 'cash' ? (
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Icon3D name="cash" size={28} />
-                    <span className="text-sm font-extrabold truncate">
-                      Tiền mặt - {formatVND(paymentRemaining.amount).replace('₫', 'đ')}
-                    </span>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <BankLogoBadge
-                      logo={paymentRemaining.bankLogo}
-                      name={paymentRemaining.bankName || 'Bank'}
-                      code={paymentRemaining.bankCode}
-                      size="sm"
-                    />
-                    <span className="text-xs sm:text-sm font-extrabold truncate">
-                      Chuyển khoản - {formatVND(paymentRemaining.amount).replace('₫', 'đ')} -{' '}
-                      {paymentRemaining.bankName} - {paymentRemaining.accountNumber} -{' '}
-                      {paymentRemaining.accountName}
-                    </span>
-                  </div>
-                )}
-                <span className="text-xs font-extrabold text-purple-700 dark:text-purple-300 shrink-0">
-                  {paymentRemaining ? 'Sửa' : 'Chọn'}
-                </span>
-              </button>
-            </div>
-
             {renderFieldErrorBubble('paymentSplit')}
 
             <div className="space-y-1.5">
@@ -2019,11 +2497,59 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
             </div>
           </div>
 
-          <div className="app-card-muted p-4 flex items-center justify-between">
-            <span className="text-sm font-bold">Số tiền khách còn phải thanh toán:</span>
-            <span className="text-xl font-extrabold font-mono tabular-nums text-purple-700 dark:text-purple-300">
-              {formatVND(paymentRemaining ? paymentRemaining.amount : remainingAmount)}
-            </span>
+          <div className="app-card-muted p-4 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-bold">Số tiền khách còn phải thanh toán:</span>
+              <span className="text-xl font-extrabold font-mono tabular-nums text-purple-700 dark:text-purple-300 whitespace-nowrap">
+                {formatVND(paymentRemaining ? paymentRemaining.amount : remainingAmount)}
+              </span>
+            </div>
+            {(totalPrice > 0 || depositAmount > 0 || shippingFee > 0) && (
+              <div className="text-[11px] font-mono app-text-muted space-y-1 pt-1 border-t border-white/30">
+                <p>
+                  {shippingPayer === 'customer'
+                    ? `Tính tự động: ${formatVND(totalPrice)} + Ship ${formatVND(shippingFee)} − Cọc ${formatVND(depositAmount)} = ${formatVND(autoRemainingAmount)}`
+                    : `Khách trả: ${formatVND(totalPrice)} − Cọc ${formatVND(depositAmount)} = ${formatVND(autoRemainingAmount)} (ship Chủ trả không cộng cho khách)`}
+                </p>
+                {shippingPayer === 'owner' && shippingFee > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-amber-800 dark:text-amber-200 font-bold">
+                    <span>
+                      Thực thu sau trừ ship Chủ trả ({formatVND(totalPrice)} − {formatVND(depositAmount)} −{' '}
+                      {formatVND(shippingFee)}):{' '}
+                      <strong className="whitespace-nowrap">
+                        {formatVND(
+                          computeOwnerNetAfterShipping(
+                            totalPrice,
+                            shippingFee,
+                            depositAmount,
+                            'owner'
+                          )
+                        )}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const netVal = computeOwnerNetAfterShipping(
+                          totalPrice,
+                          shippingFee,
+                          depositAmount,
+                          'owner'
+                        );
+                        setIsRemainingManuallyEdited(true);
+                        setRemainingStr(netVal > 0 ? formatMoneyInput(netVal) : '0');
+                        setPaymentRemaining((prev) =>
+                          prev ? { ...prev, amount: netVal } : prev
+                        );
+                      }}
+                      className="underline text-[11px] font-extrabold cursor-pointer"
+                    >
+                      Áp dụng trừ ship vào còn lại
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -2090,7 +2616,7 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                   <div
                     key={order.id}
                     {...getCardHandlers(order)}
-                    className={`app-card-muted p-3.5 space-y-2 touch-callout-none transition-all duration-200 cursor-pointer ${
+                    className={`app-card-muted p-3 touch-callout-none transition-all duration-200 cursor-pointer flex items-stretch gap-3 ${
                       isPressing
                         ? 'scale-[0.98] ring-2 ring-purple-400/70'
                         : isBubbleOpen
@@ -2098,27 +2624,50 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
                           : ''
                     }`}
                   >
-                    <div className="flex items-center justify-between text-xs app-text-muted">
-                      <span className="font-mono font-bold">#{order.orderCode}</span>
-                      <span>
-                        {order.deliveryDate ||
-                          new Date(order.createdAt).toLocaleDateString('vi-VN')}
-                      </span>
+                    <div className="w-16 h-24 rounded-xl overflow-hidden shrink-0 bg-white/50 dark:bg-slate-800/60 border border-white/75 flex items-center justify-center self-center">
+                      {order.productImage ? (
+                        <img
+                          src={order.productImage}
+                          alt={order.productName}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <Icon3D name="orders" size={32} />
+                      )}
                     </div>
-                    <p className="font-bold text-sm">{order.customerName}</p>
-                    <p className="text-xs app-text-muted truncate">{order.productName}</p>
-                    <div className="flex items-center justify-between pt-1">
-                      <span className="text-sm font-extrabold font-mono tabular-nums text-purple-700 dark:text-purple-300">
-                        {formatVND(order.totalPrice)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onPreviewOrder(order)}
-                        className="btn-glass-3d min-h-[38px] px-3.5 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Icon3D name="print" size={28} />
-                        <span>In phiếu</span>
-                      </button>
+
+                    <div className="min-w-0 flex-1 flex flex-col justify-between gap-1.5">
+                      <div className="space-y-0.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] app-text-muted">
+                          <span className="font-mono font-bold truncate">#{order.orderCode}</span>
+                          <span className="shrink-0">
+                            {order.deliveryDate ||
+                              new Date(order.createdAt).toLocaleDateString('vi-VN')}
+                          </span>
+                        </div>
+                        <p className="font-extrabold text-sm truncate">{order.customerName}</p>
+                        <p className="text-xs app-text-muted truncate">{order.productName}</p>
+                        {order.shippingFee > 0 && (
+                          <p className="text-[10.5px] app-text-muted truncate">
+                            Ship {formatVND(order.shippingFee)} ·{' '}
+                            {order.shippingPayer === 'owner' ? 'Chủ trả' : 'Khách trả'}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <span className="text-sm font-extrabold font-mono tabular-nums whitespace-nowrap text-purple-700 dark:text-purple-300">
+                          {formatVND(order.totalPrice)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onPreviewOrder(order)}
+                          className="btn-glass-3d min-h-[36px] px-3 text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
+                        >
+                          <Icon3D name="print" size={28} />
+                          <span>In phiếu</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -2144,34 +2693,55 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
         }}
       />
 
-      {/* Liquid Glass Bottom Sheet cho 2 ô Hình thức thanh toán */}
+      {/* Liquid Glass Bottom Sheet cho chọn Ngân hàng Chuyển khoản */}
       <PaymentMethodBottomSheet
         isOpen={activePaymentSheet !== null}
-        fieldType={activePaymentSheet || 'deposit'}
-        initialValue={activePaymentSheet === 'deposit' ? paymentDeposit : paymentRemaining}
-        suggestedAmount={activePaymentSheet === 'deposit' ? depositAmount : remainingAmount}
+        fieldType={activePaymentSheet?.field || 'deposit'}
+        initialStep={activePaymentSheet?.initialStep || 'bank_list'}
+        initialValue={
+          activePaymentSheet?.field === 'deposit'
+            ? paymentDeposit
+            : activePaymentSheet?.field === 'shipping'
+              ? paymentShipping
+              : paymentRemaining
+        }
+        suggestedAmount={
+          activePaymentSheet?.field === 'deposit'
+            ? depositAmount
+            : activePaymentSheet?.field === 'shipping'
+              ? shippingFee
+              : remainingAmount
+        }
         savedBank={savedBank}
         onClose={() => setActivePaymentSheet(null)}
         onSave={(detail) => {
           setBypassedValidation(false);
-          if (activePaymentSheet === 'deposit') {
+          const targetField = activePaymentSheet?.field || 'deposit';
+          if (targetField === 'deposit') {
             setPaymentDeposit(detail);
             setDepositMethod(detail.method);
-            setDepositStr(formatMoneyInput(detail.amount));
+            if (detail.amount > 0) setDepositStr(formatMoneyInput(detail.amount));
+          } else if (targetField === 'shipping') {
+            setPaymentShipping(detail);
+            setShippingPaymentMethod(detail.method);
+            if (detail.amount > 0) setShippingStr(formatMoneyInput(detail.amount));
           } else {
             setPaymentRemaining(detail);
             setRemainingMethod(detail.method);
             const expectedAuto = computeOrderRemaining(
               totalPrice,
               shippingFee,
-              paymentDeposit ? paymentDeposit.amount : depositAmount
+              paymentDeposit ? paymentDeposit.amount : depositAmount,
+              shippingPayer
             );
-            if (detail.amount !== expectedAuto) {
+            if (detail.amount > 0 && detail.amount !== expectedAuto) {
               setIsRemainingManuallyEdited(true);
-              setRemainingStr(detail.amount > 0 ? formatMoneyInput(detail.amount) : '0');
+              setRemainingStr(formatMoneyInput(detail.amount));
             } else {
               setIsRemainingManuallyEdited(false);
-              setRemainingStr(expectedAuto > 0 ? formatMoneyInput(expectedAuto) : totalPrice > 0 ? '0' : '');
+              setRemainingStr(
+                expectedAuto > 0 ? formatMoneyInput(expectedAuto) : totalPrice > 0 ? '0' : ''
+              );
             }
           }
 
@@ -2190,7 +2760,7 @@ export const TabOrders: React.FC<TabOrdersProps> = ({
           onSpeakAction(
             detail.method === 'cash'
               ? `Đã chọn tiền mặt ${formatVND(detail.amount)}`
-              : `Đã chọn chuyển khoản ${detail.bankName} ${formatVND(detail.amount)}`
+              : `Đã chọn chuyển khoản ${detail.bankName} ${detail.amount > 0 ? formatVND(detail.amount) : ''}`
           );
         }}
       />

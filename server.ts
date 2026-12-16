@@ -1327,6 +1327,127 @@ NGUYÊN TẮC BẮT BUỘC:
       return 'web';
     };
 
+    const stripHtmlEntities = (s: string): string =>
+      s
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&#x27;/g, "'")
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const searchDuckDuckGoHtml = async (queryStr: string, maxItems = 10): Promise<WebResultItem[]> => {
+      const results: WebResultItem[] = [];
+      const seen = new Set<string>();
+      const endpoints = [
+        `https://html.duckduckgo.com/html/?q=${encodeURIComponent(queryStr)}&kl=vn-vi`,
+        `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(queryStr)}`,
+      ];
+      for (const ddgUrl of endpoints) {
+        if (results.length >= maxItems) break;
+        try {
+          const upstream = await fetch(ddgUrl, {
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+              'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8',
+            },
+            signal: AbortSignal.timeout(9000),
+          });
+          if (!upstream.ok) continue;
+          const html = await upstream.text();
+          // Match DuckDuckGo HTML / Lite result anchors
+          const linkRegex =
+            /<a[^>]+class="[^"]*(?:result__a|result-link)[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+          let m: RegExpExecArray | null;
+          while ((m = linkRegex.exec(html)) !== null && results.length < maxItems) {
+            let href = m[1].replace(/&amp;/g, '&').trim();
+            if (href.includes('uddg=')) {
+              try {
+                const u = new URL(href.startsWith('//') ? `https:${href}` : href, 'https://duckduckgo.com');
+                const uddg = u.searchParams.get('uddg');
+                if (uddg) href = uddg;
+              } catch {
+                // Keep raw
+              }
+            }
+            if (href.startsWith('//')) href = `https:${href}`;
+            if (!/^https?:\/\//i.test(href)) continue;
+            try {
+              const parsed = new URL(href);
+              const host = parsed.hostname.replace(/^www\./i, '');
+              if (!host || host.includes('duckduckgo.com') || seen.has(parsed.toString())) continue;
+              seen.add(parsed.toString());
+              const title = stripHtmlEntities(m[2]).slice(0, 140) || host;
+              const afterBlock = html.slice(m.index, m.index + 900);
+              const snippetMatch = afterBlock.match(
+                /class="[^"]*(?:result__snippet|result-snippet)[^"]*"[^>]*>([\s\S]*?)<\/(?:a|td|div|span)>/i
+              );
+              const snippet = snippetMatch ? stripHtmlEntities(snippetMatch[1]).slice(0, 220) : undefined;
+              results.push({
+                title,
+                url: parsed.toString(),
+                domain: host,
+                snippet,
+                sourcePlatform: classifyDomain(host),
+              });
+            } catch {
+              // Skip invalid URL
+            }
+          }
+        } catch {
+          // Try next endpoint
+        }
+      }
+      return results;
+    };
+
+    const searchWikipediaViSummary = async (queryStr: string): Promise<{ summary?: string; item?: WebResultItem }> => {
+      try {
+        const searchApi = `https://vi.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(
+          queryStr
+        )}&limit=1&namespace=0&format=json`;
+        const r = await fetch(searchApi, { signal: AbortSignal.timeout(6000) });
+        if (!r.ok) return {};
+        const data = (await r.json()) as [string, string[], string[], string[]];
+        const title = data?.[1]?.[0];
+        const url = data?.[3]?.[0];
+        if (!title || !url) return {};
+        const sumRes = await fetch(
+          `https://vi.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title)}`,
+          { signal: AbortSignal.timeout(6000) }
+        );
+        if (!sumRes.ok) {
+          return {
+            item: {
+              title,
+              url,
+              domain: 'vi.wikipedia.org',
+              sourcePlatform: 'web',
+            },
+          };
+        }
+        const sumJson = (await sumRes.json()) as { extract?: string };
+        const extract = (sumJson.extract || '').trim().slice(0, 380);
+        return {
+          summary: extract || undefined,
+          item: {
+            title: `${title} — Wikipedia`,
+            url,
+            domain: 'vi.wikipedia.org',
+            snippet: extract || undefined,
+            sourcePlatform: 'web',
+          },
+        };
+      } catch {
+        return {};
+      }
+    };
+
     const webTask = async (): Promise<{
       status: 'live' | 'no_api_key' | 'unavailable';
       summary?: string;
@@ -1334,77 +1455,121 @@ NGUYÊN TẮC BẮT BUỘC:
       notice?: string;
     }> => {
       if (!wantWeb) return { status: 'unavailable', results: [] };
+
       const hasAnyKey = Boolean(
         process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY_2 || process.env.GEMINI_API_KEY_3
       );
-      if (!hasAnyKey) {
-        return {
-          status: 'no_api_key',
-          results: [],
-          notice:
-            'Chưa cấu hình GEMINI_API_KEY trên máy chủ để trả danh sách kết quả Web trực tiếp. Bạn vẫn có thể mở trang tìm kiếm công khai của Google hoặc các sàn ngay bên dưới.',
-        };
-      }
-      try {
-        const { result } = await runWithKeyRotation((ai) =>
-          ai.models.generateContent({
-            model: 'gemini-2.5-flash',
-            contents: `Tìm các website và nơi bán uy tín, thực tế tại Việt Nam liên quan đến: "${q}". Tóm tắt ngắn gọn tối đa 2 câu bằng tiếng Việt về nguồn tìm thấy. KHÔNG bịa đường link, KHÔNG bịa giá bán nếu kết quả tìm kiếm không nêu rõ.`,
-            config: {
-              tools: [{ googleSearch: {} }],
-              temperature: 0.2,
-            },
-          })
-        );
-        const rawSummary = String(result.text || '').trim().slice(0, 420);
-        const candidates = (result as {
-          candidates?: Array<{
-            groundingMetadata?: {
-              groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
-            };
-          }>;
-        }).candidates;
-        const chunks = candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-        const seen = new Set<string>();
-        const results: WebResultItem[] = [];
-        for (const ch of chunks) {
-          const uri = String(ch?.web?.uri || '').trim();
-          const title = String(ch?.web?.title || '').trim();
-          if (!uri) continue;
-          try {
-            const parsed = new URL(uri);
-            if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
-            const host = parsed.hostname.replace(/^www\./i, '');
-            if (!host || seen.has(parsed.toString())) continue;
-            seen.add(parsed.toString());
-            results.push({
-              title: title || host,
-              url: parsed.toString(),
-              domain: host,
-              sourcePlatform: classifyDomain(title.includes('.') ? `${host} ${title}` : host),
-            });
-            if (results.length >= 12) break;
-          } catch {
-            // Skip invalid grounding URL
-          }
+
+      // 1. Always try direct open web search (DuckDuckGo + Wikipedia VI) — NO API KEY NEEDED
+      const [ddgResults, wikiRes] = await Promise.all([
+        searchDuckDuckGoHtml(q, 10),
+        searchWikipediaViSummary(q),
+      ]);
+
+      const mergedDirect: WebResultItem[] = [];
+      const seenUrls = new Set<string>();
+      for (const item of ddgResults) {
+        if (!seenUrls.has(item.url)) {
+          seenUrls.add(item.url);
+          mergedDirect.push(item);
         }
+      }
+      if (wikiRes.item && !seenUrls.has(wikiRes.item.url)) {
+        seenUrls.add(wikiRes.item.url);
+        mergedDirect.unshift(wikiRes.item);
+      }
+
+      const directSummary =
+        wikiRes.summary ||
+        ddgResults
+          .slice(0, 2)
+          .map((it) => it.snippet || it.title)
+          .filter(Boolean)
+          .join(' • ')
+          .slice(0, 360) ||
+        undefined;
+
+      if (mergedDirect.length > 0 && !hasAnyKey) {
         return {
-          status: results.length > 0 || rawSummary ? 'live' : 'unavailable',
-          summary: rawSummary || undefined,
-          results,
-          notice:
-            results.length === 0
-              ? 'Google Search chưa trả về đường dẫn trực tiếp cho từ khóa này. Bạn có thể mở trang tìm kiếm công khai bằng nút bên dưới.'
-              : undefined,
-        };
-      } catch {
-        return {
-          status: 'unavailable',
-          results: [],
-          notice:
-            'Tạm thời không truy vấn được kết quả Web trực tiếp từ máy chủ AI. Bạn vẫn có thể mở trang tìm kiếm công khai bên dưới.',
+          status: 'live',
+          summary: directSummary,
+          results: mergedDirect.slice(0, 12),
         };
       }
+
+      // 2. If GEMINI_API_KEY exists, enhance with grounded Search; merge cleanly with direct results
+      if (hasAnyKey) {
+        try {
+          const { result } = await runWithKeyRotation((ai) =>
+            ai.models.generateContent({
+              model: 'gemini-2.5-flash',
+              contents: `Tìm các website và nơi bán uy tín, thực tế tại Việt Nam liên quan đến: "${q}". Tóm tắt ngắn gọn tối đa 2 câu bằng tiếng Việt về nguồn tìm thấy. KHÔNG bịa đường link, KHÔNG bịa giá bán nếu kết quả tìm kiếm không nêu rõ.`,
+              config: {
+                tools: [{ googleSearch: {} }],
+                temperature: 0.2,
+              },
+            })
+          );
+          const rawSummary = String(result.text || '').trim().slice(0, 420);
+          const candidates = (result as {
+            candidates?: Array<{
+              groundingMetadata?: {
+                groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+              };
+            }>;
+          }).candidates;
+          const chunks = candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+          const geminiResults: WebResultItem[] = [];
+          for (const ch of chunks) {
+            const uri = String(ch?.web?.uri || '').trim();
+            const title = String(ch?.web?.title || '').trim();
+            if (!uri) continue;
+            try {
+              const parsed = new URL(uri);
+              if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
+              const host = parsed.hostname.replace(/^www\./i, '');
+              if (!host || seenUrls.has(parsed.toString())) continue;
+              seenUrls.add(parsed.toString());
+              geminiResults.push({
+                title: title || host,
+                url: parsed.toString(),
+                domain: host,
+                sourcePlatform: classifyDomain(title.includes('.') ? `${host} ${title}` : host),
+              });
+              if (geminiResults.length >= 10) break;
+            } catch {
+              // Skip invalid grounding URL
+            }
+          }
+          const finalResults = [...geminiResults, ...mergedDirect].slice(0, 12);
+          return {
+            status: finalResults.length > 0 || rawSummary || directSummary ? 'live' : 'unavailable',
+            summary: rawSummary || directSummary,
+            results: finalResults,
+            notice:
+              finalResults.length === 0
+                ? 'Chưa thấy đường dẫn trực tiếp cho từ khóa này. Bạn có thể mở trang tìm kiếm công khai bên dưới.'
+                : undefined,
+          };
+        } catch {
+          // Fall through cleanly to direct search results if Gemini key quota exceeded
+        }
+      }
+
+      if (mergedDirect.length > 0 || directSummary) {
+        return {
+          status: 'live',
+          summary: directSummary,
+          results: mergedDirect.slice(0, 12),
+        };
+      }
+
+      return {
+        status: 'unavailable',
+        results: [],
+        notice:
+          'Không lấy được kết quả tìm kiếm web trực tiếp lúc này (do mạng hoặc nguồn chặn truy vấn). Bạn vẫn có thể mở trực tiếp Google hoặc các sàn ngay bên dưới.',
+      };
     };
 
     const ytTask = async (): Promise<YtResultItem[]> => {
@@ -1449,7 +1614,7 @@ NGUYÊN TẮC BẮT BUỘC:
         }
       }
       try {
-        const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`;
+        const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}&sp=EgIQAQ%253D%253D`;
         const upstream = await fetch(searchUrl, {
           headers: {
             'User-Agent':
@@ -1500,6 +1665,28 @@ NGUYÊN TẮC BẮT BUỘC:
             if (out.length > 0) return out;
           }
         }
+        // Fallback regex extraction if JSON layout differs
+        const seenIds = new Set<string>();
+        const fallbackOut: YtResultItem[] = [];
+        const vrRegex = /"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"((?:\\.|[^"\\])*)"/g;
+        let vm: RegExpExecArray | null;
+        while ((vm = vrRegex.exec(html)) !== null && fallbackOut.length < 8) {
+          const vid = vm[1];
+          if (seenIds.has(vid)) continue;
+          seenIds.add(vid);
+          const titleClean = (vm[2] || q)
+            .replace(/\\"/g, '"')
+            .replace(/\\u0026/g, '&')
+            .replace(/\\\\/g, '\\');
+          fallbackOut.push({
+            videoId: vid,
+            title: titleClean,
+            channel: 'YouTube',
+            thumbnailUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+            watchUrl: `https://www.youtube.com/watch?v=${vid}`,
+          });
+        }
+        if (fallbackOut.length > 0) return fallbackOut;
       } catch {
         // Ignore upstream errors
       }
@@ -1516,6 +1703,182 @@ NGUYÊN TẮC BẮT BUỘC:
       youtubeResults,
       notice: webData.notice,
     });
+  });
+
+  // Independent Vietnam Lottery Lookup (NO AI API KEY NEEDED)
+  app.get('/api/lottery', async (req, res) => {
+    const rawRegion = String(req.query.region || 'mb').trim().toLowerCase();
+    const region: 'mb' | 'mt' | 'mn' =
+      rawRegion === 'mt' || rawRegion.includes('trung')
+        ? 'mt'
+        : rawRegion === 'mn' || rawRegion.includes('nam')
+          ? 'mn'
+          : 'mb';
+
+    const regionMeta = {
+      mb: {
+        label: 'Miền Bắc (XSMB)',
+        rssUrl: 'https://xskt.com.vn/rss-feed/mien-bac-xsmb.rss',
+        pageUrl: 'https://xskt.com.vn/xsmb',
+      },
+      mt: {
+        label: 'Miền Trung (XSMT)',
+        rssUrl: 'https://xskt.com.vn/rss-feed/mien-trung-xsmt.rss',
+        pageUrl: 'https://xskt.com.vn/xsmt',
+      },
+      mn: {
+        label: 'Miền Nam (XSMN)',
+        rssUrl: 'https://xskt.com.vn/rss-feed/mien-nam-xsmn.rss',
+        pageUrl: 'https://xskt.com.vn/xsmn',
+      },
+    }[region];
+
+    const decodeXml = (str: string) =>
+      str
+        .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    try {
+      const upstream = await fetch(regionMeta.rssUrl, {
+        headers: {
+          'User-Agent': 'ViLuongBusinessLottery/1.0 (+https)',
+          Accept: 'application/rss+xml, application/xml, text/xml',
+        },
+        signal: AbortSignal.timeout(9000),
+      });
+      if (!upstream.ok) {
+        return res.status(502).json({
+          ok: false,
+          region,
+          regionLabel: regionMeta.label,
+          sourceUrl: regionMeta.pageUrl,
+          error: `Nguồn xổ số trả về HTTP ${upstream.status}.`,
+        });
+      }
+      const xml = await upstream.text();
+      const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
+      const items: Array<{ title: string; link: string; pubDate: string; description: string }> = [];
+      let m: RegExpExecArray | null;
+      while ((m = itemRegex.exec(xml)) !== null && items.length < 14) {
+        const block = m[1];
+        const title = decodeXml(block.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || '');
+        const link = decodeXml(block.match(/<link>([\s\S]*?)<\/link>/i)?.[1] || regionMeta.pageUrl);
+        const pubDate = decodeXml(block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1] || '');
+        const description = decodeXml(block.match(/<description>([\s\S]*?)<\/description>/i)?.[1] || '');
+        if (title || description) {
+          items.push({ title, link, pubDate, description });
+        }
+      }
+      if (items.length === 0) {
+        return res.status(404).json({
+          ok: false,
+          region,
+          regionLabel: regionMeta.label,
+          sourceUrl: regionMeta.pageUrl,
+          error: 'Chưa đọc được bảng kết quả xổ số hôm nay từ nguồn công khai.',
+        });
+      }
+      const latest = items[0];
+      return res.json({
+        ok: true,
+        region,
+        regionLabel: regionMeta.label,
+        title: latest.title,
+        summaryText: latest.description,
+        sourceUrl: latest.link || regionMeta.pageUrl,
+        items,
+      });
+    } catch {
+      return res.status(504).json({
+        ok: false,
+        region,
+        regionLabel: regionMeta.label,
+        sourceUrl: regionMeta.pageUrl,
+        error: 'Hết thời gian kết nối tới trang kết quả xổ số. Bạn có thể bấm mở trang để xem trực tiếp.',
+      });
+    }
+  });
+
+  // Independent Product Lookup across Vietnam Marketplaces (NO AI API KEY NEEDED)
+  app.get('/api/products/search', async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 180);
+    if (!q) {
+      return res.status(400).json({ ok: false, error: 'Thiếu tên sản phẩm cần tìm.' });
+    }
+    const marketplaceLinks = [
+      { id: 'shopee', name: 'Shopee', url: `https://shopee.vn/search?keyword=${encodeURIComponent(q)}` },
+      { id: 'tiktok', name: 'TikTok Shop', url: `https://www.tiktok.com/search?q=${encodeURIComponent(q)}` },
+      { id: 'lazada', name: 'Lazada', url: `https://www.lazada.vn/catalog/?q=${encodeURIComponent(q)}` },
+      { id: 'tiki', name: 'Tiki', url: `https://tiki.vn/search?q=${encodeURIComponent(q)}` },
+      { id: 'sendo', name: 'Sendo', url: `https://www.sendo.vn/tim-kiem?q=${encodeURIComponent(q)}` },
+    ];
+    try {
+      const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`${q} giá bán việt nam`)}&kl=vn-vi`;
+      const upstream = await fetch(ddgUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8',
+        },
+        signal: AbortSignal.timeout(8500),
+      });
+      const results: Array<{ title: string; url: string; domain: string; snippet?: string }> = [];
+      const seen = new Set<string>();
+      if (upstream.ok) {
+        const html = await upstream.text();
+        const linkRegex = /<a[^>]+class="[^"]*(?:result__a|result-link)[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+        let m: RegExpExecArray | null;
+        while ((m = linkRegex.exec(html)) !== null && results.length < 8) {
+          let href = m[1].replace(/&amp;/g, '&').trim();
+          if (href.includes('uddg=')) {
+            try {
+              const u = new URL(href.startsWith('//') ? `https:${href}` : href, 'https://duckduckgo.com');
+              const uddg = u.searchParams.get('uddg');
+              if (uddg) href = uddg;
+            } catch {
+              // ignore
+            }
+          }
+          if (href.startsWith('//')) href = `https:${href}`;
+          if (!/^https?:\/\//i.test(href)) continue;
+          try {
+            const parsed = new URL(href);
+            const host = parsed.hostname.replace(/^www\./i, '');
+            if (!host || host.includes('duckduckgo.com') || seen.has(parsed.toString())) continue;
+            seen.add(parsed.toString());
+            const title = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140) || host;
+            const after = html.slice(m.index, m.index + 850);
+            const snipM = after.match(/class="[^"]*(?:result__snippet|result-snippet)[^"]*"[^>]*>([\s\S]*?)<\/(?:a|td|div|span)>/i);
+            const snippet = snipM
+              ? snipM[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220)
+              : undefined;
+            results.push({ title, url: parsed.toString(), domain: host, snippet });
+          } catch {
+            // skip
+          }
+        }
+      }
+      return res.json({
+        ok: true,
+        query: q,
+        results,
+        marketplaceLinks,
+      });
+    } catch {
+      return res.json({
+        ok: true,
+        query: q,
+        results: [],
+        marketplaceLinks,
+        notice: 'Không lấy được trích đoạn tìm kiếm nhanh, bạn vẫn có thể mở thẳng trang các sàn bên dưới.',
+      });
+    }
   });
 
   app.get('/api/youtube/search', async (req, res) => {

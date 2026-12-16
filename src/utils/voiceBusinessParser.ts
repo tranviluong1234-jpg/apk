@@ -576,18 +576,26 @@ export function parseIncomingTransferNotification(
   const productHint = machineHintMatch?.[1]?.trim();
 
   const bankDetected = detectBankFromText(`${notif.appName} ${notif.message}`);
+  const isStrictZaloChat =
+    pkgNorm === 'com.zing.zalo' ||
+    ((pkgNorm.includes('zalo') || appNorm.includes('zalo')) &&
+      !pkgNorm.includes('zalopay') &&
+      !appNorm.includes('zalopay'));
+  const resolvedSource: 'bank' | 'zalo' = isStrictZaloChat ? 'zalo' : 'bank';
 
   return {
     id: `tx-${notif.id}`,
-    source: isZaloDeposit && !pkgNorm.includes('vcb') ? 'zalo' : 'bank',
+    source: resolvedSource,
     senderRaw: rawCustomer || notif.sender,
     customerName: matched.name || 'Khách chuyển khoản',
     phone: matched.phone,
     address: matched.address,
     amount,
-    bankName: bankDetected?.bankName || (isBankApp ? notif.appName : undefined),
+    bankName: bankDetected?.bankName || (resolvedSource === 'bank' ? notif.appName : undefined),
     productHint,
     noteContent: notif.message,
     notificationId: notif.id,
+    receivedAtMs: Date.now(),
+    paymentVerified: resolvedSource === 'bank',
   };
 }

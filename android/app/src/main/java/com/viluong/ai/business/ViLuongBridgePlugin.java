@@ -26,9 +26,16 @@ import android.location.LocationManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
+import android.print.PageRange;
+import android.print.PrintAttributes;
+import android.print.PrintDocumentAdapter;
+import android.print.PrintDocumentInfo;
+import android.print.PrintManager;
 import android.provider.ContactsContract;
 import android.provider.Settings;
 import android.provider.Telephony;
@@ -37,6 +44,8 @@ import android.security.keystore.KeyProperties;
 import android.speech.SpeechRecognizer;
 import android.telephony.SmsManager;
 import android.util.Base64;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 
 import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
@@ -54,9 +63,12 @@ import com.getcapacitor.annotation.PermissionCallback;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -113,6 +125,12 @@ import org.json.JSONObject;
                 Manifest.permission.READ_CONTACTS,
                 Manifest.permission.CALL_PHONE,
                 Manifest.permission.SEND_SMS
+            }
+        ),
+        @Permission(
+            alias = "readContactsOnly",
+            strings = {
+                Manifest.permission.READ_CONTACTS
             }
         )
     }
@@ -279,6 +297,19 @@ public class ViLuongBridgePlugin extends Plugin {
                 data.put("state", state != null ? state : "idle");
                 data.put("text", text != null ? text : "");
                 inst.notifyListeners("floatingBubbleState", data);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static void emitNativeKeyboardChange(boolean visible, int heightDp) {
+        ViLuongBridgePlugin inst = getLiveBridgeInstance();
+        if (inst != null) {
+            try {
+                JSObject data = new JSObject();
+                data.put("visible", visible);
+                data.put("heightDp", heightDp);
+                inst.notifyListeners("nativeKeyboardChange", data);
             } catch (Throwable ignored) {
             }
         }
@@ -769,11 +800,23 @@ public class ViLuongBridgePlugin extends Plugin {
     public void setLockScreenAssistantConfig(PluginCall call) {
         boolean enabled = call.getBoolean("enabled", true);
         boolean wakeMicEnabled = call.getBoolean("wakeMicEnabled", enabled);
+        boolean tingEnabled = call.getBoolean("tingSoundEnabled", true);
+        boolean pocketEnabled = call.getBoolean("pocketSensorEnabled", false);
         int sensitivity = call.getInt("sensitivityBoost", 0);
         int noiseDb = call.getInt("minNoiseDb", 40);
         int timeoutMs = call.getInt("silenceTimeoutMs", (int) FloatingBubbleService.DEFAULT_SILENCE_TIMEOUT_MS);
         String customWakeWord = call.getString("customWakeWord", null);
-        AiForegroundService.saveConfig(getContext(), enabled, sensitivity, noiseDb, timeoutMs, customWakeWord, wakeMicEnabled);
+        AiForegroundService.saveConfig(
+            getContext(),
+            enabled,
+            sensitivity,
+            noiseDb,
+            timeoutMs,
+            customWakeWord,
+            wakeMicEnabled,
+            tingEnabled,
+            pocketEnabled
+        );
         if (wakeMicEnabled
             && !FloatingBubbleService.isSessionActive()
             && !isSpeechActive
@@ -785,6 +828,8 @@ public class ViLuongBridgePlugin extends Plugin {
         ret.put("silenceTimeoutMs", AiForegroundService.bubbleSilenceTimeoutMs);
         ret.put("customWakeWord", AiForegroundService.customWakeWord);
         ret.put("wakeMicEnabled", AiForegroundService.wakeWordMasterEnabled);
+        ret.put("tingSoundEnabled", AiForegroundService.tingSoundEnabled);
+        ret.put("pocketSensorEnabled", AiForegroundService.pocketSensorEnabled);
         call.resolve(ret);
     }
 
@@ -2995,5 +3040,779 @@ public class ViLuongBridgePlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("posted", posted);
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void nativeFetchLottery(PluginCall call) {
+        String rawRegion = call.getString("region", "mb").trim().toLowerCase(Locale.ROOT);
+        final String region = rawRegion.contains("trung") || "mt".equals(rawRegion)
+            ? "mt"
+            : (rawRegion.contains("nam") || "mn".equals(rawRegion) ? "mn" : "mb");
+        final String regionLabel = "mt".equals(region)
+            ? "Miền Trung (XSMT)"
+            : ("mn".equals(region) ? "Miền Nam (XSMN)" : "Miền Bắc (XSMB)");
+        final String rssUrl = "mt".equals(region)
+            ? "https://xskt.com.vn/rss-feed/mien-trung-xsmt.rss"
+            : ("mn".equals(region)
+                ? "https://xskt.com.vn/rss-feed/mien-nam-xsmn.rss"
+                : "https://xskt.com.vn/rss-feed/mien-bac-xsmb.rss");
+        final String pageUrl = "https://xskt.com.vn/xs" + region;
+
+        BG_IO_EXECUTOR.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(rssUrl);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(7000);
+                conn.setReadTimeout(8000);
+                conn.setInstanceFollowRedirects(true);
+                conn.setRequestProperty("User-Agent", "ViLuongBusinessLottery/1.0");
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    JSObject err = new JSObject();
+                    err.put("ok", false);
+                    err.put("region", region);
+                    err.put("regionLabel", regionLabel);
+                    err.put("sourceUrl", pageUrl);
+                    err.put("error", "Nguồn xổ số trả về HTTP " + code);
+                    call.resolve(err);
+                    return;
+                }
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
+                )) {
+                    String line;
+                    while ((line = br.readLine()) != null && sb.length() < 300_000) {
+                        sb.append(line).append('\n');
+                    }
+                }
+                String xml = sb.toString();
+                Matcher itemM = Pattern.compile("<item>([\\s\\S]*?)</item>", Pattern.CASE_INSENSITIVE).matcher(xml);
+                JSArray items = new JSArray();
+                String firstTitle = "";
+                String firstDesc = "";
+                String firstLink = pageUrl;
+                while (itemM.find() && items.length() < 14) {
+                    String block = itemM.group(1);
+                    String title = cleanXmlText(extractTag(block, "title"));
+                    String link = cleanXmlText(extractTag(block, "link"));
+                    String desc = cleanXmlText(extractTag(block, "description"));
+                    String pub = cleanXmlText(extractTag(block, "pubDate"));
+                    if (link.isEmpty()) link = pageUrl;
+                    if (!title.isEmpty() || !desc.isEmpty()) {
+                        if (items.length() == 0) {
+                            firstTitle = title;
+                            firstDesc = desc;
+                            firstLink = link;
+                        }
+                        JSObject entry = new JSObject();
+                        entry.put("title", title);
+                        entry.put("link", link);
+                        entry.put("description", desc);
+                        entry.put("pubDate", pub);
+                        items.put(entry);
+                    }
+                }
+                JSObject ret = new JSObject();
+                ret.put("ok", items.length() > 0);
+                ret.put("region", region);
+                ret.put("regionLabel", regionLabel);
+                ret.put("title", firstTitle);
+                ret.put("summaryText", firstDesc);
+                ret.put("sourceUrl", firstLink);
+                ret.put("items", items);
+                if (items.length() == 0) {
+                    ret.put("error", "Chưa thấy kết quả xổ số hôm nay từ nguồn công khai.");
+                }
+                call.resolve(ret);
+            } catch (Exception e) {
+                JSObject err = new JSObject();
+                err.put("ok", false);
+                err.put("region", region);
+                err.put("regionLabel", regionLabel);
+                err.put("sourceUrl", pageUrl);
+                err.put("error", "Lỗi kết nối trang xổ số: " + (e.getMessage() != null ? e.getMessage() : "timeout"));
+                call.resolve(err);
+            } finally {
+                if (conn != null) {
+                    try {
+                        conn.disconnect();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        });
+    }
+
+    private String extractTag(String block, String tag) {
+        if (block == null) return "";
+        Matcher m = Pattern.compile("<" + tag + ">([\\s\\S]*?)</" + tag + ">", Pattern.CASE_INSENSITIVE).matcher(block);
+        return m.find() ? m.group(1) : "";
+    }
+
+    private String cleanXmlText(String raw) {
+        if (raw == null) return "";
+        return raw
+            .replaceAll("<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>", "$1")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replaceAll("<[^>]+>", " ")
+            .replaceAll("\\s+", " ")
+            .trim();
+    }
+
+    @PluginMethod
+    public void nativeWebSearch(PluginCall call) {
+        final String query = call.getString("query", "").trim();
+        final int limit = Math.max(1, Math.min(12, call.getInt("limit", 8)));
+        if (query.isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("results", new JSArray());
+            ret.put("error", "Thiếu từ khóa tìm kiếm.");
+            call.resolve(ret);
+            return;
+        }
+
+        BG_IO_EXECUTOR.execute(() -> {
+            JSArray results = new JSArray();
+            Set<String> seen = new HashSet<>();
+            String summary = "";
+            String errorMsg = "";
+
+            // 1. Try Wikipedia VI opensearch + summary for concise overview
+            try {
+                String wikiUrl = "https://vi.wikipedia.org/w/api.php?action=opensearch&search="
+                    + URLEncoder.encode(query, "UTF-8") + "&limit=1&namespace=0&format=json";
+                String wikiJson = httpGetString(wikiUrl, 5000);
+                if (wikiJson != null && !wikiJson.isEmpty()) {
+                    JSONArray arr = new JSONArray(wikiJson);
+                    JSONArray titles = arr.optJSONArray(1);
+                    JSONArray urls = arr.optJSONArray(3);
+                    if (titles != null && urls != null && titles.length() > 0 && urls.length() > 0) {
+                        String wTitle = titles.optString(0, "");
+                        String wLink = urls.optString(0, "");
+                        if (!wTitle.isEmpty() && !wLink.isEmpty() && seen.add(wLink)) {
+                            String sumJson = httpGetString(
+                                "https://vi.wikipedia.org/api/rest_v1/page/summary/" + URLEncoder.encode(wTitle, "UTF-8"),
+                                5000
+                            );
+                            if (sumJson != null && !sumJson.isEmpty()) {
+                                JSONObject sj = new JSONObject(sumJson);
+                                summary = sj.optString("extract", "").trim();
+                                if (summary.length() > 360) summary = summary.substring(0, 360);
+                            }
+                            JSObject wItem = new JSObject();
+                            wItem.put("title", wTitle + " — Wikipedia");
+                            wItem.put("url", wLink);
+                            wItem.put("domain", "vi.wikipedia.org");
+                            wItem.put("snippet", summary);
+                            wItem.put("sourcePlatform", "web");
+                            results.put(wItem);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+
+            // 2. Query DuckDuckGo HTML/Lite directly from device internet
+            String[] ddgEndpoints;
+            try {
+                ddgEndpoints = new String[]{
+                    "https://html.duckduckgo.com/html/?q=" + URLEncoder.encode(query, "UTF-8") + "&kl=vn-vi",
+                    "https://lite.duckduckgo.com/lite/?q=" + URLEncoder.encode(query, "UTF-8")
+                };
+            } catch (Exception e) {
+                ddgEndpoints = new String[0];
+            }
+
+            for (String endpoint : ddgEndpoints) {
+                if (results.length() >= limit) break;
+                try {
+                    String html = httpGetString(endpoint, 7500);
+                    if (html == null || html.isEmpty()) continue;
+                    Matcher m = Pattern.compile(
+                        "<a[^>]+class=\"[^\"]*(?:result__a|result-link)[^\"]*\"[^>]+href=\"([^\"]+)\"[^>]*>([\\s\\S]*?)</a>",
+                        Pattern.CASE_INSENSITIVE
+                    ).matcher(html);
+                    while (m.find() && results.length() < limit) {
+                        String href = m.group(1).replace("&amp;", "&").trim();
+                        if (href.contains("uddg=")) {
+                            try {
+                                Uri u = Uri.parse(href.startsWith("//") ? "https:" + href : href);
+                                String uddg = u.getQueryParameter("uddg");
+                                if (uddg != null && !uddg.isEmpty()) href = uddg;
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        if (href.startsWith("//")) href = "https:" + href;
+                        if (!href.startsWith("http://") && !href.startsWith("https://")) continue;
+                        try {
+                            URL parsed = new URL(href);
+                            String host = parsed.getHost() != null ? parsed.getHost().replaceFirst("^www\\.", "") : "";
+                            if (host.isEmpty() || host.contains("duckduckgo.com") || !seen.add(parsed.toString())) continue;
+                            String title = cleanXmlText(m.group(2));
+                            if (title.isEmpty()) title = host;
+                            if (title.length() > 140) title = title.substring(0, 140);
+                            JSObject item = new JSObject();
+                            item.put("title", title);
+                            item.put("url", parsed.toString());
+                            item.put("domain", host);
+                            String lowerHost = host.toLowerCase(Locale.ROOT);
+                            String plat = lowerHost.contains("shopee.vn") ? "shopee"
+                                : lowerHost.contains("lazada.vn") ? "lazada"
+                                : lowerHost.contains("tiktok.com") ? "tiktok"
+                                : lowerHost.contains("sendo.vn") ? "sendo"
+                                : (lowerHost.contains("youtube.com") || lowerHost.contains("youtu.be")) ? "youtube"
+                                : "web";
+                            item.put("sourcePlatform", plat);
+                            results.put(item);
+                            if (summary.isEmpty()) {
+                                summary = title;
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                } catch (Exception e) {
+                    if (errorMsg.isEmpty() && e.getMessage() != null) {
+                        errorMsg = e.getMessage();
+                    }
+                }
+            }
+
+            JSObject ret = new JSObject();
+            ret.put("ok", results.length() > 0);
+            ret.put("summary", summary);
+            ret.put("results", results);
+            if (results.length() == 0 && !errorMsg.isEmpty()) {
+                ret.put("error", errorMsg);
+            }
+            call.resolve(ret);
+        });
+    }
+
+    private String httpGetString(String rawUrl, int timeoutMs) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(rawUrl);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            );
+            conn.setRequestProperty("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8");
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return "";
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
+            )) {
+                String line;
+                while ((line = br.readLine()) != null && sb.length() < 450_000) {
+                    sb.append(line).append('\n');
+                }
+            }
+            return sb.toString();
+        } finally {
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    @PluginMethod
+    public void printWifiEscPos(PluginCall call) {
+        final String host = call.getString("host", "").trim();
+        final int port = Math.max(1, Math.min(65535, call.getInt("port", 9100)));
+        final String text = call.getString("text", "");
+        if (host.isEmpty() || text.isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("printed", false);
+            ret.put("error", "Thiếu địa chỉ IP máy in Wi-Fi hoặc nội dung in.");
+            call.resolve(ret);
+            return;
+        }
+
+        BT_PRINT_EXECUTOR.execute(() -> {
+            Socket socket = null;
+            try {
+                socket = new Socket();
+                socket.connect(new InetSocketAddress(host, port), 4500);
+                socket.setSoTimeout(4500);
+                OutputStream os = socket.getOutputStream();
+                byte[] initCmd = new byte[]{0x1B, 0x40};
+                byte[] bodyBytes = (text + "\n\n\n").getBytes(StandardCharsets.UTF_8);
+                byte[] cutCmd = new byte[]{0x1D, 0x56, 0x41, 0x10};
+                os.write(initCmd);
+                os.write(bodyBytes);
+                os.write(cutCmd);
+                os.flush();
+
+                JSObject ret = new JSObject();
+                ret.put("printed", true);
+                call.resolve(ret);
+            } catch (Exception e) {
+                JSObject ret = new JSObject();
+                ret.put("printed", false);
+                ret.put("error", "Không kết nối được máy in Wi-Fi " + host + ":" + port + " (" + (e.getMessage() != null ? e.getMessage() : "timeout") + ")");
+                call.resolve(ret);
+            } finally {
+                if (socket != null) {
+                    try {
+                        socket.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void printDocumentWithAndroid(PluginCall call) {
+        final String jobName = call.getString("title", "ViLuong_Document");
+        final String mimeType = call.getString("mimeType", "text/html").toLowerCase(Locale.ROOT);
+        final String base64Data = call.getString("base64Data", "");
+        final String htmlContent = call.getString("htmlContent", "");
+
+        Activity act = getActivity();
+        if (act == null) {
+            JSObject ret = new JSObject();
+            ret.put("started", false);
+            ret.put("error", "Không tìm thấy Activity để mở hộp thoại in Android.");
+            call.resolve(ret);
+            return;
+        }
+
+        act.runOnUiThread(() -> {
+            try {
+                PrintManager printManager = (PrintManager) act.getSystemService(Context.PRINT_SERVICE);
+                if (printManager == null) {
+                    JSObject ret = new JSObject();
+                    ret.put("started", false);
+                    ret.put("error", "Thiết bị không hỗ trợ PrintManager.");
+                    call.resolve(ret);
+                    return;
+                }
+
+                if ("application/pdf".equals(mimeType) && !base64Data.isEmpty()) {
+                    final byte[] pdfBytes = Base64.decode(base64Data, Base64.DEFAULT);
+                    PrintDocumentAdapter adapter = new PrintDocumentAdapter() {
+                        @Override
+                        public void onLayout(
+                            PrintAttributes oldAttributes,
+                            PrintAttributes newAttributes,
+                            CancellationSignal cancellationSignal,
+                            LayoutResultCallback callback,
+                            Bundle extras
+                        ) {
+                            if (cancellationSignal.isCanceled()) {
+                                callback.onLayoutCancelled();
+                                return;
+                            }
+                            PrintDocumentInfo info = new PrintDocumentInfo.Builder(jobName)
+                                .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                                .build();
+                            callback.onLayoutFinished(info, true);
+                        }
+
+                        @Override
+                        public void onWrite(
+                            PageRange[] pages,
+                            ParcelFileDescriptor destination,
+                            CancellationSignal cancellationSignal,
+                            WriteResultCallback callback
+                        ) {
+                            try (FileOutputStream out = new FileOutputStream(destination.getFileDescriptor())) {
+                                out.write(pdfBytes);
+                                out.flush();
+                                callback.onWriteFinished(new PageRange[]{PageRange.ALL_PAGES});
+                            } catch (Exception e) {
+                                callback.onWriteFailed(e.getMessage());
+                            }
+                        }
+                    };
+                    printManager.print(jobName, adapter, new PrintAttributes.Builder().build());
+                    JSObject ret = new JSObject();
+                    ret.put("started", true);
+                    call.resolve(ret);
+                    return;
+                }
+
+                final String finalHtml = !htmlContent.isEmpty()
+                    ? htmlContent
+                    : "<html><body><p>Khong co noi dung in.</p></body></html>";
+                WebView printWebView = new WebView(act);
+                printWebView.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public void onPageFinished(WebView view, String url) {
+                        try {
+                            PrintDocumentAdapter printAdapter = view.createPrintDocumentAdapter(jobName);
+                            printManager.print(jobName, printAdapter, new PrintAttributes.Builder().build());
+                        } catch (Exception ignored) {
+                        }
+                    }
+                });
+                printWebView.loadDataWithBaseURL(null, finalHtml, "text/html", "UTF-8", null);
+
+                JSObject ret = new JSObject();
+                ret.put("started", true);
+                call.resolve(ret);
+            } catch (Exception e) {
+                JSObject ret = new JSObject();
+                ret.put("started", false);
+                ret.put("error", e.getMessage() != null ? e.getMessage() : "Lỗi gửi lệnh in hệ thống.");
+                call.resolve(ret);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void getSafeAreaInsets(PluginCall call) {
+        int statusPx = MainActivity.getLastStatusBarTopPx();
+        int cutoutPx = MainActivity.getLastCutoutTopPx();
+        int maxTopPx = Math.max(statusPx, cutoutPx);
+        float density = MainActivity.getLastDisplayDensity();
+        if (maxTopPx <= 0) {
+            try {
+                int resId = getContext().getResources().getIdentifier("status_bar_height", "dimen", "android");
+                if (resId > 0) {
+                    maxTopPx = getContext().getResources().getDimensionPixelSize(resId);
+                }
+                density = getContext().getResources().getDisplayMetrics().density;
+            } catch (Exception ignored) {
+            }
+        }
+        int cssTop = density > 0f ? Math.round(maxTopPx / density) : 0;
+        JSObject ret = new JSObject();
+        ret.put("statusBarPx", statusPx);
+        ret.put("cutoutTopPx", cutoutPx);
+        ret.put("topInsetCssPx", cssTop);
+        ret.put("density", density);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getNativeDiagnosticsSnapshot(PluginCall call) {
+        Context ctx = getContext();
+        JSObject ret = new JSObject();
+        try {
+            AudioCoordinator coord = AudioCoordinator.getInstance(ctx);
+            MediaPlaybackManager mediaMgr = MediaPlaybackManager.getInstance(ctx);
+            ret.put("ok", true);
+            ret.put("foregroundServiceRunning", AiForegroundService.isServiceRunning());
+            ret.put("micForegroundTypeActive", AiForegroundService.isMicForegroundTypeActive());
+            ret.put("wakeWordMasterEnabled", AiForegroundService.wakeWordMasterEnabled);
+            ret.put("tingSoundEnabled", AiForegroundService.tingSoundEnabled);
+            ret.put("notificationListenerConnected", NotificationReaderService.isListenerConnected());
+            ret.put("notificationAccessEnabled", isNotifListenerEnabledInternal());
+            ret.put("ttsReady", coord.isTtsReady());
+            ret.put("lastTtsError", coord.getLastTtsError());
+            ret.put("audioState", coord.getAudioState().name());
+            ret.put("micMode", coord.getMicMode().name());
+            ret.put("mediaSessionActive", mediaMgr.shouldKeepWebViewAliveInBackground());
+            ret.put("readContactsGranted", ctx.checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED);
+            ret.put("microphoneGranted", ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED);
+            ret.put("overlayGranted", isOverlayGrantedInternal());
+            ret.put("batteryIgnored", isBatteryIgnoredInternal());
+            ret.put("deviceManufacturer", Build.MANUFACTURER);
+            ret.put("deviceModel", Build.MODEL);
+            ret.put("androidVersion", Build.VERSION.RELEASE);
+            ret.put("sdkInt", Build.VERSION.SDK_INT);
+            JSONArray nativeEvents = NativeDiagnostics.getEventsSnapshot(ctx, 120);
+            ret.put("events", JSArray.from(nativeEvents));
+        } catch (Exception e) {
+            ret.put("ok", false);
+            ret.put("error", e.getMessage() != null ? e.getMessage() : "native diagnostics failed");
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void clearNativeDiagnostics(PluginCall call) {
+        NativeDiagnostics.clear(getContext());
+        JSObject ret = new JSObject();
+        ret.put("cleared", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void pickDeviceContact(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissionForAlias("readContactsOnly", call, "readContactsForPickCallback");
+            return;
+        }
+        launchNativeContactPicker(call);
+    }
+
+    @PermissionCallback
+    private void readContactsForPickCallback(PluginCall call) {
+        if (call == null) return;
+        if (getContext().checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            NativeDiagnostics.record(
+                getContext(),
+                "contacts_picker",
+                "ViLuongBridgePlugin.pickDeviceContact",
+                "permission_denied",
+                "WARN",
+                "User denied READ_CONTACTS permission when opening device contact picker.",
+                "PERMISSION_DENIED"
+            );
+            JSObject ret = new JSObject();
+            ret.put("picked", false);
+            ret.put("errorCode", "PERMISSION_DENIED");
+            ret.put("message", "Chưa được cấp quyền đọc Danh bạ (READ_CONTACTS).");
+            call.resolve(ret);
+            return;
+        }
+        launchNativeContactPicker(call);
+    }
+
+    private void launchNativeContactPicker(PluginCall call) {
+        try {
+            Intent pickIntent = new Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI);
+            pickIntent.setType(ContactsContract.CommonDataKinds.Phone.CONTENT_TYPE);
+            startActivityForResult(call, pickIntent, "contactPickedResult");
+        } catch (Exception e) {
+            try {
+                Intent fallbackPick = new Intent(Intent.ACTION_PICK, ContactsContract.Contacts.CONTENT_URI);
+                startActivityForResult(call, fallbackPick, "contactPickedResult");
+            } catch (Exception e2) {
+                NativeDiagnostics.record(
+                    getContext(),
+                    "contacts_picker",
+                    "ViLuongBridgePlugin.launchNativeContactPicker",
+                    "picker_error",
+                    "ERROR",
+                    "Failed to open native contact picker: " + e2.getMessage(),
+                    "OS_ERROR"
+                );
+                JSObject ret = new JSObject();
+                ret.put("picked", false);
+                ret.put("errorCode", "OS_ERROR");
+                ret.put("message", "Không mở được giao diện chọn danh bạ trên thiết bị.");
+                call.resolve(ret);
+            }
+        }
+    }
+
+    @ActivityCallback
+    private void contactPickedResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result == null || result.getResultCode() != Activity.RESULT_OK || result.getData() == null || result.getData().getData() == null) {
+            JSObject ret = new JSObject();
+            ret.put("picked", false);
+            ret.put("errorCode", "CANCELLED");
+            ret.put("message", "Đã đóng trình chọn danh bạ.");
+            call.resolve(ret);
+            return;
+        }
+        Uri contactUri = result.getData().getData();
+        BG_IO_EXECUTOR.execute(() -> {
+            String name = "";
+            String phone = "";
+            Cursor c = null;
+            try {
+                c = getContext().getContentResolver().query(
+                    contactUri,
+                    null,
+                    null,
+                    null,
+                    null
+                );
+                if (c != null && c.moveToFirst()) {
+                    int nameIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME);
+                    if (nameIdx < 0) nameIdx = c.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME);
+                    if (nameIdx >= 0) {
+                        String rawName = c.getString(nameIdx);
+                        if (rawName != null) name = rawName.trim();
+                    }
+                    int phoneIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER);
+                    if (phoneIdx >= 0) {
+                        String rawPhone = c.getString(phoneIdx);
+                        if (rawPhone != null) phone = rawPhone.trim();
+                    }
+                    if (phone.isEmpty()) {
+                        int idIdx = c.getColumnIndex(ContactsContract.Contacts._ID);
+                        String cid = idIdx >= 0 ? c.getString(idIdx) : null;
+                        if (cid != null && !cid.isEmpty()) {
+                            try (Cursor pCur = getContext().getContentResolver().query(
+                                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                                new String[]{ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME, ContactsContract.CommonDataKinds.Phone.NUMBER},
+                                ContactsContract.CommonDataKinds.Phone.CONTACT_ID + " = ?",
+                                new String[]{cid},
+                                null
+                            )) {
+                                if (pCur != null && pCur.moveToFirst()) {
+                                    if (name.isEmpty()) {
+                                        String pn = pCur.getString(0);
+                                        if (pn != null) name = pn.trim();
+                                    }
+                                    String num = pCur.getString(1);
+                                    if (num != null) phone = num.trim();
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (SecurityException se) {
+                NativeDiagnostics.record(
+                    getContext(),
+                    "contacts_picker",
+                    "ViLuongBridgePlugin.contactPickedResult",
+                    "security_exception",
+                    "ERROR",
+                    "SecurityException reading picked contact: " + se.getMessage(),
+                    "PERMISSION_DENIED"
+                );
+                JSObject err = new JSObject();
+                err.put("picked", false);
+                err.put("errorCode", "PERMISSION_DENIED");
+                err.put("message", "Không có quyền đọc chi tiết danh bạ.");
+                call.resolve(err);
+                return;
+            } catch (Exception e) {
+                NativeDiagnostics.record(
+                    getContext(),
+                    "contacts_picker",
+                    "ViLuongBridgePlugin.contactPickedResult",
+                    "query_error",
+                    "ERROR",
+                    "Exception querying picked contact: " + e.getMessage(),
+                    "OS_ERROR"
+                );
+                JSObject err = new JSObject();
+                err.put("picked", false);
+                err.put("errorCode", "OS_ERROR");
+                err.put("message", "Lỗi đọc dữ liệu liên hệ: " + (e.getMessage() != null ? e.getMessage() : "unknown"));
+                call.resolve(err);
+                return;
+            } finally {
+                if (c != null) {
+                    try {
+                        c.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+
+            if (phone.isEmpty()) {
+                JSObject noPhone = new JSObject();
+                noPhone.put("picked", false);
+                noPhone.put("name", name);
+                noPhone.put("errorCode", "NO_PHONE_NUMBER");
+                noPhone.put("message", name.isEmpty()
+                    ? "Liên hệ được chọn không có số điện thoại."
+                    : "Liên hệ \"" + name + "\" chưa có số điện thoại.");
+                call.resolve(noPhone);
+                return;
+            }
+
+            JSObject ok = new JSObject();
+            ok.put("picked", true);
+            ok.put("name", name);
+            ok.put("phone", phone);
+            call.resolve(ok);
+        });
+    }
+
+    @PluginMethod
+    public void getDeviceContacts(PluginCall call) {
+        if (getContext().checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissionForAlias("readContactsOnly", call, "readContactsForListCallback");
+            return;
+        }
+        loadAllDeviceContactsAsync(call);
+    }
+
+    @PermissionCallback
+    private void readContactsForListCallback(PluginCall call) {
+        if (call == null) return;
+        if (getContext().checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("contacts", new JSArray());
+            ret.put("errorCode", "PERMISSION_DENIED");
+            ret.put("message", "Chưa được cấp quyền đọc Danh bạ (READ_CONTACTS).");
+            call.resolve(ret);
+            return;
+        }
+        loadAllDeviceContactsAsync(call);
+    }
+
+    private void loadAllDeviceContactsAsync(PluginCall call) {
+        BG_IO_EXECUTOR.execute(() -> {
+            JSArray list = new JSArray();
+            Set<String> seenPhones = new HashSet<>();
+            Cursor cursor = null;
+            try {
+                cursor = getContext().getContentResolver().query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    new String[]{
+                        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                        ContactsContract.CommonDataKinds.Phone.NUMBER
+                    },
+                    null,
+                    null,
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " ASC"
+                );
+                if (cursor != null) {
+                    while (cursor.moveToNext() && list.length() < 800) {
+                        String rawName = cursor.getString(0);
+                        String rawPhone = cursor.getString(1);
+                        if (rawPhone == null || rawPhone.trim().isEmpty()) continue;
+                        String digits = rawPhone.replaceAll("\\D", "");
+                        if (digits.length() < 7) continue;
+                        if (!seenPhones.add(digits)) continue;
+                        JSObject item = new JSObject();
+                        item.put("name", rawName != null && !rawName.trim().isEmpty() ? rawName.trim() : rawPhone.trim());
+                        item.put("phone", rawPhone.trim());
+                        list.put(item);
+                    }
+                }
+                JSObject ret = new JSObject();
+                ret.put("ok", true);
+                ret.put("contacts", list);
+                if (list.length() == 0) {
+                    ret.put("errorCode", "EMPTY_CONTACTS");
+                    ret.put("message", "Danh bạ trên máy hiện chưa có số điện thoại hợp lệ.");
+                }
+                call.resolve(ret);
+            } catch (Exception e) {
+                NativeDiagnostics.record(
+                    getContext(),
+                    "contacts_picker",
+                    "ViLuongBridgePlugin.loadAllDeviceContactsAsync",
+                    "list_error",
+                    "ERROR",
+                    "Failed loading device contacts: " + e.getMessage(),
+                    "OS_ERROR"
+                );
+                JSObject err = new JSObject();
+                err.put("ok", false);
+                err.put("contacts", new JSArray());
+                err.put("errorCode", "OS_ERROR");
+                err.put("message", "Lỗi đọc danh bạ từ Android: " + (e.getMessage() != null ? e.getMessage() : "unknown"));
+                call.resolve(err);
+            } finally {
+                if (cursor != null) {
+                    try {
+                        cursor.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        });
     }
 }

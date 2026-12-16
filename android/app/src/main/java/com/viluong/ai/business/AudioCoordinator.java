@@ -356,16 +356,16 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             return 0L;
         }
         long elapsed = nowMs - lastWakeNoMatchAtMs;
-        if (elapsed > 20000L) {
+        if (elapsed > 30000L) {
             return 0L;
         }
         long cooldownMs;
-        if (consecutiveWakeNoMatchCount >= 5) {
-            cooldownMs = 2800L;
+        if (consecutiveWakeNoMatchCount >= 4) {
+            cooldownMs = 11000L;
         } else if (consecutiveWakeNoMatchCount >= 2) {
-            cooldownMs = 1400L;
+            cooldownMs = 5500L;
         } else {
-            cooldownMs = 600L;
+            cooldownMs = 2400L;
         }
         return Math.max(0L, cooldownMs - elapsed);
     }
@@ -559,6 +559,15 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                 ttsInitRetryCount = 0;
                 triedTtsEngines.clear();
                 lastTtsError = "";
+                NativeDiagnostics.record(
+                    appContext,
+                    "native_tts",
+                    "AudioCoordinator.onInit",
+                    "tts_ready",
+                    "INFO",
+                    "Native TTS initialized successfully (engine=" + currentTtsEnginePackage + ")",
+                    ""
+                );
                 registerTtsListenerOnceOnMain(sharedTts);
                 configureTtsEngineOnMain(sharedTts, TtsChannel.ASSISTANT);
                 scheduleDrainSpeechQueue();
@@ -571,6 +580,15 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                 }
                 ttsReady = false;
                 lastTtsError = "Thiết bị chưa bật hoặc thiếu gói giọng nói Text-to-Speech (mã " + status + ").";
+                NativeDiagnostics.record(
+                    appContext,
+                    "native_tts",
+                    "AudioCoordinator.onInit",
+                    "tts_init_failed",
+                    "ERROR",
+                    lastTtsError,
+                    "TTS_INIT_" + status
+                );
                 flushCallbacksWithFailure(assistantQueue, TtsChannel.ASSISTANT, lastTtsError);
                 flushCallbacksWithFailure(notificationQueue, TtsChannel.NOTIFICATION, lastTtsError);
                 flushCallbacksWithFailure(callAlertQueue, TtsChannel.CALL_ALERT, lastTtsError);
@@ -1199,7 +1217,13 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             next = assistantQueue.poll();
             if (next == null) {
                 // Wait if wake recognizer window (brief ~5s window) is actively listening or notification TTS is paused by user
-                if (ttsPausedByUser || micMode == MicMode.WAKE_LISTENING) {
+                if (ttsPausedByUser) {
+                    return;
+                }
+                if (micMode == MicMode.WAKE_LISTENING) {
+                    if (!notificationQueue.isEmpty()) {
+                        mainHandler.postDelayed(this::scheduleDrainSpeechQueue, 650L);
+                    }
                     return;
                 }
                 next = notificationQueue.poll();
@@ -1236,6 +1260,7 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         if (sharedTts == null || !ttsReady) {
             requeueFront(next);
             ensureTtsInitializedOnMain();
+            mainHandler.postDelayed(this::scheduleDrainSpeechQueue, 650L);
             return;
         }
 
@@ -1727,9 +1752,40 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         });
     }
 
+    private void muteRecognizerChimeBrieflyIfDisabled() {
+        if (AiForegroundService.tingSoundEnabled) return;
+        try {
+            AudioManager am = (AudioManager) appContext.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            final boolean wasSysMuted = am.isStreamMute(AudioManager.STREAM_SYSTEM);
+            final boolean wasNotifMuted = am.isStreamMute(AudioManager.STREAM_NOTIFICATION);
+            try {
+                if (!wasSysMuted) am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0);
+            } catch (SecurityException ignored) {
+            }
+            try {
+                if (!wasNotifMuted) am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0);
+            } catch (SecurityException ignored) {
+            }
+            mainHandler.postDelayed(() -> {
+                try {
+                    if (!wasSysMuted) am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0);
+                } catch (Exception ignored) {
+                }
+                try {
+                    if (!wasNotifMuted) am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0);
+                } catch (Exception ignored) {
+                }
+            }, 420L);
+        } catch (Exception ignored) {
+        }
+    }
+
     public void startWakeRecognitionWindow(long timeoutMs, WakeWordCallback callback) {
         mainHandler.post(() -> {
             if (shouldSuppressWakeAudio()
+                || micMode != MicMode.IDLE
+                || commandMicBusy
                 || !AiForegroundService.isWakeWordListeningActive()
                 || appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
                 || !SpeechRecognizer.isRecognitionAvailable(appContext)) {
@@ -1749,6 +1805,15 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                     consecutiveWakeNoMatchCount = Math.min(8, consecutiveWakeNoMatchCount + 1);
                     destroyActiveRecognizerOnMain();
                     micMode = MicMode.IDLE;
+                    NativeDiagnostics.record(
+                        appContext,
+                        "microphone_wake",
+                        "AudioCoordinator.wakeTimeout",
+                        "wake_window_timeout",
+                        "INFO",
+                        "Wake window timed out without phrase; cooldown count=" + consecutiveWakeNoMatchCount,
+                        "WAKE_TIMEOUT"
+                    );
                     if (callback != null) callback.onFinishedWithoutWake();
                     scheduleDrainSpeechQueue();
                 }
@@ -1757,6 +1822,7 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             destroyActiveRecognizerOnMain();
 
             try {
+                muteRecognizerChimeBrieflyIfDisabled();
                 activeRecognizer = createPlatformSpeechRecognizerOnMain();
                 activeRecognizer.setRecognitionListener(new RecognitionListener() {
                     private void checkCandidate(String text, boolean isFinal) {

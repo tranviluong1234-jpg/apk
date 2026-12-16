@@ -29,17 +29,35 @@ export interface TransferMismatchWarning {
 export function computeOrderRemaining(
   totalPrice: number,
   shippingFee: number,
-  depositAmount: number
+  depositAmount: number,
+  shippingPayer: 'customer' | 'owner' = 'customer'
 ): number {
   const safeTotal = Number.isFinite(totalPrice) ? Math.max(0, totalPrice) : 0;
   const safeShip = Number.isFinite(shippingFee) ? Math.max(0, shippingFee) : 0;
   const safeDep = Number.isFinite(depositAmount) ? Math.max(0, depositAmount) : 0;
+  const customerShip = shippingPayer === 'owner' ? 0 : safeShip;
+  return Math.max(0, safeTotal + customerShip - safeDep);
+}
+
+export function computeOwnerNetAfterShipping(
+  totalPrice: number,
+  shippingFee: number,
+  depositAmount: number,
+  shippingPayer: 'customer' | 'owner' = 'customer'
+): number {
+  const safeTotal = Number.isFinite(totalPrice) ? Math.max(0, totalPrice) : 0;
+  const safeShip = Number.isFinite(shippingFee) ? Math.max(0, shippingFee) : 0;
+  const safeDep = Number.isFinite(depositAmount) ? Math.max(0, depositAmount) : 0;
+  if (shippingPayer === 'owner') {
+    return Math.max(0, safeTotal - safeDep - safeShip);
+  }
   return Math.max(0, safeTotal + safeShip - safeDep);
 }
 
 export function validateOrderAmountRules(params: {
   totalPrice: number;
   shippingFee: number;
+  shippingPayer?: 'customer' | 'owner';
   depositAmount: number;
   manualRemainingAmount: number;
   isRemainingManuallyEdited: boolean;
@@ -47,14 +65,17 @@ export function validateOrderAmountRules(params: {
   paymentRemaining?: PaymentDetail;
 }): Partial<Record<'depositAmount' | 'paymentSplit', OrderFieldIssue>> {
   const issues: Partial<Record<'depositAmount' | 'paymentSplit', OrderFieldIssue>> = {};
-  const expectedTotal = Math.max(0, params.totalPrice) + Math.max(0, params.shippingFee);
+  const shipPayer = params.shippingPayer || 'customer';
+  const customerShip = shipPayer === 'owner' ? 0 : Math.max(0, params.shippingFee);
+  const expectedTotal = Math.max(0, params.totalPrice) + customerShip;
   const effectiveDep = params.paymentDeposit
     ? Math.max(0, params.paymentDeposit.amount)
     : Math.max(0, params.depositAmount);
   const autoRemaining = computeOrderRemaining(
     params.totalPrice,
     params.shippingFee,
-    effectiveDep
+    effectiveDep,
+    shipPayer
   );
   const effectiveRem = params.paymentRemaining
     ? Math.max(0, params.paymentRemaining.amount)
@@ -98,7 +119,27 @@ export function compareTransferAmountMismatch(params: {
   notifAmount: number;
   field: 'deposit' | 'remaining';
   acknowledgedPairs: Set<string>;
+  isTransferMethod?: boolean;
+  paymentVerified?: boolean;
+  notifTimestampMs?: number;
+  sessionStartedAtMs?: number;
+  allowPrefillLinked?: boolean;
 }): TransferMismatchWarning | null {
+  if (params.isTransferMethod === false) {
+    return null;
+  }
+  if (params.paymentVerified === false) {
+    return null;
+  }
+  if (
+    !params.allowPrefillLinked &&
+    typeof params.sessionStartedAtMs === 'number' &&
+    typeof params.notifTimestampMs === 'number' &&
+    params.notifTimestampMs < params.sessionStartedAtMs
+  ) {
+    return null;
+  }
+
   const entered = Math.round(params.enteredAmount);
   const notif = Math.round(params.notifAmount);
   if (!Number.isFinite(entered) || !Number.isFinite(notif) || entered <= 0 || notif <= 0) {
@@ -116,6 +157,7 @@ export function compareTransferAmountMismatch(params: {
     field: params.field,
     enteredAmount: entered,
     notifAmount: notif,
-    message: `Số tiền chưa khớp: Anh nhập ${formatVND(entered)} - Thông báo đọc được ${formatVND(notif)}`,
+    message: `Số tiền chưa khớp: Anh nhập ${formatVND(entered)} - Thông báo ngân hàng đọc được ${formatVND(notif)}`,
   };
 }
+
