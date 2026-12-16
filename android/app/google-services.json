@@ -1,0 +1,55 @@
+{
+  "project_info": {
+    "project_number": "540206566071",
+    "project_id": "viluongbusiness-40c7f",
+    "storage_bucket": "viluongbusiness-40c7f.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:540206566071:android:98cde5b8c7e83f640bdb32",
+        "android_client_info": {
+          "package_name": "com.viluong.ai.business"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "540206566071-14re8fppmhqb6klqrnc5278tqqj711da.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.viluong.ai.business",
+            "certificate_hash": "f0df9bec29a82bf19b645eabf56fb4d1a67bf5d9"
+          }
+        },
+        {
+          "client_id": "540206566071-2562s8n4ge1lk8t5id0k4ov56rq2do81.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.viluong.ai.business",
+            "certificate_hash": "244cfd73badccd3ab84ef2c855a5b29b7752a18d"
+          }
+        },
+        {
+          "client_id": "540206566071-4b8afuee0ncj7mf30rrg5uge6aqcd94a.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBJhaOia3YqWI_yyEf9h8o0Nb80TmrLfq0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "540206566071-4b8afuee0ncj7mf30rrg5uge6aqcd94a.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
