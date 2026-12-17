@@ -31,7 +31,6 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.PowerManager;
 import android.provider.Settings;
 import android.speech.SpeechRecognizer;
 import android.text.TextUtils;
@@ -76,7 +75,7 @@ public class FloatingBubbleService extends Service {
     private static final long SPEAKING_WATCHDOG_MS = 32000L;
     private static final long ERROR_DISPLAY_MS = 2500L;
     private static final long POST_SPEECH_LINGER_MS = 1400L;
-    private static final long WAKE_RESUME_COOLDOWN_MS = 5000L;
+    private static final long WAKE_RESUME_COOLDOWN_MS = 10000L;
 
     public static final String ACTION_START_WAKE_SESSION = "com.viluong.ai.business.BUBBLE_START_WAKE";
     public static final String ACTION_UPDATE_STATE = "com.viluong.ai.business.BUBBLE_UPDATE_STATE";
@@ -402,7 +401,6 @@ public class FloatingBubbleService extends Service {
             return;
         }
 
-        // Nếu kích hoạt tự động qua wake_word khi đang phát nhạc thì nhường nhạc, tránh dừng nhạc liên tục
         if ("wake_word".equals(triggerSource) && remainder.isEmpty() && isMusicOrMediaPlayingNow()) {
             currentSessionId = 0L;
             currentState = BubbleState.IDLE;
@@ -484,6 +482,31 @@ public class FloatingBubbleService extends Service {
             return;
         }
 
+        if ("wake_word".equals(triggerSource)) {
+            applyVisualStateOnMain(BubbleState.SPEAKING, "Có tôi đây, bạn cần tôi giúp gì?");
+            AudioCoordinator.getInstance(this).enqueueAssistantSpeech(
+                "Có tôi đây, bạn cần tôi giúp gì?",
+                true,
+                () -> mainHandler.post(() -> {
+                    if (currentSessionId == sessionId) {
+                        startListeningForCommandOnMain(sessionId);
+                    }
+                })
+            );
+            // Dự phòng nếu TTS bị kẹt thì vẫn mở nghe sau 1.4s
+            mainHandler.postDelayed(() -> {
+                if (currentSessionId == sessionId && currentState == BubbleState.SPEAKING && !nativeOwnedSpeechForSession) {
+                    startListeningForCommandOnMain(sessionId);
+                }
+            }, 1400L);
+            return;
+        }
+
+        startListeningForCommandOnMain(sessionId);
+    }
+
+    private void startListeningForCommandOnMain(long sessionId) {
+        if (currentSessionId != sessionId) return;
         applyVisualStateOnMain(BubbleState.LISTENING, "Đang nghe anh nói...");
         long silenceTimeoutMs = clampSilenceTimeout(AiForegroundService.bubbleSilenceTimeoutMs);
         armSilenceTimeoutOnMain(sessionId, silenceTimeoutMs);
@@ -538,8 +561,7 @@ public class FloatingBubbleService extends Service {
                     return;
                 }
                 if (AiForegroundService.isEndConversationCommand(raw) || AiForegroundService.isEndConversationCommand(command)) {
-                    applyVisualStateOnMain(BubbleState.IDLE, "Đã đóng trợ lý");
-                    scheduleAutoDismissOnMain(sessionId, 550L);
+                    speakNativeBubbleReplyOnMain(sessionId, "Dạ, em đóng trợ lý đây ạ.");
                     return;
                 }
                 dispatchTranscriptOnMain(sessionId, command);
@@ -591,7 +613,7 @@ public class FloatingBubbleService extends Service {
         bridgeAckTimeoutRunnable = () -> {
             if (currentSessionId != sessionId || sessionAcknowledgedByJs) return;
 
-            String offlineReply = tryInstantLocalTimeDateAnswer(command);
+            String offlineReply = tryInstantLocalReply(command);
             if (offlineReply != null) {
                 speakNativeBubbleReplyOnMain(sessionId, offlineReply);
                 return;
@@ -616,7 +638,7 @@ public class FloatingBubbleService extends Service {
 
     private void handleUnreachableWebViewFallbackOnMain(long sessionId, String command) {
         if (currentSessionId != sessionId) return;
-        String msg = "Ứng dụng đang bị hệ thống tạm dừng nền. Anh chạm vào thông báo để mở trợ lý xử lý lệnh này.";
+        String msg = "Em đã nghe câu \"" + truncateCaption(command) + "\" nhưng giao diện đang nghỉ. Anh chạm mở app để xử lý chi tiết nhé.";
         postWakeTapNotification(this, command, "Chạm để trả lời: " + truncateCaption(command));
         speakNativeBubbleReplyOnMain(sessionId, msg);
     }
@@ -661,7 +683,7 @@ public class FloatingBubbleService extends Service {
         }
     }
 
-    private String tryInstantLocalTimeDateAnswer(String transcript) {
+    private String tryInstantLocalReply(String transcript) {
         if (transcript == null) return null;
         String norm = Normalizer.normalize(transcript, Normalizer.Form.NFD)
             .replaceAll("[\\p{InCombiningDiacriticalMarks}]", "")
@@ -676,6 +698,9 @@ public class FloatingBubbleService extends Service {
         if (norm.contains("hom nay ngay may") || norm.contains("hom nay thu may") || norm.equals("ngay hom nay")) {
             SimpleDateFormat sdf = new SimpleDateFormat("EEEE, 'ngày' dd 'tháng' MM 'năm' yyyy", new Locale("vi", "VN"));
             return "Hôm nay là " + sdf.format(new Date()) + " anh nhé.";
+        }
+        if (norm.equals("alo") || norm.equals("nghe khong") || norm.equals("co do khong") || norm.equals("test")) {
+            return "Dạ em vẫn nghe rõ anh nói đây ạ.";
         }
         return null;
     }
