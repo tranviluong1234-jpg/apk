@@ -2440,7 +2440,9 @@ public class ViLuongBridgePlugin extends Plugin {
             public void onResult(String text) {
                 if (isStaleSession()) return;
                 isSpeechActive = false;
-                AiForegroundService.syncWakePauseFromSavedState();
+                if (!FloatingBubbleService.isSessionActive()) {
+                    AiForegroundService.syncWakePauseFromSavedState();
+                }
                 String safeText = text != null ? text : "";
                 JSObject data = new JSObject();
                 data.put("sessionId", bridgeSid);
@@ -2456,7 +2458,9 @@ public class ViLuongBridgePlugin extends Plugin {
             public void onError(int errorCode) {
                 if (isStaleSession()) return;
                 isSpeechActive = false;
-                AiForegroundService.syncWakePauseFromSavedState();
+                if (!FloatingBubbleService.isSessionActive()) {
+                    AiForegroundService.syncWakePauseFromSavedState();
+                }
                 JSObject err = new JSObject();
                 err.put("sessionId", bridgeSid);
                 err.put("code", errorCode);
@@ -2485,7 +2489,9 @@ public class ViLuongBridgePlugin extends Plugin {
         boolean wasActive = isSpeechActive;
         isSpeechActive = false;
         AudioCoordinator.getInstance(getContext()).stopCommandRecognition();
-        AiForegroundService.syncWakePauseFromSavedState();
+        if (!FloatingBubbleService.isSessionActive()) {
+            AiForegroundService.syncWakePauseFromSavedState();
+        }
         if (wasActive) {
             emitSpeechStateEvent("stopped", sid, 0, "", "Đã dừng phiên nghe");
         }
@@ -3592,5 +3598,5 @@ public class ViLuongBridgePlugin extends Plugin {
         }
         call.resolve(ret);
     }
-            }
-                    
+                    }
+                        
