@@ -1767,18 +1767,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         });
     }
 
-    public void stopWakeRecognitionWindow() {
-        mainHandler.post(() -> {
-            wakeSessionCounter.incrementAndGet();
-            cancelWakeTimeoutOnMain();
-            if (micMode == MicMode.WAKE_LISTENING) {
-                destroyActiveRecognizerOnMain();
-                micMode = MicMode.IDLE;
-                scheduleDrainSpeechQueue();
-            }
-        });
-    }
-
     public void startSystemRecognitionBridge(Intent recognizerIntent, RecognitionListener delegateListener) {
         mainHandler.post(() -> {
             if (appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -1975,6 +1963,23 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         }
     }
 
+    public void setCallState(boolean inCall) {
+        mainHandler.post(() -> {
+            if (inCall) {
+                if (commandMicBusy || micMode == MicMode.COMMAND_LISTENING) {
+                    stopCommandRecognition();
+                }
+                if (nativeTtsSpeaking || !assistantQueue.isEmpty() || !notificationQueue.isEmpty()) {
+                    stopAllTts();
+                }
+                AiForegroundService.setWakeListenerPaused(true);
+            } else {
+                AiForegroundService.syncWakePauseFromSavedState();
+                scheduleDrainSpeechQueue();
+            }
+        });
+    }
+
     public void shutdown() {
         mainHandler.post(() -> {
             clearTtsInitWatchdogOnMain();
@@ -2011,5 +2016,5 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             releaseSpeechWakeLock();
         });
     }
-            }
-                    
+                }
+                        
