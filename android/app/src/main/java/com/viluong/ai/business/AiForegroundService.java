@@ -70,7 +70,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
     public static volatile boolean wakeWordMasterEnabled = true;
     public static volatile boolean micManuallyPaused = false;
     public static volatile boolean tingSoundEnabled = true;
-    public static volatile boolean pocketDetectionEnabled = false;
+    public static volatile boolean pocketDetectionEnabled = true;
     public static volatile boolean inPocketPaused = false;
     public static volatile int sensitivityBoostPercent = 0;
     public static volatile int minNoiseDb = 40;
@@ -108,6 +108,11 @@ public class AiForegroundService extends Service implements SensorEventListener 
             && !micManuallyPaused
             && !wakeListenerPaused
             && !inPocketPaused;
+    }
+
+    public static boolean isMediaPlayingActive() {
+        return (mediaActive && mediaPlaying)
+            || (activeService != null && MediaPlaybackManager.getInstance(activeService).isActivelyPlaying());
     }
 
     public static boolean shouldRunForegroundServiceOnBoot(Context context) {
@@ -159,7 +164,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
             wakeWordMasterEnabled = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, lockScreenAssistantEnabled);
             micManuallyPaused = prefs.getBoolean(KEY_MIC_PAUSED, false);
             tingSoundEnabled = prefs.getBoolean(KEY_TING_SOUND_ENABLED, true);
-            pocketDetectionEnabled = prefs.getBoolean(KEY_POCKET_DETECTION_ENABLED, false);
+            pocketDetectionEnabled = prefs.getBoolean(KEY_POCKET_DETECTION_ENABLED, true);
             sensitivityBoostPercent = prefs.getInt(KEY_SENSITIVITY_BOOST, 0);
             minNoiseDb = prefs.getInt(KEY_MIN_NOISE_DB, 40);
             bubbleSilenceTimeoutMs = FloatingBubbleService.clampSilenceTimeout(
@@ -324,7 +329,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
                 if (micManuallyPaused || !assistantMasterEnabled || !wakeWordMasterEnabled) {
                     coord.stopCommandRecognition();
                 }
-            } else {
+            } else if (!isMediaPlayingActive()) {
                 svc.startLowPowerNoiseGateLoop();
             }
             if (svc.mainHandler != null) {
@@ -378,7 +383,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
                 svc.mainHandler.post(() -> {
                     svc.ensureForegroundStartedSafely(false, null);
                     svc.syncProximitySensorRegistrationOnMain();
-                    if (isWakeWordListeningActive()) {
+                    if (isWakeWordListeningActive() && !isMediaPlayingActive()) {
                         svc.startLowPowerNoiseGateLoop();
                     }
                     svc.refreshPersistentNotificationOnMain();
@@ -497,28 +502,21 @@ public class AiForegroundService extends Service implements SensorEventListener 
             .replaceAll("\\s+", " ")
             .trim();
         if (customNoAccent.length() >= 2
-            && (noAccent.equals(customNoAccent) || noAccent.startsWith(customNoAccent + " "))) {
+            && (noAccent.equals(customNoAccent)
+                || noAccent.startsWith(customNoAccent + " ")
+                || noAccent.contains(" " + customNoAccent))) {
             return true;
         }
 
-        return norm.equals("ok trợ lý")
-            || norm.startsWith("ok trợ lý ")
-            || noAccent.equals("ok tro ly")
-            || noAccent.startsWith("ok tro ly ")
-            || noAccent.equals("okay tro ly")
-            || noAccent.startsWith("okay tro ly ")
-            || noAccent.equals("okie tro ly")
-            || noAccent.startsWith("okie tro ly ")
-            || norm.equals("hey vĩ lương")
-            || norm.startsWith("hey vĩ lương ")
-            || norm.equals("hây vĩ lương")
-            || norm.startsWith("hây vĩ lương ")
-            || noAccent.equals("hey vi luong")
-            || noAccent.startsWith("hey vi luong ")
-            || noAccent.equals("hay vi luong")
-            || noAccent.startsWith("hay vi luong ")
-            || noAccent.equals("ay vi luong")
-            || noAccent.startsWith("ay vi luong ");
+        return noAccent.contains("ok tro ly")
+            || noAccent.contains("okay tro ly")
+            || noAccent.contains("okie tro ly")
+            || noAccent.contains("o ke tro ly")
+            || noAccent.contains("ok cho ly")
+            || noAccent.contains("ok to ly")
+            || noAccent.contains("hey vi luong")
+            || noAccent.contains("hay vi luong")
+            || noAccent.contains("ay vi luong");
     }
 
     public static String extractAfterWakeWord(String transcript) {
@@ -667,7 +665,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
             boolean shouldRestore = micWasEnabledBeforePocket && assistantMasterEnabled && wakeWordMasterEnabled && !micManuallyPaused;
             micWasEnabledBeforePocket = false;
             syncWakePauseFromSavedState();
-            if (shouldRestore) {
+            if (shouldRestore && !isMediaPlayingActive()) {
                 startLowPowerNoiseGateLoop();
             }
             ViLuongBridgePlugin.emitPocketStateChanged(true, false);
@@ -977,7 +975,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
 
             NotificationReaderService.ensureRebindIfPermitted(this);
             scheduleNotificationListenerKeepAlive();
-            if (isWakeWordListeningActive()) {
+            if (isWakeWordListeningActive() && !isMediaPlayingActive()) {
                 startLowPowerNoiseGateLoop();
             }
             refreshPersistentNotificationOnMain();
@@ -1016,7 +1014,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
     }
 
     private void startLowPowerNoiseGateLoop() {
-        if (monitoringAudio || !isWakeWordListeningActive()) return;
+        if (monitoringAudio || !isWakeWordListeningActive() || isMediaPlayingActive()) return;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             return;
         }
@@ -1038,6 +1036,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
             while (monitoringAudio) {
                 boolean locked = isDeviceLocked();
                 boolean shouldYieldMic = !isWakeWordListeningActive()
+                    || isMediaPlayingActive()
                     || (locked && !lockScreenAssistantEnabled)
                     || wakeCheckInProgress
                     || FloatingBubbleService.isSessionActive()
@@ -1073,6 +1072,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
                     while (monitoringAudio) {
                         boolean currentLocked = isDeviceLocked();
                         if (!isWakeWordListeningActive()
+                            || isMediaPlayingActive()
                             || (currentLocked && !lockScreenAssistantEnabled)
                             || wakeCheckInProgress
                             || FloatingBubbleService.isSessionActive()
@@ -1087,11 +1087,11 @@ public class AiForegroundService extends Service implements SensorEventListener 
                             }
                             double rms = Math.sqrt(sumSq / read);
                             double db = rms > 1 ? 20.0 * Math.log10(rms) : 0;
-                            double effectiveThreshold = Math.max(36.0, minNoiseDb - (sensitivityBoostPercent * 0.25));
-                            double speechGateDb = Math.min(82.0, Math.max(effectiveThreshold, ambientNoiseFloorDb + 13.0));
+                            double effectiveThreshold = Math.max(44.0, minNoiseDb - (sensitivityBoostPercent * 0.25));
+                            double speechGateDb = Math.min(84.0, Math.max(effectiveThreshold, ambientNoiseFloorDb + 15.0));
                             if (db >= speechGateDb) {
                                 hotFrames++;
-                                if (hotFrames >= 8) {
+                                if (hotFrames >= 14) {
                                     ViLuongBridgePlugin.emitAmbientDbLevel(db, currentLocked);
                                     triggeredVoiceGate = true;
                                     break;
@@ -1129,7 +1129,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
                     coordinator.setWakeAudioRecordActive(false);
                 }
 
-                if (triggeredVoiceGate && monitoringAudio && isWakeWordListeningActive()) {
+                if (triggeredVoiceGate && monitoringAudio && isWakeWordListeningActive() && !isMediaPlayingActive()) {
                     runWakeWordRecognitionWindow();
                     while (monitoringAudio && wakeCheckInProgress) {
                         try {
@@ -1151,6 +1151,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
         boolean locked = isDeviceLocked();
         if (wakeCheckInProgress
             || !isWakeWordListeningActive()
+            || isMediaPlayingActive()
             || (locked && !lockScreenAssistantEnabled)
             || FloatingBubbleService.isSessionActive()
             || coordinator.shouldSuppressWakeAudio()) {
@@ -1316,4 +1317,4 @@ public class AiForegroundService extends Service implements SensorEventListener 
     public IBinder onBind(Intent intent) {
         return null;
     }
-                                                           }
+    }
