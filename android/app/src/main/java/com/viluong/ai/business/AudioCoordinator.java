@@ -1767,6 +1767,18 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         });
     }
 
+    public void stopWakeRecognitionWindow() {
+        mainHandler.post(() -> {
+            wakeSessionCounter.incrementAndGet();
+            cancelWakeTimeoutOnMain();
+            if (micMode == MicMode.WAKE_LISTENING) {
+                destroyActiveRecognizerOnMain();
+                micMode = MicMode.IDLE;
+                scheduleDrainSpeechQueue();
+            }
+        });
+    }
+
     public void startSystemRecognitionBridge(Intent recognizerIntent, RecognitionListener delegateListener) {
         mainHandler.post(() -> {
             if (appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -1980,6 +1992,20 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         });
     }
 
+    public void setPocketState(boolean inPocket) {
+        mainHandler.post(() -> {
+            if (inPocket) {
+                if (micMode == MicMode.WAKE_LISTENING) {
+                    cancelWakeTimeoutOnMain();
+                    destroyActiveRecognizerOnMain();
+                    micMode = MicMode.IDLE;
+                }
+            } else {
+                scheduleDrainSpeechQueue();
+            }
+        });
+    }
+
     public void shutdown() {
         mainHandler.post(() -> {
             clearTtsInitWatchdogOnMain();
@@ -2016,5 +2042,5 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             releaseSpeechWakeLock();
         });
     }
-                }
-                        
+            }
+                            
