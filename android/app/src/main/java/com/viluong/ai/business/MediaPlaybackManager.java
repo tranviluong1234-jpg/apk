@@ -190,7 +190,7 @@ public final class MediaPlaybackManager {
 
     public void dispatchActionToJs(String action, long seekMs) {
         if (action == null || action.isEmpty()) return;
-        ViLuongBridgePlugin.emitNativeMediaAction(action, currentChannelKind, seekMs);
+        ViLuongBridgePlugin.emitMediaSessionAction(action, currentChannelKind, seekMs);
     }
 
     public void handleNotificationAction(String action) {
