@@ -148,6 +148,16 @@ public class ViLuongBridgePlugin extends Plugin {
     private final AtomicLong speechSessionSeq = new AtomicLong(0L);
     private volatile boolean isSpeechActive = false;
 
+    private static boolean hasCallOption(PluginCall call, String key) {
+        if (call == null || key == null) return false;
+        try {
+            JSObject data = call.getData();
+            return data != null && data.has(key);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static void setAppInForeground(boolean foreground) {
         appInForeground = foreground;
     }
@@ -436,6 +446,10 @@ public class ViLuongBridgePlugin extends Plugin {
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    public static void emitNativeMediaAction(String action, String channelKind, long positionMs) {
+        emitMediaSessionAction(action, channelKind, positionMs);
     }
 
     @PluginMethod
@@ -782,22 +796,22 @@ public class ViLuongBridgePlugin extends Plugin {
     @PluginMethod
     public void setLockScreenAssistantConfig(PluginCall call) {
         AiForegroundService.loadConfig(getContext());
-        boolean assistantEnabled = call.hasOption("assistantEnabled")
+        boolean assistantEnabled = hasCallOption(call, "assistantEnabled")
             ? Boolean.TRUE.equals(call.getBoolean("assistantEnabled", true))
             : AiForegroundService.assistantMasterEnabled;
-        boolean lockEnabled = call.hasOption("lockScreenEnabled")
+        boolean lockEnabled = hasCallOption(call, "lockScreenEnabled")
             ? Boolean.TRUE.equals(call.getBoolean("lockScreenEnabled", true))
             : call.getBoolean("enabled", AiForegroundService.lockScreenAssistantEnabled);
-        boolean wakeMicEnabled = call.hasOption("wakeMicEnabled")
+        boolean wakeMicEnabled = hasCallOption(call, "wakeMicEnabled")
             ? Boolean.TRUE.equals(call.getBoolean("wakeMicEnabled", true))
             : AiForegroundService.wakeWordMasterEnabled;
-        boolean micPaused = call.hasOption("micPaused")
+        boolean micPaused = hasCallOption(call, "micPaused")
             ? Boolean.TRUE.equals(call.getBoolean("micPaused", false))
             : AiForegroundService.micManuallyPaused;
-        boolean tingSoundEnabled = call.hasOption("tingSoundEnabled")
+        boolean tingSoundEnabled = hasCallOption(call, "tingSoundEnabled")
             ? Boolean.TRUE.equals(call.getBoolean("tingSoundEnabled", true))
             : AiForegroundService.tingSoundEnabled;
-        boolean pocketDetectionEnabled = call.hasOption("pocketDetectionEnabled")
+        boolean pocketDetectionEnabled = hasCallOption(call, "pocketDetectionEnabled")
             ? Boolean.TRUE.equals(call.getBoolean("pocketDetectionEnabled", false))
             : AiForegroundService.pocketDetectionEnabled;
 
@@ -912,7 +926,7 @@ public class ViLuongBridgePlugin extends Plugin {
         boolean playing = Boolean.TRUE.equals(call.getBoolean("playing", false));
         long positionMs = call.getLong("positionMs", 0L);
         long durationMs = call.getLong("durationMs", 0L);
-        boolean active = call.hasOption("active")
+        boolean active = hasCallOption(call, "active")
             ? Boolean.TRUE.equals(call.getBoolean("active", true))
             : (playing || (title != null && !title.trim().isEmpty()));
         AiForegroundService.updateMediaSessionState(getContext(), active, playing, title, artist, positionMs, durationMs);
@@ -3578,5 +3592,5 @@ public class ViLuongBridgePlugin extends Plugin {
         }
         call.resolve(ret);
     }
-        }
-                
+            }
+                    
