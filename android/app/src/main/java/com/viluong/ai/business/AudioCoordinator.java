@@ -283,8 +283,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             }
             mainHandler.post(this::ensureTtsInitializedOnMain);
         } else {
-            // Stop foreground WebView command mic cleanly when backgrounded,
-            // but NEVER interrupt an active FloatingBubbleService background command session or NotificationReaderService.
             if (!commandOwnedByBackgroundBubble) {
                 stopCommandRecognition();
             }
@@ -308,10 +306,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         return isReplayBatchActive;
     }
 
-    /**
-     * Called by AiForegroundService noise-gate thread when AudioRecord starts/stops capture.
-     * Ensures background AudioRecord is cleanly released before native TTS starts speaking on OEM HALs.
-     */
     public void setWakeAudioRecordActive(boolean active) {
         this.wakeAudioRecordActive = active;
         if (!active && wakeReleasePendingForSpeech) {
@@ -322,14 +316,11 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         }
     }
 
-    /**
-     * Used by AiForegroundService's ambient noise-gate AudioRecord loop.
-     * Suppresses wake mic while active command mic or ANY TTS (native/JS) is speaking
-     * plus a short echo-cooldown window to prevent self-echo loops.
-     */
     public boolean shouldSuppressWakeAudio() {
         if (wakeListenerPaused
             || !AiForegroundService.isWakeWordListeningActive()
+            || AiForegroundService.isMediaPlayingActive()
+            || mediaPlayingBusy
             || commandMicBusy
             || micMode != MicMode.IDLE
             || wakeReleasePendingForSpeech) {
@@ -395,10 +386,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         });
     }
 
-    /**
-     * Synchronizes WebView SpeechSynthesis / HTMLAudio speaking state with native AudioCoordinator
-     * so notification TTS waits politely until assistant WebView TTS finishes and wake mic won't echo.
-     */
     public void setJsTtsSpeaking(boolean speaking) {
         mainHandler.post(() -> {
             if (jsTtsWatchdogRunnable != null) {
@@ -409,7 +396,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             jsTtsSpeaking = speaking;
             if (speaking) {
                 if (nativeTtsSpeaking && activeTtsChannel == TtsChannel.NOTIFICATION) {
-                    // Let active assistant voice take priority cleanly; keep remaining queued notifications intact
                     stopCurrentUtteranceOnlyOnMain();
                 }
                 jsTtsWatchdogRunnable = () -> {
@@ -670,7 +656,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             }
         } catch (Exception ignored) {
         }
-        // Keep chunks compact (~320 chars) so TTS starts fast, breathes naturally, and never stalls on long messages.
         final int maxLen = Math.min(320, engineMax);
         if (normalized.length() <= maxLen) {
             chunks.add(normalized);
@@ -696,7 +681,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             int splitAt = -1;
             int minPreferred = cursor + (maxLen / 3);
 
-            // 1. Prefer newline or sentence boundary (. ! ? … ;)
             for (int i = end; i >= minPreferred; i--) {
                 char c = normalized.charAt(i - 1);
                 if (c == '\n' || c == '.' || c == '!' || c == '?' || c == '…' || c == ';') {
@@ -704,7 +688,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                     break;
                 }
             }
-            // 2. Fallback to clause boundary (, :)
             if (splitAt == -1) {
                 for (int i = end; i >= minPreferred; i--) {
                     char c = normalized.charAt(i - 1);
@@ -714,7 +697,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                     }
                 }
             }
-            // 3. Fallback to word whitespace so no word is chopped in half
             if (splitAt == -1) {
                 for (int i = end; i > cursor; i--) {
                     if (Character.isWhitespace(normalized.charAt(i - 1))) {
@@ -723,7 +705,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                     }
                 }
             }
-            // 4. Hard cap only for a single unbroken token > maxLen (e.g. URL/hash)
             if (splitAt == -1 || splitAt <= cursor) {
                 splitAt = end;
             }
@@ -1065,8 +1046,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                 boolean isEnd = (i == chunks.size() - 1);
                 notificationQueue.offer(new SpeechItem(TtsChannel.NOTIFICATION, chunks.get(i), effectiveToken, isStart, isEnd, null));
             }
-            // Do NOT stop command MicMode or SpeechRecognizer when notification arrives!
-            // If mic is currently busy, chunks wait sequentially in notificationQueue and speak completely when mic ends.
             scheduleDrainSpeechQueue();
         });
     }
@@ -1104,11 +1083,9 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         if (nativeTtsSpeaking || jsTtsSpeaking) {
             return;
         }
-        // Do not start TTS output while user command mic is actively recording/listening
         if (commandMicBusy || micMode == MicMode.COMMAND_LISTENING) {
             return;
         }
-        // Do not talk over an active ringtone or phone call; retry briefly until call ends.
         if (isPhoneCallInProgress()) {
             if (!assistantQueue.isEmpty() || !notificationQueue.isEmpty()) {
                 mainHandler.postDelayed(this::scheduleDrainSpeechQueue, 1500L);
@@ -1118,7 +1095,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
 
         SpeechItem next = assistantQueue.poll();
         if (next == null) {
-            // Wait if wake recognizer window (brief ~5s window) is actively listening or notification TTS is paused by user
             if (ttsPausedByUser || micMode == MicMode.WAKE_LISTENING) {
                 return;
             }
@@ -1133,7 +1109,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             return;
         }
 
-        // Release active background AudioRecord cleanly (poll up to 480ms) before playback starts so OEM HAL does not attenuate TTS.
         if (wakeAudioRecordActive) {
             long now = System.currentTimeMillis();
             if (!wakeReleasePendingForSpeech) {
@@ -1173,7 +1148,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
     private void speakItemOnMain(SpeechItem item) {
         clearTtsWatchdogOnMain();
 
-        // Always read LIVE volume at playback time (never stale enqueue-time snapshot!)
         float liveVol01 = readConfiguredVolume01();
         if (liveVol01 <= 0.0f) {
             if (item.onFinished != null) {
@@ -1422,7 +1396,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                 return;
             }
 
-            // Stop active native & JS TTS and abandon AudioFocus cleanly BEFORE checking/opening SpeechRecognizer
             cancelWakeTimeoutOnMain();
             wakeSessionCounter.incrementAndGet();
             lastWakeNoMatchAtMs = 0L;
@@ -1670,6 +1643,7 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                         if (finished[0] || wakeSessionCounter.get() != wakeId || text == null || text.trim().isEmpty()) {
                             return;
                         }
+                        Log.i(DIAG_TAG, "[WAKE_HEARD] final=" + isFinal + " text=\"" + text + "\"");
                         if (AiForegroundService.isExactWakeWord(text)) {
                             String remainder = AiForegroundService.extractAfterWakeWord(text);
                             if (AiForegroundService.isEndConversationCommand(remainder)) {
@@ -1875,11 +1849,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         });
     }
 
-    /**
-     * Resolves an external system RecognitionService component so this app NEVER binds
-     * to its own ViLuongRecognitionService when selected as the Android Default Assistant,
-     * while supporting OEM ROM fallback rotation if a preferred package fails to bind.
-     */
     private SpeechRecognizer createPlatformSpeechRecognizerOnMain() {
         try {
             PackageManager pm = appContext.getPackageManager();
@@ -1962,4 +1931,5 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             activeRecognizer = null;
         }
     }
-}
+                        }
+                        
