@@ -44,6 +44,8 @@ public final class MediaPlaybackManager {
     public static final String ACTION_MEDIA_PREV = "com.viluong.ai.business.MEDIA_PREV";
     public static final String ACTION_MEDIA_STOP = "com.viluong.ai.business.MEDIA_STOP";
 
+    private static final long FOCUS_LOSS_GRACE_MS = 1200L;
+
     private static volatile MediaPlaybackManager instance;
 
     private final Context appContext;
@@ -63,6 +65,7 @@ public final class MediaPlaybackManager {
     private volatile long currentPositionMs = 0L;
     private volatile boolean canSkipPrev = false;
     private volatile boolean canSkipNext = false;
+    private volatile long lastPlaybackStartAtMs = 0L;
     private AudioFocusRequest mediaAudioFocusRequest;
     private PowerManager.WakeLock mediaWakeLock;
     private WifiManager.WifiLock mediaWifiLock;
@@ -74,7 +77,8 @@ public final class MediaPlaybackManager {
         this.mediaFocusListener = focusChange -> {
             if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
                 hasMediaAudioFocus = false;
-                if (sessionActive && playing) {
+                long sinceStart = SystemClock.elapsedRealtime() - lastPlaybackStartAtMs;
+                if (sessionActive && playing && sinceStart > FOCUS_LOSS_GRACE_MS) {
                     NativeDiagnostics.record(
                         appContext,
                         "media_background",
@@ -85,6 +89,8 @@ public final class MediaPlaybackManager {
                         "AUDIOFOCUS_LOSS"
                     );
                     dispatchActionToJs("pause", -1L);
+                } else if (sessionActive && playing) {
+                    mainHandler.postDelayed(this::requestMediaAudioFocusOnMain, 250L);
                 }
             } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
                 hasMediaAudioFocus = true;
@@ -271,6 +277,9 @@ public final class MediaPlaybackManager {
             }
 
             if (playing) {
+                if (!prevPlaying) {
+                    lastPlaybackStartAtMs = SystemClock.elapsedRealtime();
+                }
                 requestMediaAudioFocusOnMain();
                 acquireMediaLocksOnMain();
                 if (!prevPlaying) {
@@ -410,6 +419,7 @@ public final class MediaPlaybackManager {
         boolean wasActive = sessionActive;
         sessionActive = false;
         playing = false;
+        lastPlaybackStartAtMs = 0L;
         currentTitle = "";
         currentArtist = "";
         currentPositionMs = 0L;
