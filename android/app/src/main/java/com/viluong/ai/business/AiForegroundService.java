@@ -59,6 +59,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
     public static final String ACTION_SHOW_BUBBLE = "com.viluong.ai.business.ACTION_SHOW_BUBBLE";
     public static final String ACTION_HIDE_BUBBLE = "com.viluong.ai.business.ACTION_HIDE_BUBBLE";
     public static final String ACTION_KEEP_NOTIF_ALIVE = "com.viluong.ai.business.ACTION_KEEP_NOTIF_ALIVE";
+    public static final String ACTION_MEDIA_PLAYBACK_ACTIVE = "com.viluong.ai.business.ACTION_MEDIA_PLAYBACK_ACTIVE";
     public static final String ACTION_MEDIA_PREV = "com.viluong.ai.business.ACTION_MEDIA_PREV";
     public static final String ACTION_MEDIA_PLAY_PAUSE = "com.viluong.ai.business.ACTION_MEDIA_PLAY_PAUSE";
     public static final String ACTION_MEDIA_NEXT = "com.viluong.ai.business.ACTION_MEDIA_NEXT";
@@ -942,6 +943,10 @@ public class AiForegroundService extends Service implements SensorEventListener 
             } else if (ACTION_MEDIA_CLOSE.equals(action)) {
                 ViLuongBridgePlugin.emitMediaSessionAction("close");
                 clearMediaSessionOnMain();
+            } else if (ACTION_MEDIA_PLAYBACK_ACTIVE.equals(action)) {
+                if (mediaActive && !mediaTitle.isEmpty()) {
+                    syncMediaSessionOnMain();
+                }
             } else {
                 // CRITICAL: NEVER force wakeListenerPaused = false; honor persisted switches!
                 syncWakePauseFromSavedState();
