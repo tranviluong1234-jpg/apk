@@ -52,6 +52,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
     public static final String ACTION_TOGGLE_MIC_PAUSE = "com.viluong.ai.business.action.TOGGLE_MIC_PAUSE";
     public static final String ACTION_TEST_WAKE_BUBBLE = "com.viluong.ai.business.action.TEST_WAKE_BUBBLE";
     public static final String ACTION_KEEP_NOTIF_ALIVE = "com.viluong.ai.business.action.KEEP_NOTIF_ALIVE";
+    public static final String ACTION_MEDIA_PLAYBACK_ACTIVE = "com.viluong.ai.business.action.MEDIA_PLAYBACK_ACTIVE";
     public static final String EXTRA_FROM_BOOT = "extra_from_boot";
 
     public static final String PREFS_NAME = "vl_ai_runtime_prefs";
@@ -252,6 +253,25 @@ public class AiForegroundService extends Service implements SensorEventListener 
             noiseDb,
             (int) timeoutMs,
             wakeWord
+        );
+    }
+
+    public static void saveConfig(
+        Context ctx,
+        boolean lockEnabled,
+        int sensitivity,
+        int noiseDb,
+        long timeoutMs
+    ) {
+        loadConfig(ctx);
+        saveConfig(
+            ctx,
+            lockEnabled,
+            sensitivity,
+            noiseDb,
+            timeoutMs,
+            customWakeWord,
+            wakeWordMasterEnabled
         );
     }
 
@@ -1116,4 +1136,4 @@ public class AiForegroundService extends Service implements SensorEventListener 
     public IBinder onBind(Intent intent) {
         return null;
     }
-}
+    }
