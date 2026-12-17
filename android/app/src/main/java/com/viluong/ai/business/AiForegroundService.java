@@ -382,6 +382,80 @@ public class AiForegroundService extends Service implements SensorEventListener 
             .apply();
     }
 
+    public static boolean isExactWakeWord(String text) {
+        if (text == null || text.trim().isEmpty()) return false;
+        String normHeard = normalizeVietnamese(text);
+        if (normHeard.isEmpty()) return false;
+
+        List<String> triggers = new ArrayList<>();
+        String normCustom = normalizeVietnamese(customWakeWord);
+        if (!normCustom.isEmpty()) {
+            triggers.add(normCustom);
+        }
+        triggers.add("ok tro ly");
+        triggers.add("o ke tro ly");
+        triggers.add("vi luong oi");
+        triggers.add("tro ly oi");
+
+        for (String trig : triggers) {
+            if (!trig.isEmpty() && normHeard.contains(trig)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static String extractAfterWakeWord(String text) {
+        if (text == null || text.trim().isEmpty()) return "";
+        String normHeard = normalizeVietnamese(text);
+        if (normHeard.isEmpty()) return "";
+
+        List<String> triggers = new ArrayList<>();
+        String normCustom = normalizeVietnamese(customWakeWord);
+        if (!normCustom.isEmpty()) {
+            triggers.add(normCustom);
+        }
+        triggers.add("ok tro ly");
+        triggers.add("o ke tro ly");
+        triggers.add("vi luong oi");
+        triggers.add("tro ly oi");
+
+        for (String trig : triggers) {
+            if (!trig.isEmpty()) {
+                int idx = normHeard.indexOf(trig);
+                if (idx >= 0) {
+                    return normHeard.substring(idx + trig.length()).trim();
+                }
+            }
+        }
+        return "";
+    }
+
+    public static boolean isEndConversationCommand(String text) {
+        if (text == null || text.trim().isEmpty()) return false;
+        String norm = normalizeVietnamese(text);
+        return norm.equals("thoi")
+            || norm.equals("dung")
+            || norm.equals("tat di")
+            || norm.equals("nghi")
+            || norm.equals("ket thuc")
+            || norm.contains("dung tro ly")
+            || norm.contains("tat tro ly");
+    }
+
+    public static void syncWakeLockForComponents(Context ctx) {
+        AiForegroundService svc = activeService;
+        if (svc == null) return;
+        svc.mainHandler.post(() -> {
+            AudioCoordinator coord = AudioCoordinator.getInstance(svc);
+            if (svc.canRunWakeWordLoop() || coord.isAnyTtsSpeaking() || coord.isCommandMicBusy()) {
+                svc.acquireCpuWakeLock();
+            } else {
+                svc.releaseCpuWakeLock();
+            }
+        });
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -394,7 +468,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
         registerScreenStateReceiver();
         registerCallStateListener();
         updateProximityRegistration();
-        AudioCoordinator.getInstance(this).ensureTtsInitialized();
+        AudioCoordinator.getInstance(this).scheduleDrainSpeechQueue();
 
         mainHandler.removeCallbacks(ambientMeterRunnable);
         mainHandler.postDelayed(ambientMeterRunnable, 1200L);
@@ -973,13 +1047,14 @@ public class AiForegroundService extends Service implements SensorEventListener 
             telephonyManager = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
             if (telephonyManager == null) return;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                TelephonyCallback cb = new TelephonyCallback() {
+                final class CallStateCb extends TelephonyCallback implements TelephonyCallback.CallStateListener {
                     @Override
                     public void onCallStateChanged(int state) {
                         boolean inCall = state != TelephonyManager.CALL_STATE_IDLE;
                         AudioCoordinator.getInstance(AiForegroundService.this).setCallState(inCall);
                     }
-                };
+                }
+                CallStateCb cb = new CallStateCb();
                 modernTelephonyCallback = cb;
                 telephonyManager.registerTelephonyCallback(mainHandler::post, cb);
             } else {
