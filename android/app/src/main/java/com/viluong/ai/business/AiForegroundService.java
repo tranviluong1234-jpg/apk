@@ -1038,5 +1038,282 @@ public class AiForegroundService extends Service implements SensorEventListener 
             while (monitoringAudio) {
                 boolean locked = isDeviceLocked();
                 boolean shouldYieldMic = !isWakeWordListeningActive()
-                    || (
-                        
+                    || (locked && !lockScreenAssistantEnabled)
+                    || wakeCheckInProgress
+                    || FloatingBubbleService.isSessionActive()
+                    || coordinator.shouldSuppressWakeAudio();
+
+                if (shouldYieldMic) {
+                    try {
+                        Thread.sleep(280);
+                    } catch (InterruptedException ignored) {
+                        break;
+                    }
+                    continue;
+                }
+
+                AudioRecord recorder = null;
+                boolean triggeredVoiceGate = false;
+                try {
+                    recorder = new AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        Math.max(minBuf, 4096)
+                    );
+                    if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
+                        Thread.sleep(600);
+                        continue;
+                    }
+                    recorder.startRecording();
+                    coordinator.setWakeAudioRecordActive(true);
+                    short[] buf = new short[Math.min(1600, minBuf)];
+                    int hotFrames = 0;
+                    while (monitoringAudio) {
+                        boolean currentLocked = isDeviceLocked();
+                        if (!isWakeWordListeningActive()
+                            || (currentLocked && !lockScreenAssistantEnabled)
+                            || wakeCheckInProgress
+                            || FloatingBubbleService.isSessionActive()
+                            || coordinator.shouldSuppressWakeAudio()) {
+                            break;
+                        }
+                        int read = recorder.read(buf, 0, buf.length);
+                        if (read > 0) {
+                            double sumSq = 0;
+                            for (int i = 0; i < read; i++) {
+                                sumSq += buf[i] * buf[i];
+                            }
+                            double rms = Math.sqrt(sumSq / read);
+                            double db = rms > 1 ? 20.0 * Math.log10(rms) : 0;
+                            double effectiveThreshold = Math.max(36.0, minNoiseDb - (sensitivityBoostPercent * 0.25));
+                            double speechGateDb = Math.min(82.0, Math.max(effectiveThreshold, ambientNoiseFloorDb + 13.0));
+                            if (db >= speechGateDb) {
+                                hotFrames++;
+                                if (hotFrames >= 8) {
+                                    ViLuongBridgePlugin.emitAmbientDbLevel(db, currentLocked);
+                                    triggeredVoiceGate = true;
+                                    break;
+                                }
+                            } else {
+                                hotFrames = 0;
+                                if (db > 10.0) {
+                                    ambientNoiseFloorDb = Math.max(22.0, Math.min(62.0, (ambientNoiseFloorDb * 0.94) + (db * 0.06)));
+                                }
+                            }
+                        } else if (read < 0) {
+                            break;
+                        }
+                        Thread.sleep(50);
+                    }
+                } catch (InterruptedException ignored) {
+                    break;
+                } catch (Exception ignored) {
+                    try {
+                        Thread.sleep(500);
+                    } catch (InterruptedException ignored2) {
+                        break;
+                    }
+                } finally {
+                    if (recorder != null) {
+                        try {
+                            recorder.stop();
+                        } catch (Exception ignored) {
+                        }
+                        try {
+                            recorder.release();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    coordinator.setWakeAudioRecordActive(false);
+                }
+
+                if (triggeredVoiceGate && monitoringAudio && isWakeWordListeningActive()) {
+                    runWakeWordRecognitionWindow();
+                    while (monitoringAudio && wakeCheckInProgress) {
+                        try {
+                            Thread.sleep(120);
+                        } catch (InterruptedException ignored) {
+                            break;
+                        }
+                    }
+                }
+            }
+            monitoringAudio = false;
+        }, "ViLuongWakeNoiseGate");
+        audioMonitorThread.setDaemon(true);
+        audioMonitorThread.start();
+    }
+
+    private void runWakeWordRecognitionWindow() {
+        AudioCoordinator coordinator = AudioCoordinator.getInstance(this);
+        boolean locked = isDeviceLocked();
+        if (wakeCheckInProgress
+            || !isWakeWordListeningActive()
+            || (locked && !lockScreenAssistantEnabled)
+            || FloatingBubbleService.isSessionActive()
+            || coordinator.shouldSuppressWakeAudio()) {
+            return;
+        }
+        wakeCheckInProgress = true;
+
+        coordinator.startWakeRecognitionWindow(6500L, new AudioCoordinator.WakeWordCallback() {
+            @Override
+            public void onWakeConfirmed(String transcript, String remainder) {
+                wakeCheckInProgress = false;
+                onNativeWakeWordConfirmed(remainder);
+            }
+
+            @Override
+            public void onFinishedWithoutWake() {
+                wakeCheckInProgress = false;
+            }
+        });
+    }
+
+    @SuppressLint("InvalidWakeLockTag")
+    @SuppressWarnings("deprecation")
+    private void onNativeWakeWordConfirmed(String remainder) {
+        if (!assistantMasterEnabled || !wakeWordMasterEnabled || micManuallyPaused || inPocketPaused) {
+            return;
+        }
+        boolean locked = isDeviceLocked();
+        if (locked && !lockScreenAssistantEnabled) {
+            return;
+        }
+        String cleanRem = remainder != null ? remainder.trim() : "";
+
+        if (!locked && ViLuongBridgePlugin.isAppInForeground() && ViLuongBridgePlugin.isWebViewBridgeAlive()) {
+            if (!cleanRem.isEmpty()) {
+                syncWakePauseFromSavedState();
+                if (isEndConversationCommand(cleanRem)) {
+                    return;
+                }
+                ViLuongBridgePlugin.emitNativeVoiceCommand(0L, cleanRem, false, "wake_word");
+                return;
+            }
+            setWakeListenerPaused(true);
+            ViLuongBridgePlugin.emitLockScreenWakeEvent(false, true, "", "wake_word");
+            if (mainHandler != null) {
+                mainHandler.postDelayed(() -> {
+                    AudioCoordinator coord = AudioCoordinator.getInstance(AiForegroundService.this);
+                    if (wakeListenerPaused && !coord.isCommandMicBusy() && !FloatingBubbleService.isSessionActive()) {
+                        syncWakePauseFromSavedState();
+                    }
+                }, 2500L);
+            }
+            return;
+        }
+
+        wakeListenerPaused = true;
+
+        if (locked) {
+            try {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null && !pm.isInteractive()) {
+                    PowerManager.WakeLock screenWake = pm.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                        "ViLuongAI::LockScreenWake"
+                    );
+                    screenWake.acquire(4500L);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        boolean hasOverlay = FloatingBubbleService.canDrawOverlaySafely(this);
+        long sessionId = FloatingBubbleService.startWakeSession(this, cleanRem, locked, "wake_word");
+
+        if (locked || !hasOverlay) {
+            launchAssistantActivityForWake(locked, cleanRem, sessionId, hasOverlay);
+        }
+    }
+
+    private void launchAssistantActivityForWake(
+        boolean locked,
+        String remainder,
+        long sessionId,
+        boolean skipAutoListen
+    ) {
+        try {
+            Intent wakeIntent = new Intent(this, MainActivity.class);
+            wakeIntent.putExtra(MainActivity.EXTRA_LOCK_SCREEN_WAKE, true);
+            wakeIntent.putExtra(MainActivity.EXTRA_WAKE_WORD_DETECTED, !skipAutoListen);
+            wakeIntent.putExtra(MainActivity.EXTRA_SKIP_AUTO_LISTEN, skipAutoListen);
+            wakeIntent.putExtra(MainActivity.EXTRA_WAKE_SESSION_ID, sessionId);
+            if (remainder != null && !remainder.isEmpty()) {
+                wakeIntent.putExtra(MainActivity.EXTRA_WAKE_REMAINDER, remainder);
+            }
+            wakeIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
+            );
+            startActivity(wakeIntent);
+        } catch (Exception e) {
+            Log.w(TAG, "MainActivity launch blocked in background: " + e.getMessage());
+            FloatingBubbleService.postWakeTapNotification(
+                this,
+                remainder,
+                "Chạm để mở giao diện Trợ lý Vĩ Lương"
+            );
+        }
+        ViLuongBridgePlugin.emitLockScreenWakeEvent(locked, !skipAutoListen, remainder, "wake_word");
+    }
+
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(
+                CHANNEL_ID,
+                "Trợ lý Vĩ Lương 24/7",
+                NotificationManager.IMPORTANCE_LOW
+            );
+            channel.setDescription("Duy trì nghe câu đánh thức OK Trợ lý và kết nối đọc thông báo.");
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager != null) {
+                manager.createNotificationChannel(channel);
+            }
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        activeService = null;
+        foregroundStarted = false;
+        micFgsActive = false;
+        notifKeepAliveScheduled = false;
+        monitoringAudio = false;
+        inPocketPaused = false;
+        micWasEnabledBeforePocket = false;
+        if (sensorManager != null && proximityListenerRegistered) {
+            try {
+                sensorManager.unregisterListener(this);
+            } catch (Exception ignored) {
+            }
+            proximityListenerRegistered = false;
+        }
+        clearMediaSessionOnMain();
+        if (audioMonitorThread != null) {
+            audioMonitorThread.interrupt();
+            audioMonitorThread = null;
+        }
+        if (mainHandler != null) {
+            mainHandler.removeCallbacksAndMessages(null);
+        }
+        setWakeListenerPaused(true);
+        FloatingBubbleService.dismissSession(this, 0L);
+        if (wakeLock != null && wakeLock.isHeld()) {
+            try {
+                wakeLock.release();
+            } catch (Exception ignored) {
+            }
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+                                                           }
