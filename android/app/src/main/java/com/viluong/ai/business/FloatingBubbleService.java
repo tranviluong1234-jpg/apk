@@ -26,10 +26,12 @@ import android.graphics.Shader;
 import android.graphics.SweepGradient;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.speech.SpeechRecognizer;
 import android.text.TextUtils;
@@ -55,18 +57,6 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Dedicated Liquid Glass 3D Floating Assistant Overlay Service.
- *
- * Key guarantees:
- * 1. Strictly checks Settings.canDrawOverlays(context) before adding TYPE_APPLICATION_OVERLAY.
- *    If permission is missing or denied, falls back safely to a tap-to-open notification without crashing.
- * 2. Connected directly to real assistant states (IDLE, LISTENING, THINKING, SPEAKING, ERROR) and
- *    real microphone RMS amplitude from AudioCoordinator's single shared SpeechRecognizer.
- * 3. Every wake session gets a unique monotonic sessionId (AtomicLong). Per-session silence timeout
- *    (default 7,000 ms, configurable 4,000-15,000 ms), active-speech cap (18s), processing watchdog (22s),
- *    and exit animations are strictly gated by sessionId so stale callbacks NEVER hang or dismiss a new session.
- * 4. Smoothly remembers user-dragged (x, y) coordinates in SharedPreferences and clamps to screen bounds.
- * 5. Handles WebView-dead/backgrounded delivery cleanly with ACK verification, basic offline time/date
- *    fallback, Activity launch when allowed, and honest native TTS status if Android suspended the WebView.
  */
 public class FloatingBubbleService extends Service {
     private static final String TAG = "FloatingBubbleService";
@@ -86,7 +76,7 @@ public class FloatingBubbleService extends Service {
     private static final long SPEAKING_WATCHDOG_MS = 32000L;
     private static final long ERROR_DISPLAY_MS = 2500L;
     private static final long POST_SPEECH_LINGER_MS = 1400L;
-    private static final long WAKE_RESUME_COOLDOWN_MS = 450L;
+    private static final long WAKE_RESUME_COOLDOWN_MS = 5000L;
 
     public static final String ACTION_START_WAKE_SESSION = "com.viluong.ai.business.BUBBLE_START_WAKE";
     public static final String ACTION_UPDATE_STATE = "com.viluong.ai.business.BUBBLE_UPDATE_STATE";
@@ -134,10 +124,6 @@ public class FloatingBubbleService extends Service {
     private volatile boolean speechDetectedInSession = false;
     private volatile boolean currentSessionLocked = false;
     private volatile String currentTriggerSource = "wake_word";
-
-    // -------------------------------------------------------------------------
-    // Public Static Control API
-    // -------------------------------------------------------------------------
 
     public static boolean isSessionActive() {
         BubbleState st = currentState;
@@ -329,9 +315,14 @@ public class FloatingBubbleService extends Service {
         return clean.length() > 78 ? clean.substring(0, 75) + "..." : clean;
     }
 
-    // -------------------------------------------------------------------------
-    // Service Lifecycle
-    // -------------------------------------------------------------------------
+    private boolean isMusicOrMediaPlayingNow() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            return am != null && am.isMusicActive();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
 
     @Override
     public void onCreate() {
@@ -400,10 +391,6 @@ public class FloatingBubbleService extends Service {
         return null;
     }
 
-    // -------------------------------------------------------------------------
-    // Core Wake Session State Machine (Main Thread Only)
-    // -------------------------------------------------------------------------
-
     private void beginWakeSessionOnMain(
         long sessionId,
         String remainder,
@@ -411,12 +398,18 @@ public class FloatingBubbleService extends Service {
         String triggerSource,
         boolean startListening
     ) {
-        // Ignore superseded wake requests
         if (sessionId < currentSessionId) {
             return;
         }
 
-        // Cancel any previous session's timers, hide animation, and background mic cleanly
+        // Nếu kích hoạt tự động qua wake_word khi đang phát nhạc thì nhường nhạc, tránh dừng nhạc liên tục
+        if ("wake_word".equals(triggerSource) && remainder.isEmpty() && isMusicOrMediaPlayingNow()) {
+            currentSessionId = 0L;
+            currentState = BubbleState.IDLE;
+            scheduleResumeWakeOnMain();
+            return;
+        }
+
         cancelAllSessionTimersOnMain();
         cancelResumeWakeTimerOnMain();
         if (hideAnimator != null) {
@@ -446,7 +439,6 @@ public class FloatingBubbleService extends Service {
                 dispatchTranscriptOnMain(sessionId, remainder);
                 return;
             }
-            // If app is not showing over lock screen, release wake listener cleanly so it doesn't stay stuck paused
             if (!isLocked) {
                 currentSessionId = 0L;
                 currentState = BubbleState.IDLE;
@@ -464,7 +456,6 @@ public class FloatingBubbleService extends Service {
             return;
         }
 
-        // Immediate inline command captured right after the wake phrase (e.g. "OK trợ lý mấy giờ rồi")
         if (!remainder.isEmpty()) {
             if (AiForegroundService.isEndConversationCommand(remainder)) {
                 applyVisualStateOnMain(BubbleState.IDLE, "Đã đóng trợ lý");
@@ -508,7 +499,6 @@ public class FloatingBubbleService extends Service {
             public void onBeginningOfSpeech() {
                 if (currentSessionId != sessionId) return;
                 speechDetectedInSession = true;
-                // User is speaking: replace initial 6-8s silence timeout with generous active-speech safety cap
                 armSilenceTimeoutOnMain(sessionId, ACTIVE_SPEECH_MAX_MS);
             }
 
@@ -561,7 +551,6 @@ public class FloatingBubbleService extends Service {
                 cancelSilenceTimeoutOnMain();
                 if (orbView != null) orbView.setAudioLevel(0f);
 
-                // No speech / timeout -> hide cleanly without lingering
                 if (errorCode == SpeechRecognizer.ERROR_NO_MATCH
                     || errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                     finishAndHideSessionOnMain(sessionId, true);
@@ -575,7 +564,6 @@ public class FloatingBubbleService extends Service {
 
             @Override
             public void onEnded() {
-                // Result/error already transitioned state
             }
         });
     }
@@ -592,7 +580,6 @@ public class FloatingBubbleService extends Service {
         boolean isLockedNow = isDeviceLocked();
         currentSessionLocked = isLockedNow;
 
-        // Always route to the live WebView AI engine when available (handles Gemini, orders, maps, media, history)
         boolean dispatchedToLiveBridge = ViLuongBridgePlugin.emitNativeVoiceCommand(
             sessionId,
             command,
@@ -604,14 +591,12 @@ public class FloatingBubbleService extends Service {
         bridgeAckTimeoutRunnable = () -> {
             if (currentSessionId != sessionId || sessionAcknowledgedByJs) return;
 
-            // Try basic offline local Vietnamese response (time/date) so lock-screen/dead-WebView still responds honestly
             String offlineReply = tryInstantLocalTimeDateAnswer(command);
             if (offlineReply != null) {
                 speakNativeBubbleReplyOnMain(sessionId, offlineReply);
                 return;
             }
 
-            // If WebView was not alive or suspended, attempt launching MainActivity with the pending command
             if (!dispatchedToLiveBridge || !ViLuongBridgePlugin.isWebViewBridgeAlive()) {
                 boolean launched = tryLaunchMainActivityForPendingCommand(sessionId, command, isLockedNow);
                 if (launched) {
@@ -713,10 +698,6 @@ public class FloatingBubbleService extends Service {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Per-Session Timers & Safe Dismissal (Zero Stale Callback Leaks)
-    // -------------------------------------------------------------------------
-
     private void armSilenceTimeoutOnMain(long sessionId, long delayMs) {
         cancelSilenceTimeoutOnMain();
         silenceTimeoutRunnable = () -> {
@@ -791,7 +772,6 @@ public class FloatingBubbleService extends Service {
     }
 
     private void finishAndHideSessionOnMain(long sessionId, boolean resumeWakeListener) {
-        // Ignore stale dismissal targeting an older session (sessionId <= 0 forces immediate dismiss)
         if (sessionId > 0L && currentSessionId != sessionId) {
             return;
         }
@@ -827,7 +807,6 @@ public class FloatingBubbleService extends Service {
                 @Override
                 public void onAnimationEnd(Animator animation) {
                     hideAnimator = null;
-                    // Only remove if no newer wake session started during the 220ms fade-out
                     if (currentSessionId == 0L && rootLayout == target) {
                         removeOverlayImmediatelyOnMain();
                     }
@@ -893,10 +872,6 @@ public class FloatingBubbleService extends Service {
         ViLuongBridgePlugin.emitFloatingBubbleState(currentSessionId, state.name().toLowerCase(Locale.ROOT), currentCaption);
     }
 
-    // -------------------------------------------------------------------------
-    // Overlay View Construction (Compact Liquid Glass 3D Orb + Caption Pill)
-    // -------------------------------------------------------------------------
-
     @SuppressLint("ClickableViewAccessibility")
     private void ensureOverlayAttachedOnMain() {
         if (windowManager == null) return;
@@ -961,7 +936,6 @@ public class FloatingBubbleService extends Service {
         caption.setPadding(dp(12), dp(8), dp(12), dp(8));
         caption.setElevation(dp(6));
         caption.setOnClickListener(v -> {
-            // Tapping the caption pill opens the main assistant UI smoothly
             try {
                 Intent open = new Intent(this, MainActivity.class);
                 open.putExtra(MainActivity.EXTRA_LOCK_SCREEN_WAKE, isDeviceLocked());
@@ -1046,7 +1020,6 @@ public class FloatingBubbleService extends Service {
                                 .putInt(KEY_POS_Y, params.y)
                                 .apply();
                         } else {
-                            // Single tap starts a fresh active listening session
                             long nextSid = sessionCounter.incrementAndGet();
                             beginWakeSessionOnMain(nextSid, "", isDeviceLocked(), "bubble_tap", true);
                         }
@@ -1184,10 +1157,6 @@ public class FloatingBubbleService extends Service {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Custom Liquid Glass 3D Sphere View (Blue · Cyan/Teal · Violet)
-    // -------------------------------------------------------------------------
-
     private static final class LiquidGlassBubbleView extends View {
         private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint corePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1271,7 +1240,6 @@ public class FloatingBubbleService extends Service {
             }
             float r = baseRadius + pulse;
 
-            // 1. Expanding outer glass ripple rings (active on LISTENING & SPEAKING)
             if (state == BubbleState.LISTENING || state == BubbleState.SPEAKING) {
                 int ringColor = state == BubbleState.SPEAKING
                     ? Color.rgb(45, 212, 191)
@@ -1286,7 +1254,6 @@ public class FloatingBubbleService extends Service {
                 }
             }
 
-            // 2. Soft ambient translucent halo
             int haloColor = state == BubbleState.ERROR
                 ? Color.argb(95, 248, 113, 113)
                 : state == BubbleState.SPEAKING
@@ -1297,7 +1264,6 @@ public class FloatingBubbleService extends Service {
             glowPaint.setColor(haloColor);
             canvas.drawCircle(cx, cy, r * 1.14f, glowPaint);
 
-            // 3. Base Liquid Glass 3D sphere gradient (Blue -> Teal -> Violet)
             int[] baseColors = state == BubbleState.ERROR
                 ? new int[]{Color.parseColor("#FB7185"), Color.parseColor("#E11D48"), Color.parseColor("#7C3AED")}
                 : new int[]{Color.parseColor("#38BDF8"), Color.parseColor("#2563EB"), Color.parseColor("#7C3AED")};
@@ -1311,7 +1277,6 @@ public class FloatingBubbleService extends Service {
             corePaint.setAlpha(238);
             canvas.drawCircle(cx, cy, r, corePaint);
 
-            // 4. Rotating translucent aurora sheen inside the sphere
             SweepGradient aurora = new SweepGradient(
                 cx, cy,
                 new int[]{
@@ -1330,7 +1295,6 @@ public class FloatingBubbleService extends Service {
             auroraPaint.setShader(aurora);
             canvas.drawCircle(cx, cy, r * 0.92f, auroraPaint);
 
-            // 5. Curved top-left specular glass reflection highlight for 3D depth
             specRect.set(cx - r * 0.68f, cy - r * 0.76f, cx + r * 0.52f, cy - r * 0.04f);
             LinearGradient specGrad = new LinearGradient(
                 cx, cy - r * 0.8f, cx, cy,
@@ -1341,7 +1305,6 @@ public class FloatingBubbleService extends Service {
             specularPaint.setShader(specGrad);
             canvas.drawOval(specRect, specularPaint);
 
-            // 6. Frosted glass outer rim
             LinearGradient rimGrad = new LinearGradient(
                 cx - r, cy - r, cx + r, cy + r,
                 Color.argb(235, 255, 255, 255),
@@ -1352,7 +1315,6 @@ public class FloatingBubbleService extends Service {
             rimPaint.setStrokeWidth(Math.max(2.5f, r * 0.075f));
             canvas.drawCircle(cx, cy, r - rimPaint.getStrokeWidth() * 0.5f, rimPaint);
 
-            // 7. Orbiting luminous thinking arc
             if (state == BubbleState.THINKING) {
                 arcRect.set(cx - r * 1.09f, cy - r * 1.09f, cx + r * 1.09f, cy + r * 1.09f);
                 spinnerPaint.setStrokeWidth(Math.max(3f, r * 0.1f));
@@ -1362,7 +1324,6 @@ public class FloatingBubbleService extends Service {
                 canvas.drawArc(arcRect, rotDeg * 1.4f + 180f, 80f, false, spinnerPaint);
             }
 
-            // 8. Center animated audio bars (driven by real mic RMS during LISTENING)
             int barCount = 5;
             float barWidth = r * 0.125f;
             float barGap = r * 0.095f;
@@ -1390,4 +1351,4 @@ public class FloatingBubbleService extends Service {
             }
         }
     }
-}
+    }
