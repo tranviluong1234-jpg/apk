@@ -51,6 +51,8 @@ public class AiForegroundService extends Service implements SensorEventListener 
     public static final String ACTION_BUBBLE_WAKE_TRIGGER = "com.viluong.ai.business.action.BUBBLE_WAKE_TRIGGER";
     public static final String ACTION_TOGGLE_MIC_PAUSE = "com.viluong.ai.business.action.TOGGLE_MIC_PAUSE";
     public static final String ACTION_TEST_WAKE_BUBBLE = "com.viluong.ai.business.action.TEST_WAKE_BUBBLE";
+    public static final String ACTION_KEEP_NOTIF_ALIVE = "com.viluong.ai.business.action.KEEP_NOTIF_ALIVE";
+    public static final String EXTRA_FROM_BOOT = "extra_from_boot";
 
     public static final String PREFS_NAME = "vl_ai_runtime_prefs";
     public static final String KEY_ASSISTANT_ENABLED = "assistant_master_enabled";
@@ -90,6 +92,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
     private static volatile boolean isListeningWakeWord = false;
     private static volatile long lastWakeTriggerMs = 0L;
     private static volatile long lastAmbientEmitMs = 0L;
+    private static volatile boolean configLoaded = false;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService meterExecutor = Executors.newSingleThreadExecutor();
@@ -104,7 +107,6 @@ public class AiForegroundService extends Service implements SensorEventListener 
     private BroadcastReceiver screenStateReceiver;
 
     private volatile boolean ambientMeterRunning = false;
-    private volatile boolean configLoaded = false;
 
     private final Runnable restartWakeRunnable = new Runnable() {
         @Override
@@ -139,6 +141,12 @@ public class AiForegroundService extends Service implements SensorEventListener 
 
     public static boolean isWakeWordListeningActive() {
         return isListeningWakeWord && !wakeListenerPaused;
+    }
+
+    public static boolean shouldRunForegroundServiceOnBoot(Context ctx) {
+        if (ctx == null) return false;
+        loadConfig(ctx);
+        return assistantMasterEnabled || wakeWordMasterEnabled;
     }
 
     public static boolean isProximitySensorAvailable(Context ctx) {
@@ -428,6 +436,8 @@ public class AiForegroundService extends Service implements SensorEventListener 
                 String rem = intent.getStringExtra("remainder");
                 boolean locked = isDeviceLocked();
                 FloatingBubbleService.startWakeSession(this, rem, locked, "quick_tile_or_service");
+            } else if (ACTION_KEEP_NOTIF_ALIVE.equals(action)) {
+                updateForegroundNotification();
             }
         }
 
@@ -496,16 +506,7 @@ public class AiForegroundService extends Service implements SensorEventListener 
 
     private void startForegroundCompat(Notification notif) {
         try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
-                if (hasRecordAudioPermission()) {
-                    fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-                    micForegroundTypeActive = true;
-                } else {
-                    micForegroundTypeActive = false;
-                }
-                startForeground(NOTIFICATION_ID, notif, fgsType);
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
                 if (hasRecordAudioPermission()) {
                     fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
