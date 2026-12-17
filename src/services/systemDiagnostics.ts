@@ -406,18 +406,18 @@ function mapNativeModuleName(raw: string): DiagnosticModule {
 }
 
 export async function collectFullDiagnosticsSnapshot(): Promise<DiagnosticsSnapshot> {
-  const bridge = getBridge();
+  const bridge = getBridge() as any;
   let nativeSnap: Record<string, unknown> | undefined;
 
   if (isNativeAndroid() && bridge) {
     try {
       const [perms, overlay, battery, bubbleState, audioCoord, nativeDiag] = await Promise.all([
-        bridge.getPermissionStatuses?.().catch(() => null),
-        bridge.isOverlayPermissionGranted?.().catch(() => null),
-        bridge.isBatteryOptimizationIgnored?.().catch(() => null),
-        bridge.getFloatingBubbleState?.().catch(() => null),
-        bridge.getAudioCoordinatorState?.().catch(() => null),
-        bridge.getNativeDiagnosticsSnapshot?.().catch(() => null),
+        Promise.resolve(bridge.getPermissionStatuses?.()).catch(() => null),
+        Promise.resolve(bridge.isOverlayPermissionGranted?.()).catch(() => null),
+        Promise.resolve(bridge.isBatteryOptimizationIgnored?.()).catch(() => null),
+        Promise.resolve(bridge.getFloatingBubbleState?.()).catch(() => null),
+        Promise.resolve(bridge.getAudioCoordinatorState?.()).catch(() => null),
+        Promise.resolve(bridge.getNativeDiagnosticsSnapshot?.()).catch(() => null),
       ]);
 
       const derivedServiceStatus = {
