@@ -29,6 +29,7 @@ public class MainActivity extends BridgeActivity {
     public static final String EXTRA_SKIP_AUTO_LISTEN = "vl_skip_auto_listen";
     public static final String EXTRA_PENDING_VOICE_COMMAND = "vl_pending_voice_command";
     public static final String EXTRA_WAKE_SESSION_ID = "vl_wake_session_id";
+    public static final String EXTRA_OPEN_TAB = "vl_open_tab";
 
     public void setLockScreenOverlayActive(boolean active) {
         runOnUiThread(() -> {
@@ -124,7 +125,6 @@ public class MainActivity extends BridgeActivity {
 
                 View contentView = findViewById(android.R.id.content);
                 if (contentView != null) {
-                    // Keep contentView transparent so decorView gradient paints cleanly behind system bar insets
                     contentView.setBackgroundColor(Color.TRANSPARENT);
                 }
             } catch (Exception ignored) {
@@ -207,7 +207,6 @@ public class MainActivity extends BridgeActivity {
                 boolean skipAutoListen = intent.getBooleanExtra(EXTRA_SKIP_AUTO_LISTEN, false)
                     || AudioCoordinator.getInstance(this).isBackgroundBubbleMicOwned();
 
-                // Allow Liquid 3D Assistant UI over lock screen ONLY when locked, without bypassing PIN/biometrics.
                 setLockScreenOverlayActive(isLocked);
 
                 if (pendingVoiceCmd != null && !pendingVoiceCmd.trim().isEmpty()) {
@@ -260,7 +259,6 @@ public class MainActivity extends BridgeActivity {
                 startService(serviceIntent);
             }
         } catch (Exception ignored) {
-            // Avoid ForegroundServiceStartNotAllowedException / SecurityException crash on first install or strict OEM ROMs
         }
     }
 
@@ -285,7 +283,6 @@ public class MainActivity extends BridgeActivity {
             if (initialized != null) {
                 return true;
             }
-            // Fallback when google-services.json was not compiled for this package so FirebaseAuthenticationPlugin.load() never fails
             android.content.SharedPreferences capPrefs = getSharedPreferences("CapacitorStorage", MODE_PRIVATE);
             String rawWebCfg = capPrefs.getString("vl_firebase_web_config_v1", null);
             String apiKey = "";
