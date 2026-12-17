@@ -319,7 +319,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
     public boolean shouldSuppressWakeAudio() {
         if (wakeListenerPaused
             || !AiForegroundService.isWakeWordListeningActive()
-            || AiForegroundService.isMediaPlayingActive()
             || mediaPlayingBusy
             || commandMicBusy
             || micMode != MicMode.IDLE
@@ -1931,5 +1930,5 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             activeRecognizer = null;
         }
     }
-                        }
-                        
+                    }
+            
