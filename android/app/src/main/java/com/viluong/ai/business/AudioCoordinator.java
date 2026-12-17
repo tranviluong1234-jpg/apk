@@ -30,22 +30,10 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
 
-/**
- * Unified thread-safe Audio & Voice Coordinator for VĨ LƯƠNG Ai BUSINESS.
- *
- * Responsibilities:
- * 1. Own a single SpeechRecognizer instance across the entire app (no parallel SpeechRecognizer collisions).
- * 2. Coordinate Microphone (Wake Word & Active Command) and NotificationListenerService in parallel:
- *    - Incoming notifications NEVER stop an active microphone or restart SpeechRecognizer.
- *    - Notification speech waits safely in FIFO queue while assistant mic or assistant TTS is busy.
- * 3. Reuse a single shared TextToSpeech engine with AudioFocus + UtteranceProgressListener + watchdog.
- * 4. Prevent self-echo (pauses wake noise-gate / wake recognition while native or JS TTS is speaking),
- *    then cleanly restores wake listening state once TTS finishes.
- */
 public final class AudioCoordinator implements TextToSpeech.OnInitListener {
     private static final String TAG = "AudioCoordinator";
     private static final String DIAG_TAG = "ViLuongMicDiag";
-    private static final long POST_TTS_ECHO_COOLDOWN_MS = 400L;
+    private static final long POST_TTS_ECHO_COOLDOWN_MS = 600L;
     private static final long JS_TTS_WATCHDOG_MS = 28000L;
 
     public enum MicMode {
@@ -185,10 +173,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         return instance;
     }
 
-    // -------------------------------------------------------------------------
-    // State Accessors & Lifecycle Hooks
-    // -------------------------------------------------------------------------
-
     public MicMode getMicMode() {
         return micMode;
     }
@@ -211,7 +195,7 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         if (processingBusy) {
             return AssistantAudioState.PROCESSING;
         }
-        if (mediaPlayingBusy) {
+        if (mediaPlayingBusy || isSystemMusicActive()) {
             return AssistantAudioState.PLAYING_MEDIA;
         }
         return AssistantAudioState.IDLE;
@@ -223,6 +207,15 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
 
     public void setMediaPlayingState(boolean playing) {
         this.mediaPlayingBusy = playing;
+    }
+
+    private boolean isSystemMusicActive() {
+        try {
+            AudioManager am = (AudioManager) appContext.getSystemService(Context.AUDIO_SERVICE);
+            return am != null && am.isMusicActive();
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     public boolean isTtsReady() {
@@ -320,6 +313,7 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         if (wakeListenerPaused
             || !AiForegroundService.isWakeWordListeningActive()
             || mediaPlayingBusy
+            || isSystemMusicActive()
             || commandMicBusy
             || micMode != MicMode.IDLE
             || wakeReleasePendingForSpeech) {
@@ -345,16 +339,16 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             return 0L;
         }
         long elapsed = nowMs - lastWakeNoMatchAtMs;
-        if (elapsed > 20000L) {
+        if (elapsed > 30000L) {
             return 0L;
         }
         long cooldownMs;
         if (consecutiveWakeNoMatchCount >= 5) {
-            cooldownMs = 2800L;
+            cooldownMs = 15000L;
         } else if (consecutiveWakeNoMatchCount >= 2) {
-            cooldownMs = 1400L;
+            cooldownMs = 10000L;
         } else {
-            cooldownMs = 600L;
+            cooldownMs = 6000L;
         }
         return Math.max(0L, cooldownMs - elapsed);
     }
@@ -413,10 +407,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             }
         });
     }
-
-    // -------------------------------------------------------------------------
-    // Unified TextToSpeech Engine & Priority/Notification Queue
-    // -------------------------------------------------------------------------
 
     private void clearTtsInitWatchdogOnMain() {
         if (ttsInitWatchdogRunnable != null) {
@@ -1344,10 +1334,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Unified Single-Instance SpeechRecognizer (Wake Word & Active Command)
-    // -------------------------------------------------------------------------
-
     public void startCommandRecognition(CommandSpeechCallback callback) {
         startCommandRecognitionInternal(callback, false);
     }
@@ -1377,7 +1363,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                 if (hadCommand) {
                     destroyActiveRecognizerOnMain();
                     micMode = MicMode.IDLE;
-                    abandonAudioFocus();
                     logMicStep(prevSid, 12, "activity_destroy_cleanup", "recognizer destroyed on UI thread");
                 }
             }
@@ -1407,8 +1392,7 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             if (nativeTtsSpeaking) {
                 stopCurrentUtteranceOnlyOnMain();
             }
-            abandonAudioFocus();
-            logMicStep(0L, 3, "tts_stopped_and_focus_abandoned", "nativeSpeaking=" + nativeTtsSpeaking);
+            logMicStep(0L, 3, "tts_stopped", "nativeSpeaking=" + nativeTtsSpeaking);
 
             boolean recAvailable = SpeechRecognizer.isRecognitionAvailable(appContext);
             logMicStep(0L, 4, "recognition_available_check", "available=" + recAvailable);
@@ -1499,9 +1483,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                         if (callback != null) {
                             callback.onError(error);
                         }
-                        if (!nativeTtsSpeaking && assistantQueue.isEmpty() && notificationQueue.isEmpty()) {
-                            abandonAudioFocus();
-                        }
                         scheduleDrainSpeechQueue();
                     }
 
@@ -1521,9 +1502,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                         if (callback != null) {
                             callback.onResult(text);
                             callback.onEnded();
-                        }
-                        if (!nativeTtsSpeaking && assistantQueue.isEmpty() && notificationQueue.isEmpty()) {
-                            abandonAudioFocus();
                         }
                         scheduleDrainSpeechQueue();
                     }
@@ -1565,7 +1543,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
                 commandMicBusy = false;
                 commandOwnedByBackgroundBubble = false;
                 micMode = MicMode.IDLE;
-                abandonAudioFocus();
                 if (callback != null) {
                     callback.onError(SpeechRecognizer.ERROR_CLIENT);
                 }
@@ -1598,9 +1575,6 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             }
             if (wasCommand) {
                 logMicStep(prevSid, 12, "stopped_cleanup", "onlyBg=" + onlyIfBackgroundBubble);
-                if (!nativeTtsSpeaking && assistantQueue.isEmpty() && notificationQueue.isEmpty()) {
-                    abandonAudioFocus();
-                }
                 scheduleDrainSpeechQueue();
             }
         });
@@ -1930,5 +1904,5 @@ public final class AudioCoordinator implements TextToSpeech.OnInitListener {
             activeRecognizer = null;
         }
     }
-                    }
-            
+                }
+                
