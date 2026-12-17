@@ -3577,4 +3577,3 @@ public void getNativeDiagnosticsSnapshot(PluginCall call) {
     call.resolve(ret);
     }
     }
-}
