@@ -77,7 +77,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -86,10 +85,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -416,16 +413,21 @@ public class ViLuongBridgePlugin extends Plugin {
     }
 
     public static void emitMediaSessionAction(String action) {
-        emitMediaSessionAction(action, -1L);
+        emitMediaSessionAction(action, "music", -1L);
     }
 
     public static void emitMediaSessionAction(String action, long positionMs) {
+        emitMediaSessionAction(action, "music", positionMs);
+    }
+
+    public static void emitMediaSessionAction(String action, String channelKind, long positionMs) {
         if (action == null || action.trim().isEmpty()) return;
         ViLuongBridgePlugin inst = getLiveBridgeInstance();
         if (inst != null) {
             try {
                 JSObject data = new JSObject();
                 data.put("action", action.trim());
+                data.put("channelKind", (channelKind != null && !channelKind.trim().isEmpty()) ? channelKind.trim() : "music");
                 if (positionMs >= 0L) {
                     data.put("positionMs", positionMs);
                 }
@@ -910,7 +912,10 @@ public class ViLuongBridgePlugin extends Plugin {
         boolean playing = Boolean.TRUE.equals(call.getBoolean("playing", false));
         long positionMs = call.getLong("positionMs", 0L);
         long durationMs = call.getLong("durationMs", 0L);
-        AiForegroundService.updateMediaSessionState(getContext(), title, artist, playing, positionMs, durationMs);
+        boolean active = call.hasOption("active")
+            ? Boolean.TRUE.equals(call.getBoolean("active", true))
+            : (playing || (title != null && !title.trim().isEmpty()));
+        AiForegroundService.updateMediaSessionState(getContext(), active, playing, title, artist, positionMs, durationMs);
         JSObject ret = new JSObject();
         ret.put("ok", true);
         call.resolve(ret);
@@ -918,7 +923,7 @@ public class ViLuongBridgePlugin extends Plugin {
 
     @PluginMethod
     public void clearMediaSession(PluginCall call) {
-        AiForegroundService.clearMediaSessionState();
+        AiForegroundService.clearMediaSessionState(getContext());
         JSObject ret = new JSObject();
         ret.put("cleared", true);
         call.resolve(ret);
@@ -1457,7 +1462,6 @@ public class ViLuongBridgePlugin extends Plugin {
             false
         );
         AiForegroundService.hideOverlayBubble(getContext());
-        // Keep foreground service alive if notification listener is connected; mic capture is now completely off.
         if (!NotificationReaderService.isListenerConnected()) {
             try {
                 getContext().stopService(new Intent(getContext(), AiForegroundService.class));
@@ -1543,7 +1547,6 @@ public class ViLuongBridgePlugin extends Plugin {
                 call.resolve(ret);
                 return;
             }
-            // Official supported Android system dialog (never deprecated silent adapter.enable()).
             Intent enableIntent = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
             startActivityForResult(call, enableIntent, "bluetoothEnableResult");
         } catch (Exception e) {
@@ -2877,7 +2880,6 @@ public class ViLuongBridgePlugin extends Plugin {
         if (html == null || html.isEmpty()) return out;
         Set<String> seenIds = new HashSet<>();
 
-        // Primary extraction: walk balanced ytInitialData JSON block
         try {
             String[] markers = new String[]{"var ytInitialData = ", "window[\"ytInitialData\"] = "};
             String jsonStr = null;
@@ -2901,7 +2903,6 @@ public class ViLuongBridgePlugin extends Plugin {
         } catch (Exception ignored) {
         }
 
-        // Secondary fallback regex if ytInitialData structure varied
         if (out.length() == 0) {
             try {
                 Pattern p = Pattern.compile("\"videoRenderer\":\\{\"videoId\":\"([a-zA-Z0-9_-]{11})\".*?\"title\":\\{\"runs\":\\[\\{\"text\":\"((?:\\\\.|[^\"\\\\])*)\"");
@@ -3410,170 +3411,172 @@ public class ViLuongBridgePlugin extends Plugin {
         ret.put("ok", true);
         call.resolve(ret);
     }
-        @PluginMethod
-@SuppressLint("MissingPermission")
-public void getNativeDiagnosticsSnapshot(PluginCall call) {
-    JSObject ret = new JSObject();
-    try {
-        Context ctx = getContext();
-        ret.put("ok", true);
-        ret.put("timestamp", System.currentTimeMillis());
-        ret.put("applicationId", ctx.getPackageName());
-        ret.put("webViewBridgeAlive", isWebViewBridgeAlive());
-        ret.put("appInForeground", isAppInForeground());
 
-        boolean notifListener = isNotifListenerEnabledInternal();
-        boolean postNotif = isPostNotificationsGrantedInternal();
-        boolean mic = ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
-        boolean battery = isBatteryIgnoredInternal();
-        boolean overlay = isOverlayGrantedInternal();
-        boolean gps = isLocationGrantedInternal();
-        boolean contactsSms = isContactsAndSmsGrantedInternal();
-
-        JSObject perms = new JSObject();
-        perms.put("notifications", notifListener && postNotif);
-        perms.put("notificationListener", notifListener);
-        perms.put("postNotifications", postNotif);
-        perms.put("microphone", mic);
-        perms.put("background247", battery);
-        perms.put("batteryUnrestricted", battery);
-        perms.put("lockScreen", overlay);
-        perms.put("overlay", overlay);
-        perms.put("gps", gps);
-        perms.put("gpsPermanentlyDenied", !gps && isLocationPermanentlyDeniedInternal());
-        perms.put("installedApps", true);
-        perms.put("contactsAndSms", contactsSms);
-        ret.put("permissions", perms);
-
-        ret.put("microphone", mic);
-        ret.put("overlay", overlay);
-        ret.put("gps", gps);
-        ret.put("batteryUnrestricted", battery);
-        ret.put("notificationListener", notifListener);
-        ret.put("postNotifications", postNotif);
-        ret.put("contactsAndSms", contactsSms);
-
-        KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
-        boolean locked = km != null && km.isKeyguardLocked();
-        JSObject device = new JSObject();
-        device.put("locked", locked);
-        device.put("isLocked", locked);
-        device.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
-        device.put("brand", Build.BRAND != null ? Build.BRAND : "");
-        device.put("model", Build.MODEL != null ? Build.MODEL : "");
-        device.put("androidVersion", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "");
-        device.put("sdkInt", Build.VERSION.SDK_INT);
-        device.put("isHonorOrHuawei", isHonorOrHuaweiDevice());
-        ret.put("device", device);
-        ret.put("isLocked", locked);
-
-        JSObject assistant = new JSObject();
-        assistant.put("isDefault", isDefaultAssistantHeldInternal());
-        assistant.put("assistantSetting", readSecureSettingSafe("assistant"));
-        assistant.put("voiceInteractionSetting", readSecureSettingSafe("voice_interaction_service"));
-        ret.put("assistant", assistant);
-        ret.put("isDefaultAssistant", isDefaultAssistantHeldInternal());
-
-        AiForegroundService.loadConfig(ctx);
-        JSObject runtime = new JSObject();
-        runtime.put("serviceRunning", AiForegroundService.isServiceRunning());
-        runtime.put("micFgsActive", AiForegroundService.isMicForegroundTypeActive());
-        runtime.put("assistantEnabled", AiForegroundService.assistantMasterEnabled);
-        runtime.put("lockScreenEnabled", AiForegroundService.lockScreenAssistantEnabled);
-        runtime.put("wakeMicEnabled", AiForegroundService.wakeWordMasterEnabled);
-        runtime.put("micPaused", AiForegroundService.micManuallyPaused);
-        runtime.put("inPocketPaused", AiForegroundService.inPocketPaused);
-        runtime.put("pocketDetectionEnabled", AiForegroundService.pocketDetectionEnabled);
-        runtime.put("proximitySupported", AiForegroundService.isProximitySensorAvailable(ctx));
-        runtime.put("sensitivityBoost", AiForegroundService.sensitivityBoostPercent);
-        runtime.put("minNoiseDb", AiForegroundService.minNoiseDb);
-        runtime.put("silenceTimeoutMs", AiForegroundService.bubbleSilenceTimeoutMs);
-        runtime.put("customWakeWord", AiForegroundService.customWakeWord != null ? AiForegroundService.customWakeWord : "");
-        runtime.put("notificationListenerConnected", NotificationReaderService.isListenerConnected());
-        runtime.put("floatingBubbleVisible", FloatingBubbleService.isOverlayVisible());
-        runtime.put("floatingBubbleActive", FloatingBubbleService.isSessionActive());
-        runtime.put("floatingBubbleSessionId", FloatingBubbleService.getCurrentSessionId());
-        runtime.put("floatingBubbleState", FloatingBubbleService.getCurrentState().name().toLowerCase(Locale.ROOT));
-        runtime.put("speechActive", isSpeechActive);
-        ret.put("runtime", runtime);
-        ret.put("serviceRunning", AiForegroundService.isServiceRunning());
-        ret.put("micFgsActive", AiForegroundService.isMicForegroundTypeActive());
-        ret.put("notificationListenerConnected", NotificationReaderService.isListenerConnected());
-
-        AudioCoordinator coordinator = AudioCoordinator.getInstance(ctx);
-        JSObject audio = new JSObject();
-        audio.put("audioState", coordinator.getAudioState().name());
-        audio.put("micMode", coordinator.getMicMode().name());
-        audio.put("commandMicBusy", coordinator.isCommandMicBusy());
-        audio.put("nativeTtsSpeaking", coordinator.isNativeTtsSpeaking());
-        audio.put("jsTtsSpeaking", coordinator.isJsTtsSpeaking());
-        audio.put("ttsReady", coordinator.isTtsReady());
-        audio.put("lastTtsError", coordinator.getLastTtsError() != null ? coordinator.getLastTtsError() : "");
-        audio.put("notificationQueueSize", coordinator.getNotificationQueueSize());
-        audio.put("assistantQueueSize", coordinator.getAssistantQueueSize());
-        ret.put("audio", audio);
-
-        JSObject bt = new JSObject();
+    @PluginMethod
+    @SuppressLint("MissingPermission")
+    public void getNativeDiagnosticsSnapshot(PluginCall call) {
+        JSObject ret = new JSObject();
         try {
-            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
-            boolean permGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S
-                || ctx.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
-            bt.put("supported", adapter != null);
-            bt.put("permissionGranted", permGranted);
-            bt.put("enabled", adapter != null && permGranted && adapter.isEnabled());
-        } catch (Exception e) {
-            bt.put("supported", false);
-            bt.put("enabled", false);
-            bt.put("permissionGranted", false);
-            bt.put("error", e.getMessage() != null ? e.getMessage() : "");
-        }
-        ret.put("bluetooth", bt);
+            Context ctx = getContext();
+            ret.put("ok", true);
+            ret.put("timestamp", System.currentTimeMillis());
+            ret.put("applicationId", ctx.getPackageName());
+            ret.put("webViewBridgeAlive", isWebViewBridgeAlive());
+            ret.put("appInForeground", isAppInForeground());
 
-        JSObject firebase = new JSObject();
-        boolean pluginClassPresent = false;
-        try {
-            Class.forName("io.capawesome.capacitorjs.plugins.firebase.authentication.FirebaseAuthenticationPlugin");
-            pluginClassPresent = true;
-        } catch (Throwable ignored) {
-        }
-        boolean pluginRegisteredInBridge = false;
-        try {
-            pluginRegisteredInBridge = getBridge() != null && getBridge().getPlugin("FirebaseAuthentication") != null;
-        } catch (Throwable ignored) {
-        }
-        int googleAppIdRes = ctx.getResources().getIdentifier("google_app_id", "string", ctx.getPackageName());
-        int webClientIdRes = ctx.getResources().getIdentifier("default_web_client_id", "string", ctx.getPackageName());
-        int projectIdRes = ctx.getResources().getIdentifier("project_id", "string", ctx.getPackageName());
-        String androidProjectId = projectIdRes != 0 ? ctx.getString(projectIdRes) : "";
-        boolean firebaseInitialized = false;
-        try {
-            Class<?> firebaseAppCls = Class.forName("com.google.firebase.FirebaseApp");
-            Object apps = firebaseAppCls.getMethod("getApps", Context.class).invoke(null, ctx);
-            if (apps instanceof List && !((List<?>) apps).isEmpty()) {
-                firebaseInitialized = true;
-                if (androidProjectId == null || androidProjectId.trim().isEmpty()) {
-                    Object defaultApp = ((List<?>) apps).get(0);
-                    Object opts = defaultApp.getClass().getMethod("getOptions").invoke(defaultApp);
-                    Object pid = opts.getClass().getMethod("getProjectId").invoke(opts);
-                    if (pid != null) {
-                        androidProjectId = String.valueOf(pid);
+            boolean notifListener = isNotifListenerEnabledInternal();
+            boolean postNotif = isPostNotificationsGrantedInternal();
+            boolean mic = ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+            boolean battery = isBatteryIgnoredInternal();
+            boolean overlay = isOverlayGrantedInternal();
+            boolean gps = isLocationGrantedInternal();
+            boolean contactsSms = isContactsAndSmsGrantedInternal();
+
+            JSObject perms = new JSObject();
+            perms.put("notifications", notifListener && postNotif);
+            perms.put("notificationListener", notifListener);
+            perms.put("postNotifications", postNotif);
+            perms.put("microphone", mic);
+            perms.put("background247", battery);
+            perms.put("batteryUnrestricted", battery);
+            perms.put("lockScreen", overlay);
+            perms.put("overlay", overlay);
+            perms.put("gps", gps);
+            perms.put("gpsPermanentlyDenied", !gps && isLocationPermanentlyDeniedInternal());
+            perms.put("installedApps", true);
+            perms.put("contactsAndSms", contactsSms);
+            ret.put("permissions", perms);
+
+            ret.put("microphone", mic);
+            ret.put("overlay", overlay);
+            ret.put("gps", gps);
+            ret.put("batteryUnrestricted", battery);
+            ret.put("notificationListener", notifListener);
+            ret.put("postNotifications", postNotif);
+            ret.put("contactsAndSms", contactsSms);
+
+            KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+            boolean locked = km != null && km.isKeyguardLocked();
+            JSObject device = new JSObject();
+            device.put("locked", locked);
+            device.put("isLocked", locked);
+            device.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "");
+            device.put("brand", Build.BRAND != null ? Build.BRAND : "");
+            device.put("model", Build.MODEL != null ? Build.MODEL : "");
+            device.put("androidVersion", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "");
+            device.put("sdkInt", Build.VERSION.SDK_INT);
+            device.put("isHonorOrHuawei", isHonorOrHuaweiDevice());
+            ret.put("device", device);
+            ret.put("isLocked", locked);
+
+            JSObject assistant = new JSObject();
+            assistant.put("isDefault", isDefaultAssistantHeldInternal());
+            assistant.put("assistantSetting", readSecureSettingSafe("assistant"));
+            assistant.put("voiceInteractionSetting", readSecureSettingSafe("voice_interaction_service"));
+            ret.put("assistant", assistant);
+            ret.put("isDefaultAssistant", isDefaultAssistantHeldInternal());
+
+            AiForegroundService.loadConfig(ctx);
+            JSObject runtime = new JSObject();
+            runtime.put("serviceRunning", AiForegroundService.isServiceRunning());
+            runtime.put("micFgsActive", AiForegroundService.isMicForegroundTypeActive());
+            runtime.put("assistantEnabled", AiForegroundService.assistantMasterEnabled);
+            runtime.put("lockScreenEnabled", AiForegroundService.lockScreenAssistantEnabled);
+            runtime.put("wakeMicEnabled", AiForegroundService.wakeWordMasterEnabled);
+            runtime.put("micPaused", AiForegroundService.micManuallyPaused);
+            runtime.put("inPocketPaused", AiForegroundService.inPocketPaused);
+            runtime.put("pocketDetectionEnabled", AiForegroundService.pocketDetectionEnabled);
+            runtime.put("proximitySupported", AiForegroundService.isProximitySensorAvailable(ctx));
+            runtime.put("sensitivityBoost", AiForegroundService.sensitivityBoostPercent);
+            runtime.put("minNoiseDb", AiForegroundService.minNoiseDb);
+            runtime.put("silenceTimeoutMs", AiForegroundService.bubbleSilenceTimeoutMs);
+            runtime.put("customWakeWord", AiForegroundService.customWakeWord != null ? AiForegroundService.customWakeWord : "");
+            runtime.put("notificationListenerConnected", NotificationReaderService.isListenerConnected());
+            runtime.put("floatingBubbleVisible", FloatingBubbleService.isOverlayVisible());
+            runtime.put("floatingBubbleActive", FloatingBubbleService.isSessionActive());
+            runtime.put("floatingBubbleSessionId", FloatingBubbleService.getCurrentSessionId());
+            runtime.put("floatingBubbleState", FloatingBubbleService.getCurrentState().name().toLowerCase(Locale.ROOT));
+            runtime.put("speechActive", isSpeechActive);
+            ret.put("runtime", runtime);
+            ret.put("serviceRunning", AiForegroundService.isServiceRunning());
+            ret.put("micFgsActive", AiForegroundService.isMicForegroundTypeActive());
+            ret.put("notificationListenerConnected", NotificationReaderService.isListenerConnected());
+
+            AudioCoordinator coordinator = AudioCoordinator.getInstance(ctx);
+            JSObject audio = new JSObject();
+            audio.put("audioState", coordinator.getAudioState().name());
+            audio.put("micMode", coordinator.getMicMode().name());
+            audio.put("commandMicBusy", coordinator.isCommandMicBusy());
+            audio.put("nativeTtsSpeaking", coordinator.isNativeTtsSpeaking());
+            audio.put("jsTtsSpeaking", coordinator.isJsTtsSpeaking());
+            audio.put("ttsReady", coordinator.isTtsReady());
+            audio.put("lastTtsError", coordinator.getLastTtsError() != null ? coordinator.getLastTtsError() : "");
+            audio.put("notificationQueueSize", coordinator.getNotificationQueueSize());
+            audio.put("assistantQueueSize", coordinator.getAssistantQueueSize());
+            ret.put("audio", audio);
+
+            JSObject bt = new JSObject();
+            try {
+                BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+                boolean permGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                    || ctx.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+                bt.put("supported", adapter != null);
+                bt.put("permissionGranted", permGranted);
+                bt.put("enabled", adapter != null && permGranted && adapter.isEnabled());
+            } catch (Exception e) {
+                bt.put("supported", false);
+                bt.put("enabled", false);
+                bt.put("permissionGranted", false);
+                bt.put("error", e.getMessage() != null ? e.getMessage() : "");
+            }
+            ret.put("bluetooth", bt);
+
+            JSObject firebase = new JSObject();
+            boolean pluginClassPresent = false;
+            try {
+                Class.forName("io.capawesome.capacitorjs.plugins.firebase.authentication.FirebaseAuthenticationPlugin");
+                pluginClassPresent = true;
+            } catch (Throwable ignored) {
+            }
+            boolean pluginRegisteredInBridge = false;
+            try {
+                pluginRegisteredInBridge = getBridge() != null && getBridge().getPlugin("FirebaseAuthentication") != null;
+            } catch (Throwable ignored) {
+            }
+            int googleAppIdRes = ctx.getResources().getIdentifier("google_app_id", "string", ctx.getPackageName());
+            int webClientIdRes = ctx.getResources().getIdentifier("default_web_client_id", "string", ctx.getPackageName());
+            int projectIdRes = ctx.getResources().getIdentifier("project_id", "string", ctx.getPackageName());
+            String androidProjectId = projectIdRes != 0 ? ctx.getString(projectIdRes) : "";
+            boolean firebaseInitialized = false;
+            try {
+                Class<?> firebaseAppCls = Class.forName("com.google.firebase.FirebaseApp");
+                Object apps = firebaseAppCls.getMethod("getApps", Context.class).invoke(null, ctx);
+                if (apps instanceof List && !((List<?>) apps).isEmpty()) {
+                    firebaseInitialized = true;
+                    if (androidProjectId == null || androidProjectId.trim().isEmpty()) {
+                        Object defaultApp = ((List<?>) apps).get(0);
+                        Object opts = defaultApp.getClass().getMethod("getOptions").invoke(defaultApp);
+                        Object pid = opts.getClass().getMethod("getProjectId").invoke(opts);
+                        if (pid != null) {
+                            androidProjectId = String.valueOf(pid);
+                        }
                     }
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
-        }
-        firebase.put("pluginClassPresent", pluginClassPresent);
-        firebase.put("pluginRegisteredInBridge", pluginRegisteredInBridge);
-        firebase.put("googleServicesConfigured", googleAppIdRes != 0);
-        firebase.put("defaultWebClientIdPresent", webClientIdRes != 0);
-        firebase.put("firebaseAppInitialized", firebaseInitialized);
-        firebase.put("androidProjectId", androidProjectId != null ? androidProjectId : "");
-        ret.put("firebase", firebase);
+            firebase.put("pluginClassPresent", pluginClassPresent);
+            firebase.put("pluginRegisteredInBridge", pluginRegisteredInBridge);
+            firebase.put("googleServicesConfigured", googleAppIdRes != 0);
+            firebase.put("defaultWebClientIdPresent", webClientIdRes != 0);
+            firebase.put("firebaseAppInitialized", firebaseInitialized);
+            firebase.put("androidProjectId", androidProjectId != null ? androidProjectId : "");
+            ret.put("firebase", firebase);
 
-    } catch (Throwable t) {
-        ret.put("ok", false);
-        ret.put("error", t.getMessage() != null ? t.getMessage() : "diagnostics_failed");
+        } catch (Throwable t) {
+            ret.put("ok", false);
+            ret.put("error", t.getMessage() != null ? t.getMessage() : "diagnostics_failed");
+        }
+        call.resolve(ret);
     }
-    call.resolve(ret);
-    }
-    }
+        }
+                
