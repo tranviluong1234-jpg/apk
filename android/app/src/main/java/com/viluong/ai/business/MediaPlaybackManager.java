@@ -67,28 +67,29 @@ public final class MediaPlaybackManager {
     private PowerManager.WakeLock mediaWakeLock;
     private WifiManager.WifiLock mediaWifiLock;
     private volatile boolean hasMediaAudioFocus = false;
-    private final AudioManager.OnAudioFocusChangeListener mediaFocusListener = focusChange -> {
-        if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
-            hasMediaAudioFocus = false;
-            if (sessionActive && playing) {
-                NativeDiagnostics.record(
-                    appContext,
-                    "media_background",
-                    "MediaPlaybackManager.audioFocus",
-                    "audio_focus_loss",
-                    "WARN",
-                    "Received permanent AUDIOFOCUS_LOSS — pausing media playback.",
-                    "AUDIOFOCUS_LOSS"
-                );
-                dispatchActionToJs("pause", -1L);
-            }
-        } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
-            hasMediaAudioFocus = true;
-        }
-    };
+    private AudioManager.OnAudioFocusChangeListener mediaFocusListener;
 
     private MediaPlaybackManager(Context context) {
         this.appContext = context.getApplicationContext();
+        this.mediaFocusListener = focusChange -> {
+            if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+                hasMediaAudioFocus = false;
+                if (sessionActive && playing) {
+                    NativeDiagnostics.record(
+                        appContext,
+                        "media_background",
+                        "MediaPlaybackManager.audioFocus",
+                        "audio_focus_loss",
+                        "WARN",
+                        "Received permanent AUDIOFOCUS_LOSS — pausing media playback.",
+                        "AUDIOFOCUS_LOSS"
+                    );
+                    dispatchActionToJs("pause", -1L);
+                }
+            } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+                hasMediaAudioFocus = true;
+            }
+        };
         mainHandler.post(this::ensureSessionAndChannelOnMain);
     }
 
