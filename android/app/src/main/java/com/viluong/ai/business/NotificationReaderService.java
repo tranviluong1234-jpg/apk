@@ -30,10 +30,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -384,13 +382,9 @@ public class NotificationReaderService extends NotificationListenerService {
     }
 
     private void purgeExpiredDedupeEntries(long now) {
-        Iterator> it = recentMessageCache.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<String, Long> entry = it.next();
-            if (entry.getValue() == null || (now - entry.getValue()) >= DEDUPE_WINDOW_MS) {
-                it.remove();
-            }
-        }
+        recentMessageCache.entrySet().removeIf(entry ->
+            entry.getValue() == null || (now - entry.getValue()) >= DEDUPE_WINDOW_MS
+        );
     }
 
     private static class ExtractedContent {
@@ -714,13 +708,9 @@ public class NotificationReaderService extends NotificationListenerService {
         }
 
         long now = System.currentTimeMillis();
-        Iterator> it = activeIncomingCalls.entrySet().iterator();
-        while (it.hasNext()) {
-            Map.Entry<String, Long> e = it.next();
-            if (e.getValue() == null || (now - e.getValue()) > 25000L) {
-                it.remove();
-            }
-        }
+        activeIncomingCalls.entrySet().removeIf(entry ->
+            entry.getValue() == null || (now - entry.getValue()) > 25000L
+        );
         String callSig = pkg + "|" + stripAccentsLower(callerDisplay);
         Long prevCallTs = activeIncomingCalls.get(callSig);
         if (prevCallTs != null && (now - prevCallTs) < 25000L) {
