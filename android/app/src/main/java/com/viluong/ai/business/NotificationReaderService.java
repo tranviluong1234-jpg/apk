@@ -74,7 +74,6 @@ public class NotificationReaderService extends NotificationListenerService {
     private static volatile NotificationReaderService activeInstance;
     private static volatile boolean listenerConnected = false;
 
-    // Deduplication cache: key = notifId + "|" + text -> timestamp. Expired after 3 seconds.
     private final ConcurrentHashMap<String, Long> recentMessageCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> activeIncomingCalls = new ConcurrentHashMap<>();
     private final Set<String> activeCallNotifKeys = ConcurrentHashMap.newKeySet();
@@ -107,7 +106,6 @@ public class NotificationReaderService extends NotificationListenerService {
             return;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !ViLuongBridgePlugin.isAppInForeground()) {
-            // NotificationListenerService is already system-bound; forcing startForegroundService from background on Android 12+ throws ForegroundServiceStartNotAllowedException.
             return;
         }
         try {
@@ -386,7 +384,7 @@ public class NotificationReaderService extends NotificationListenerService {
     }
 
     private void purgeExpiredDedupeEntries(long now) {
-        Iterator<Map.Entry<String, Long>> it = recentMessageCache.entrySet().iterator();
+        Iterator> it = recentMessageCache.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<String, Long> entry = it.next();
             if (entry.getValue() == null || (now - entry.getValue()) >= DEDUPE_WINDOW_MS) {
@@ -424,7 +422,6 @@ public class NotificationReaderService extends NotificationListenerService {
             out.sender = titleSeq.toString().trim();
         }
 
-        // 1. Check MessagingStyle messages (Messenger & Zalo use this for multi-message threads)
         try {
             Parcelable[] messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
             if (messages != null && messages.length > 0) {
@@ -455,7 +452,6 @@ public class NotificationReaderService extends NotificationListenerService {
         } catch (Exception ignored) {
         }
 
-        // 2. Fallback to EXTRA_BIG_TEXT / EXTRA_TEXT / EXTRA_TEXT_LINES / EXTRA_SUB_TEXT / tickerText
         if (out.message.isEmpty()) {
             CharSequence bigTextSeq = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
             CharSequence textSeq = extras.getCharSequence(Notification.EXTRA_TEXT);
@@ -611,13 +607,13 @@ public class NotificationReaderService extends NotificationListenerService {
         }
 
         Bundle extras = notification.extras;
-        if (extras != null && extras.getBoolean(Notification.EXTRA_USES_CHRONOMETER, false)) {
+        if (extras != null && (extras.getBoolean("android.usesChronometer", false)
+            || extras.getBoolean("android.app.extra.USES_CHRONOMETER", false))) {
             AudioCoordinator.getInstance(this).stopIncomingCallAnnouncement();
             return;
         }
         if (Build.VERSION.SDK_INT >= 31 && extras != null && extras.containsKey("android.callType")) {
             int callType = extras.getInt("android.callType", -1);
-            // CallStyle.CALL_TYPE_INCOMING == 1, CALL_TYPE_ONGOING == 2, CALL_TYPE_SCREENING == 3
             if (callType != -1 && callType != 1) {
                 if (callType == 2) {
                     AudioCoordinator.getInstance(this).stopIncomingCallAnnouncement();
@@ -643,7 +639,6 @@ public class NotificationReaderService extends NotificationListenerService {
         String body = content.message != null ? content.message.trim() : "";
         String combinedNoAccent = stripAccentsLower(callerRaw + " " + body);
 
-        // Skip connected / outgoing / tap-to-return-to-call indicators
         if (combinedNoAccent.contains("dang trong cuoc goi")
             || combinedNoAccent.contains("ongoing call")
             || combinedNoAccent.contains("quay lai cuoc goi")
@@ -686,7 +681,6 @@ public class NotificationReaderService extends NotificationListenerService {
         Set<String> disabled = loadDisabledPackages();
         if (disabled.contains(pkg)) return;
 
-        // Clean generic call status strings so we isolate the caller name/number
         String candidateCaller = callerRaw;
         if (candidateCaller.isEmpty() || "Thông báo".equals(candidateCaller)
             || stripAccentsLower(candidateCaller).equals("cuoc goi den")
@@ -720,7 +714,7 @@ public class NotificationReaderService extends NotificationListenerService {
         }
 
         long now = System.currentTimeMillis();
-        Iterator<Map.Entry<String, Long>> it = activeIncomingCalls.entrySet().iterator();
+        Iterator> it = activeIncomingCalls.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<String, Long> e = it.next();
             if (e.getValue() == null || (now - e.getValue()) > 25000L) {
@@ -788,7 +782,6 @@ public class NotificationReaderService extends NotificationListenerService {
             return;
         }
 
-        // Skip persistent ongoing foreground service / non-call active bars
         if ((notification.flags & Notification.FLAG_ONGOING_EVENT) != 0) return;
         if ((notification.flags & Notification.FLAG_FOREGROUND_SERVICE) != 0) return;
 
@@ -797,7 +790,6 @@ public class NotificationReaderService extends NotificationListenerService {
         String sender = content.sender;
         if (message.isEmpty()) return;
 
-        // Skip bare group summary headers (e.g. "2 tin nhắn mới") unless it carries concrete message content
         if ((notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0 && !content.hasConcreteMessage) {
             return;
         }
@@ -843,10 +835,8 @@ public class NotificationReaderService extends NotificationListenerService {
         int notifId = sbn.getId();
         long postTime = sbn.getPostTime() > 0 ? sbn.getPostTime() : now;
 
-        // Purge expired entries >= 3 seconds before checking dedupe
         purgeExpiredDedupeEntries(now);
 
-        // Deduplicate ONLY within 3 seconds for the SAME package + notification id + text
         String dedupeKey = pkg + "|" + notifId + "|" + message;
         Long prevTs = recentMessageCache.get(dedupeKey);
         if (prevTs != null && (now - prevTs) < DEDUPE_WINDOW_MS) {
@@ -857,10 +847,8 @@ public class NotificationReaderService extends NotificationListenerService {
             mainHandler.postDelayed(() -> recentMessageCache.remove(dedupeKey, now), DEDUPE_WINDOW_MS);
         }
 
-        // Keep foreground service alive so NotificationListenerService is never killed
         ensureForegroundServiceAlive(this);
 
-        // Every notification MUST have its own unique key = packageName + id + postTime + text
         String uniqueKey = pkg + "|" + notifId + "|" + postTime + "|" + message;
 
         String displayContent = (!sender.isEmpty() && !"Thông báo".equals(sender) && !sender.equals(appName))
@@ -879,7 +867,6 @@ public class NotificationReaderService extends NotificationListenerService {
         boolean suppressedByDnd = shouldSuppressSpeechForDnd(this);
         boolean willSpeakNative = ttsEnabled && !suppressedByDnd;
 
-        // Emit to WebView/JS immediately in parallel whether app is foreground, background, or locked
         ViLuongBridgePlugin.emitNotificationEvent(
             uniqueKey,
             notifId,
@@ -892,8 +879,6 @@ public class NotificationReaderService extends NotificationListenerService {
             willSpeakNative
         );
 
-        // Route full notification text through AudioCoordinator FIFO chunked queue.
-        // Respects Android Do Not Disturb unless user explicitly enabled KEY_READ_DURING_DND.
         if (willSpeakNative) {
             AudioCoordinator coordinator = AudioCoordinator.getInstance(this);
             coordinator.enqueueNotificationSpeech(spoken, coordinator.isReplayBatchActive());
