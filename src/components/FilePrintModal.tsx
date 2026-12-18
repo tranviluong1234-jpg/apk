@@ -1,17 +1,16 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import React, { useEffect, useRef, useState } from 'react';
-import { SavedWifiPrinter } from '../types/app';
 import {
   getSavedBluetoothPrinter,
   getSavedWifiPrinter,
-  stripVietnameseForThermal,
+  SavedWifiPrinter,
 } from '../utils/bluetoothPrinter';
 import { registerBackModalHandler } from '../utils/backNavigation';
 import {
   isNativeAndroid,
-  nativePrintOverWifi,
-  nativePrintWithAndroidPrintManager,
+  nativePrintDocumentWithAndroid,
+  nativePrintWifiEscPos,
 } from '../utils/capacitorBridge';
 import { Icon3D } from './Icon3D';
 
@@ -28,6 +27,14 @@ type SupportedFileKind = 'pdf' | 'image' | 'text';
 type FilePaperSize = 'A4' | 'A5' | '58mm' | '80mm';
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
+
+function stripVietnameseForThermal(str: string): string {
+  return str
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D');
+}
 
 export const FilePrintModal: React.FC<FilePrintModalProps> = ({
   isOpen,
@@ -230,7 +237,7 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
           htmlContent = `<!doctype html><html><head><style>@page{size:${paperSize} ${orientation};margin:12mm;}</style></head><body style="margin:12px;">${copyBlocks}</body></html>`;
         }
 
-        const res = await nativePrintWithAndroidPrintManager({
+        const res = await nativePrintDocumentWithAndroid({
           title: fileName || 'ViLuong_File_Print',
           mimeType,
           base64Data: base64Data || undefined,
@@ -322,13 +329,13 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
       const singleCopy = stripVietnameseForThermal(rawTextContent);
       const payloadText =
         copies > 1
-          ? Array.from({ length: copies }).join('\n--- LIEN 2 ---\n').replace(/^(.*)$/gm, () => singleCopy)
+          ? Array.from({ length: copies }, () => singleCopy).join('\n--- LIEN 2 ---\n')
           : singleCopy;
       const port = Number(activeWifi?.port) || 9100;
-      const res = await nativePrintOverWifi({
+      const res = await nativePrintWifiEscPos({
         host,
         port,
-        text: copies > 1 ? Array.from({ length: copies }, () => singleCopy).join('\n--- LIEN 2 ---\n') : payloadText,
+        text: payloadText,
       });
       if (res.printed) {
         setStatusMsg(`Đã in thành công qua Wi-Fi (${host}:${port})`);
