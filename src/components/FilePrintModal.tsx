@@ -46,7 +46,7 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
   const [rawTextContent, setRawTextContent] = useState('');
   const [pdfPage, setPdfPage] = useState(1);
   const [pdfNumPages, setPdfNumPages] = useState(0);
-  const [pdfBase64, setPdfBase64] = useState('');
+  const [, setPdfBase64] = useState('');
 
   const [paperSize, setPaperSize] = useState<FilePaperSize>('A4');
   const [orientation, setOrientation] = useState<'portrait' | 'landscape'>('portrait');
@@ -135,7 +135,6 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
         setPdfNumPages(doc.numPages);
         setFileKind('pdf');
 
-        // Also store base64 for Android native printing
         const chunkSize = 0x8000;
         let binary = '';
         for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -176,7 +175,8 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
     setStatusMsg('');
     try {
       if (isNativeAndroid()) {
-        let base64Image = '';
+        let base64Data = '';
+        let mimeType = 'text/html';
         let htmlContent = '';
 
         if (fileKind === 'pdf' && pdfDocRef.current) {
@@ -204,7 +204,7 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
                 .join('')
             )
             .join('');
-          htmlContent = `<!doctype html><html><head><style>@page{margin:6mm;}body{margin:0;padding:0;}</style></head><body>${copyBlocks}</body></html>`;
+          htmlContent = `<!doctype html><html><head><style>@page{size:${paperSize} ${orientation};margin:6mm;}body{margin:0;padding:0;}</style></head><body>${copyBlocks}</body></html>`;
         } else if (fileKind === 'image' && imageDataUrl) {
           if (copies > 1) {
             const copyBlocks = Array.from({ length: copies })
@@ -213,9 +213,10 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
                   `<div style="${i > 0 ? 'page-break-before:always;' : ''}text-align:center;"><img src="${imageDataUrl}" style="max-width:100%;height:auto;"/></div>`
               )
               .join('');
-            htmlContent = `<!doctype html><html><head><style>@page{margin:6mm;}body{margin:0;padding:0;}</style></head><body>${copyBlocks}</body></html>`;
+            htmlContent = `<!doctype html><html><head><style>@page{size:${paperSize} ${orientation};margin:6mm;}body{margin:0;padding:0;}</style></head><body>${copyBlocks}</body></html>`;
           } else {
-            base64Image = imageDataUrl.split(',')[1] || '';
+            base64Data = imageDataUrl.split(',')[1] || '';
+            mimeType = imageDataUrl.includes('image/png') ? 'image/png' : 'image/jpeg';
           }
         } else if (fileKind === 'text') {
           const copyBlocks = Array.from({ length: copies })
@@ -226,15 +227,14 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
                   .replace(/</g, '&lt;')}</pre>`
             )
             .join('');
-          htmlContent = `<!doctype html><html><body style="margin:12px;">${copyBlocks}</body></html>`;
+          htmlContent = `<!doctype html><html><head><style>@page{size:${paperSize} ${orientation};margin:12mm;}</style></head><body style="margin:12px;">${copyBlocks}</body></html>`;
         }
 
         const res = await nativePrintWithAndroidPrintManager({
           title: fileName || 'ViLuong_File_Print',
-          html: htmlContent || undefined,
-          imageBase64: base64Image || undefined,
-          paperSize,
-          orientation,
+          mimeType,
+          base64Data: base64Data || undefined,
+          htmlContent: htmlContent || undefined,
         });
         if (res.started) {
           setStatusMsg(`Đã mở hộp thoại In hệ thống Android (${paperSize}, ${copies} bản).`);
@@ -245,7 +245,6 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
         return;
       }
 
-      // Browser web print in clean hidden iframe (no window.open popup blocker)
       const frame = document.createElement('iframe');
       frame.style.position = 'fixed';
       frame.style.right = '0';
@@ -307,7 +306,8 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
   };
 
   const handlePrintOverWifi = async () => {
-    if (!activeWifi?.ip) {
+    const host = activeWifi?.host?.trim();
+    if (!host) {
       setErrorMsg('Chưa cấu hình máy in Wi-Fi / LAN. Anh vào Cài đặt hoặc Chọn máy in Wi-Fi trước nhé.');
       return;
     }
@@ -319,15 +319,19 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
     setErrorMsg('');
     setStatusMsg('');
     try {
-      const cleanTxt = stripVietnameseForThermal(rawTextContent);
+      const singleCopy = stripVietnameseForThermal(rawTextContent);
+      const payloadText =
+        copies > 1
+          ? Array.from({ length: copies }).join('\n--- LIEN 2 ---\n').replace(/^(.*)$/gm, () => singleCopy)
+          : singleCopy;
+      const port = Number(activeWifi?.port) || 9100;
       const res = await nativePrintOverWifi({
-        ip: activeWifi.ip,
-        port: activeWifi.port || 9100,
-        text: cleanTxt,
-        copies,
+        host,
+        port,
+        text: copies > 1 ? Array.from({ length: copies }, () => singleCopy).join('\n--- LIEN 2 ---\n') : payloadText,
       });
       if (res.printed) {
-        setStatusMsg(`Đã in thành công qua Wi-Fi (${activeWifi.ip}:${activeWifi.port})`);
+        setStatusMsg(`Đã in thành công qua Wi-Fi (${host}:${port})`);
         onSpeakAction?.('Đã in tệp qua máy in Wi-Fi');
       } else {
         setErrorMsg(res.error || 'In qua máy in Wi-Fi chưa thành công.');
@@ -367,7 +371,6 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
           </button>
         </div>
 
-        {/* Picker trigger */}
         <div className="flex flex-wrap items-center gap-2.5">
           <input
             ref={fileInputRef}
@@ -390,7 +393,6 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
           )}
         </div>
 
-        {/* Options bar */}
         <div className="app-card-muted p-3 grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
           <label className="space-y-1">
             <span className="font-extrabold block">Khổ giấy</span>
@@ -439,7 +441,6 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
           </div>
         )}
 
-        {/* Preview */}
         {fileKind === 'pdf' && (
           <div className="app-card-muted p-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2 text-xs">
@@ -496,12 +497,11 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
           </div>
         )}
 
-        {/* Active Printer Info + Actions */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/40">
           <div className="text-[11px] app-text-muted space-y-0.5">
             {activeWifi && (
               <p>
-                Wi-Fi / LAN sẵn sàng: <strong>{activeWifi.name}</strong> ({activeWifi.ip}:{activeWifi.port})
+                Wi-Fi / LAN sẵn sàng: <strong>{activeWifi.name}</strong> ({activeWifi.host}:{activeWifi.port})
               </p>
             )}
             {activeBt && (
@@ -519,7 +519,7 @@ export const FilePrintModal: React.FC<FilePrintModalProps> = ({
                 onClick={() => void handlePrintOverWifi()}
                 className="btn-glass-secondary min-h-[42px] px-3.5 text-xs font-extrabold cursor-pointer disabled:opacity-50"
               >
-                In qua Wi-Fi ({activeWifi.ip})
+                In qua Wi-Fi ({activeWifi.host})
               </button>
             )}
             <button
