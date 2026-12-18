@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160">
+  <defs>
+    <linearGradient id="bgCafe" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#78350f"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+  </defs>
+  <rect width="160" height="160" rx="28" fill="url(#bgCafe)"/>
+  <path d="M64 30 Q58 42 64 52 M88 26 Q82 40 88 52" fill="none" stroke="#fef3c7" stroke-width="4.5" stroke-linecap="round"/>
+  <path d="M44 66 H110 V96 C110 116,96 128,77 128 C58 128,44 116,44 96 Z" fill="#fffbeb" stroke="#fde68a" stroke-width="3.5"/>
+  <path d="M110 74 H120 C128 74,132 80,132 88 C132 96,128 102,120 102 H110" fill="none" stroke="#fffbeb" stroke-width="6" stroke-linecap="round"/>
+  <ellipse cx="77" cy="68" rx="30" ry="7" fill="#92400e"/>
+  <rect x="34" y="130" width="88" height="8" rx="4" fill="#fef3c7"/>
+</svg>

@@ -133,6 +133,11 @@
     transition: all 0.25s ease;
   }
 
+  .app-input::placeholder {
+    color: var(--app-text-muted);
+    opacity: 0.65;
+  }
+
   .app-input:focus {
     outline: none;
     border-color: rgba(139, 92, 246, 0.75);

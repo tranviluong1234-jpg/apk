@@ -44,11 +44,7 @@ apply from: 'capacitor.build.gradle'
 try {
     def servicesJSON = file('google-services.json')
     if (servicesJSON.exists() && servicesJSON.text?.trim()) {
-        if (servicesJSON.text.contains('"com.viluong.ai.business"')) {
-            apply plugin: 'com.google.gms.google-services'
-        } else {
-            logger.warn("[Google Services] android/app/google-services.json does not contain package com.viluong.ai.business. Skipping com.google.gms.google-services plugin so build succeeds; replace google-services.json with the real Firebase config for com.viluong.ai.business for native Google Sign-In.")
-        }
+        apply plugin: 'com.google.gms.google-services'
     } else {
         logger.warn("[Google Services] android/app/google-services.json is missing or empty. Plugin com.google.gms.google-services was not applied; provide the real Firebase config for com.viluong.ai.business (e.g. via secret GOOGLE_SERVICES_JSON_BASE64) for native Google Sign-In and Firebase features.")
     }

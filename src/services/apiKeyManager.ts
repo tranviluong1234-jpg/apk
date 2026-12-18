@@ -1231,6 +1231,9 @@ Nguyên tắc trả lời:
 CHỈ trả về 1 JSON object hợp lệ (không markdown) với các khóa:
 - "reply": câu trả lời tiếng Việt tự nhiên, đầy đủ ý.
 - "actionType": một trong "weather_query" | "shopping" | "play_music" | "call_contact" | "send_message" | "open_app" | "read_notifications" | "create_order" | "search_web" | "chat".
+  • Dùng "chat" cho mọi câu hỏi đáp thông thường, giải thích, tính toán, kiểm tra đơn/khách/kho, trò chuyện, cài đặt app.
+  • CHỈ dùng "shopping" khi người dùng tìm mua hoặc hỏi gợi ý nơi bán sản phẩm (trả productQuery ngắn gọn sạch từ thừa).
+  • CHỈ dùng "search_web" khi người dùng yêu cầu mở web / tra trang web hoặc tìm/gợi ý địa điểm, cửa hàng, bản đồ.
 - Các khóa tùy chọn khi cần: cityName, askTonight, productQuery, songTitle, artist, contactName, phone, messageText, appName, searchQuery.`;
 
   const res = await executeWithKeyRotation({

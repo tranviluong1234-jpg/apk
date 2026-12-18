@@ -1,7 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  Check,
   CheckCircle2,
   Clipboard,
   Code2,
@@ -10,18 +8,14 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
-  FileText,
   FolderTree,
   MapPin,
   Mic,
   Plus,
-  Printer,
   RefreshCw,
   RotateCcw,
   Save,
-  Smartphone,
   Trash2,
-  Wifi,
 } from 'lucide-react';
 import { OWNER_IDENTITY } from '../data/defaults';
 import {
@@ -44,13 +38,7 @@ import {
   upsertApiKeySlot,
 } from '../services/apiKeyManager';
 import { audioTaskManager } from '../services/audioTaskManager';
-import {
-  AppErrorHistoryEntry,
-  clearErrorHistory,
-  formatErrorHistoryForCopy,
-  subscribeErrorHistory,
-  triggerOpenDiagnosticsDrawer,
-} from '../services/toastBus';
+import { triggerOpenDiagnosticsDrawer } from '../services/toastBus';
 import { LocalDatabaseSnapshot } from '../services/googleDriveSync';
 import {
   clearRuntimeFirebaseConfig,
@@ -83,18 +71,9 @@ import {
   InventoryItem,
   LearnedHabits,
   Order,
-  SavedWifiPrinter,
   ServiceApiKeys,
   ThemeId,
 } from '../types/app';
-import {
-  clearSavedWifiPrinter,
-  getSavedWifiPrinter,
-  INVOICE_TEMPLATES,
-  InvoiceTemplateId,
-  saveInvoiceTemplateId,
-  saveWifiPrinter,
-} from '../utils/bluetoothPrinter';
 import {
   DefaultAssistantStatus,
   getBridge,
@@ -102,17 +81,15 @@ import {
   nativeGetCurrentGps,
   nativeGetDefaultAssistantStatus,
   nativeGetFirebaseAuthDiagnostics,
+  nativeGetVoiceDiagnosticProbe,
   nativeOpenAppSettings,
   nativeOpenBatteryOptimizationSettings,
   nativeOpenDefaultAssistantSettings,
   nativeOpenExternalUrl,
   nativeOpenHonorBackgroundSettings,
   nativeOpenLocationSettings,
-  nativePrintOverWifi,
   nativeRequestDefaultAssistantRole,
-  nativeScanWifiPrinters,
-  nativeSetPocketDetectionConfig,
-  nativeTestWifiPrinter,
+  WakeAssistantRuntimeStatus,
 } from '../utils/capacitorBridge';
 import { osmGeocodeAddress, osmReverseGeocode } from '../utils/osmRouting';
 import { compressImageFileToDataUrl, formatVND } from '../utils/format';
@@ -128,10 +105,18 @@ import {
   VOICE_PERSONAS,
 } from '../utils/tts';
 import { ApiKeyCard } from './ApiKeyCard';
-import { FilePrintModal } from './FilePrintModal';
+import { DiagnosticsCenterPanel } from './DiagnosticsCenterPanel';
 import { GoogleDriveSyncPanel } from './GoogleDriveSyncPanel';
 import { Icon3D } from './Icon3D';
 import { LiquidToggle } from './LiquidControls';
+import {
+  clearVoiceProfileSamples,
+  enrollOwnerVoiceSample,
+  getSavedVoiceProfile,
+  OwnerVoiceProfile,
+  setVoiceProfileEnabled,
+} from '../services/voiceProfileService';
+import { recordDiagnosticEvent } from '../services/systemDiagnostics';
 
 interface AiProviderStatusItem {
   id: string;
@@ -171,6 +156,9 @@ interface TabSettingsProps {
   onTestLockScreenMode?: () => void;
   onOpenAssistantTab?: () => void;
   onTestOkAssistant?: () => void;
+  nativeWakeStatus?: WakeAssistantRuntimeStatus | null;
+  bgAssistantActive?: boolean;
+  onToggleBackgroundAssistant?: (nextVal: boolean) => Promise<void> | void;
 }
 
 export const TabSettings: React.FC<TabSettingsProps> = ({
@@ -194,10 +182,16 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
   onOpenLockPermissionsWizard,
   onTestLockScreenMode,
   onOpenAssistantTab,
+  onTestOkAssistant,
+  nativeWakeStatus,
+  bgAssistantActive,
+  onToggleBackgroundAssistant,
 }) => {
   const [aiHealth, setAiHealth] = useState<LiveAiStatusSnapshot>(() => getLastLiveAiStatus());
   const [exportingZip, setExportingZip] = useState(false);
-  const [exportingStarterZip, setExportingStarterZip] = useState(false);
+  const [showVoiceProbe, setShowVoiceProbe] = useState(false);
+  const [loadingVoiceProbe, setLoadingVoiceProbe] = useState(false);
+  const [voiceProbeDetails, setVoiceProbeDetails] = useState<WakeAssistantRuntimeStatus | null>(null);
   const [showStructureViewer, setShowStructureViewer] = useState(false);
   const [activeStructureFile, setActiveStructureFile] = useState<string>('capacitor.config.ts');
   const [copiedStructureFile, setCopiedStructureFile] = useState(false);
@@ -265,23 +259,11 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
     firebaseAppInitialized: boolean;
     androidProjectId?: string;
   } | null>(null);
-  const [wifiPrinterIp, setWifiPrinterIp] = useState(
-    () => settings.defaultWifiPrinter?.ip || getSavedWifiPrinter()?.ip || ''
-  );
-  const [wifiPrinterPort, setWifiPrinterPort] = useState(
-    () => settings.defaultWifiPrinter?.port || getSavedWifiPrinter()?.port || 9100
-  );
-  const [wifiPrinterName, setWifiPrinterName] = useState(
-    () => settings.defaultWifiPrinter?.name || getSavedWifiPrinter()?.name || 'Máy in Wi-Fi / LAN'
-  );
-  const [wifiScanning, setWifiScanning] = useState(false);
-  const [wifiFoundList, setWifiFoundList] = useState<Array<{ name: string; ip: string; port: number }>>([]);
-  const [wifiStatusMsg, setWifiStatusMsg] = useState('');
-  const [filePrintOpen, setFilePrintOpen] = useState(false);
-  const [errorHistory, setErrorHistory] = useState<AppErrorHistoryEntry[]>([]);
-  const [copiedErrorHistory, setCopiedErrorHistory] = useState(false);
   const sigCanvasRef = useRef<HTMLCanvasElement>(null);
   const drawingRef = useRef(false);
+  const [voiceProfile, setVoiceProfile] = useState<OwnerVoiceProfile>(() => getSavedVoiceProfile());
+  const [enrollingVoice, setEnrollingVoice] = useState(false);
+  const [voiceProfileNotice, setVoiceProfileNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     setShopFormName(settings.businessName || '');
@@ -449,19 +431,20 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
         void refreshDefaultAssistantStatus();
       }
     };
-    const unsubErr = subscribeErrorHistory(setErrorHistory);
     window.addEventListener('focus', onFocusOrVisible);
     document.addEventListener('visibilitychange', onFocusOrVisible);
     return () => {
       unsubSvc();
       unsubFb();
-      unsubErr();
       window.removeEventListener('focus', onFocusOrVisible);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
   }, []);
 
-  const bgEnabled = Boolean(settings.backgroundAssistantEverywhere ?? settings.wakeWordEnabled);
+  const bgEnabled =
+    typeof bgAssistantActive === 'boolean'
+      ? bgAssistantActive
+      : Boolean(settings.backgroundAssistantEverywhere ?? settings.wakeWordEnabled);
 
   const [batteryStatusNote, setBatteryStatusNote] = useState('');
 
@@ -1958,7 +1941,8 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
                 onClick={async () => {
                   const bridge = getBridge();
                   if (!isNativeAndroid() || !bridge?.showFloatingBubble) {
-                    setBatteryStatusNote('Thử bong bóng nổi hệ thống chỉ khả dụng trên APK Android.');
+                    onTestOkAssistant?.();
+                    setBatteryStatusNote('Đã bật bong bóng Liquid Glass 3D duy nhất để dùng thử.');
                     return;
                   }
                   const res = await bridge.showFloatingBubble({ visible: true, trigger: 'settings_test' });
@@ -2074,6 +2058,31 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
                   onUpdateSettings({ tingSoundEnabled: next });
                 }}
                 ariaLabel="Bật hoặc tắt âm thanh ting khi nghe"
+              />
+            </div>
+
+            <div className="app-card-muted px-4 py-2.5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <Icon3D name="mic" size={28} />
+                <div className="min-w-0">
+                  <p className="text-xs font-bold">Trợ lý cảm biến bỏ túi</p>
+                  <p className="text-[10.5px] app-text-muted leading-snug">
+                    Úp túi tự tạm dừng mic chờ lệnh, vẫn đọc thông báo
+                  </p>
+                </div>
+              </div>
+              <LiquidToggle
+                checked={settings.pocketSensorEnabled === true}
+                onChange={() => {
+                  const next = settings.pocketSensorEnabled !== true;
+                  onUpdateSettings({ pocketSensorEnabled: next });
+                  onSpeakText(
+                    next
+                      ? 'Đã bật trợ lý cảm biến bỏ túi, bỏ túi sẽ tạm dừng nghe lệnh và vẫn đọc thông báo'
+                      : 'Đã tắt trợ lý cảm biến bỏ túi'
+                  );
+                }}
+                ariaLabel="Bật hoặc tắt trợ lý cảm biến bỏ túi"
               />
             </div>
 
@@ -2271,28 +2280,93 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
           )}
         </div>
 
-        {/* Centralized Mic Status Link (All Mic controls live in Tab Trợ lý) */}
+        {/* Synchronized Wake-Word Service Toggle + Real Native Status & Diagnostic Probe */}
         <div className="app-card-muted p-4 space-y-2.5 border border-white/70">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 min-w-0 flex-1">
               <Icon3D name="assistant" size={36} />
-              <div>
+              <div className="min-w-0">
                 <p className="text-sm font-extrabold">Điều khiển Micro &amp; Chế độ chờ &ldquo;OK Trợ lý&rdquo;</p>
                 <p className="text-xs app-text-muted">
-                  Trạng thái hiện tại:{' '}
-                  <strong>{bgEnabled ? 'Đang bật chờ OK Trợ lý' : 'Đang tắt Micro chạy ngầm'}</strong>
-                  . Toàn bộ nút Bật / Tạm dừng / Tắt Micro được đặt tập trung tại Tab Trợ lý.
+                  Trạng thái thực tế:{' '}
+                  <strong>
+                    {isNativeAndroid() && nativeWakeStatus?.statusLabel
+                      ? nativeWakeStatus.statusLabel
+                      : bgEnabled
+                        ? 'Đang bật chờ OK Trợ lý'
+                        : 'Đang tắt Micro chạy ngầm'}
+                  </strong>
+                  {' · '}Đồng bộ 2 chiều với Tab Trợ lý &amp; Quick Settings Tile. Đọc thông báo vẫn chạy độc lập.
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => onOpenAssistantTab?.()}
-              className="btn-glass-3d min-h-[38px] px-3.5 text-xs font-extrabold cursor-pointer shrink-0"
-            >
-              Mở Tab Trợ lý điều khiển Micro →
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {onToggleBackgroundAssistant && (
+                <LiquidToggle
+                  checked={bgEnabled}
+                  onChange={() => void onToggleBackgroundAssistant(!bgEnabled)}
+                  ariaLabel="Bật tắt trợ lý nghe từ khóa OK Trợ lý"
+                />
+              )}
+              <button
+                type="button"
+                onClick={() => onOpenAssistantTab?.()}
+                className="btn-glass-3d min-h-[38px] px-3 text-xs font-extrabold cursor-pointer shrink-0"
+              >
+                Mở Tab Trợ lý →
+              </button>
+            </div>
           </div>
+
+          {isNativeAndroid() && (
+            <div className="p-2.5 rounded-2xl bg-white/45 dark:bg-white/5 border border-white/60 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-bold">
+                  Kiểm tra phần cứng Micro / DSP / AudioCoordinator thực tế
+                </span>
+                <button
+                  type="button"
+                  disabled={loadingVoiceProbe}
+                  onClick={async () => {
+                    const nextShow = !showVoiceProbe;
+                    setShowVoiceProbe(nextShow);
+                    if (nextShow) {
+                      setLoadingVoiceProbe(true);
+                      try {
+                        const probe = await nativeGetVoiceDiagnosticProbe();
+                        if (probe) setVoiceProbeDetails(probe);
+                      } finally {
+                        setLoadingVoiceProbe(false);
+                      }
+                    }
+                  }}
+                  className="btn-glass-secondary px-2.5 py-1 text-[11px] font-extrabold cursor-pointer"
+                >
+                  {loadingVoiceProbe
+                    ? 'Đang kiểm tra...'
+                    : showVoiceProbe
+                      ? 'Thu gọn chẩn đoán'
+                      : 'Chạy Diagnostic Probe'}
+                </button>
+              </div>
+              {showVoiceProbe && (voiceProbeDetails || nativeWakeStatus) && (() => {
+                const p = voiceProbeDetails || nativeWakeStatus!;
+                return (
+                  <div className="text-[11px] space-y-1 font-mono bg-slate-950/90 text-slate-100 rounded-xl p-2.5 overflow-x-auto">
+                    <div>Trạng thái: {p.statusLabel} ({p.statusCode}) · Service={String(p.serviceRunning)} · MicFGS={String(p.micForegroundTypeActive)}</div>
+                    <div>Quyền Micro: {String(p.recordAudioGranted)} · Lớp phủ: {String(p.overlayGranted)} · Pin không giới hạn: {String(p.batteryOptimizationIgnored)}</div>
+                    <div>Mic Owner: {p.singleMicEngineOwner || 'AudioCoordinator'} · AudioRecord ZeroFrames: {String(p.audioRecordSilentZeros)} · dB gần nhất: {p.lastSampleDb ?? 0}dB</div>
+                    <div>NotificationListener: {String(p.notificationListenerConnected)} · OnDeviceSTT: {String(p.onDeviceRecognitionAvailable)}</div>
+                    <div>Mode đang dùng: {p.activeKwsMode || 'AudioRecord Pre-VAD + Recognizer'}</div>
+                    <div>DSP Hotword: {p.hardwareDspReason || 'Standard SDK path'}</div>
+                    {(p.lastStartFailureReason || p.audioRecordError) && (
+                      <div className="text-rose-300">Cảnh báo lỗi: {p.lastStartFailureReason || p.audioRecordError}</div>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+          )}
 
           {/* Custom Wake Word Editor (synced to Web + Android native AiForegroundService) */}
           <div className="p-3 rounded-2xl bg-white/50 dark:bg-white/5 border border-white/65 space-y-2">
@@ -2377,7 +2451,7 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
               <div>
                 <p className="text-sm font-extrabold">Cho phép trợ lý trên màn hình khóa</p>
                 <p className="text-xs app-text-muted">
-                  Hiện bong bóng riêng tư &ldquo;Nghe đây anh Lương&rdquo; trên màn hình khóa; ẩn hoàn toàn đơn hàng &amp; tiền cho tới khi mở khóa vân tay/mật khẩu.
+                  Chỉ hiện bong bóng 3D nổi &ldquo;Nghe đây anh Lương&rdquo; trên màn hình khóa (không che tối toàn màn hình); ẩn hoàn toàn đơn hàng &amp; tiền cho tới khi mở khóa vân tay/mật khẩu.
                 </p>
               </div>
             </div>
@@ -2416,32 +2490,6 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
                   })
                 }
                 ariaLabel="Lắc 2 cái hoặc giữ nút nguồn"
-              />
-            </div>
-
-            <div className="p-3 rounded-2xl bg-white/45 dark:bg-white/5 border border-white/60 flex items-center justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-extrabold flex items-center gap-1.5">
-                  <Smartphone className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-300 shrink-0" />
-                  <span>Cảm biến bỏ túi (chống bấm/nghe nhầm)</span>
-                </p>
-                <p className="text-[11px] app-text-muted">
-                  Tự tạm dừng mic &amp; tắt Ting khi đút máy vào túi; tự bật lại khi rút máy ra
-                </p>
-              </div>
-              <LiquidToggle
-                checked={Boolean(settings.pocketDetectionEnabled)}
-                onChange={() => {
-                  const next = !settings.pocketDetectionEnabled;
-                  onUpdateSettings({ pocketDetectionEnabled: next });
-                  void nativeSetPocketDetectionConfig(next);
-                  onSpeakText(
-                    next
-                      ? 'Đã bật cảm biến chống nhận nhầm khi bỏ túi'
-                      : 'Đã tắt cảm biến bỏ túi'
-                  );
-                }}
-                ariaLabel="Bật hoặc tắt cảm biến bỏ túi"
               />
             </div>
 
@@ -2829,332 +2877,151 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
             );
           })}
         </div>
-      </div>
 
-      {/* In ấn: 20 Mẫu hóa đơn, Máy in Wi-Fi / LAN & In từ File trên điện thoại */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="app-card p-5 space-y-4">
+        {/* Owner Voice Profile Card (100% Local On-Device) */}
+        <div className="app-card-muted p-4 rounded-[22px] space-y-3 border border-indigo-200/60 dark:border-indigo-500/30">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <Icon3D name="print" size={48} />
-              <div>
-                <h2 className="text-base font-extrabold">In ấn · 20 Mẫu Hóa Đơn &amp; In Từ File</h2>
-                <p className="text-xs app-text-muted">
-                  Chọn mẫu phiếu mặc định &amp; in tài liệu .PDF / .JPG / .PNG / .TXT
-                </p>
+            <div className="space-y-0.5 min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-sm font-extrabold">
+                  🎙️ Hồ sơ giọng nói chủ nhân (VOICE PROFILE)
+                </h3>
+                <span className="px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-400/40 text-[10px] font-extrabold">
+                  100% CỤC BỘ · KHÔNG UPLOAD
+                </span>
               </div>
+              <p className="text-xs app-text-muted">
+                Phương án B: Không chặn từ khóa "OK trợ lý" của người khác, nhưng nhận diện và gắn nhãn rõ <strong>Chủ nhân</strong> / <strong>Người khác</strong> theo đặc trưng âm thanh cục bộ trên máy.
+              </p>
             </div>
+            <LiquidToggle
+              checked={voiceProfile.enabled}
+              onChange={() => {
+                const next = setVoiceProfileEnabled(!voiceProfile.enabled);
+                setVoiceProfile(next);
+                onUpdateSettings({ voiceProfileEnabled: next.enabled });
+                recordDiagnosticEvent({
+                  level: 'INFO',
+                  module: 'voice_profile',
+                  fn: 'toggleVoiceProfile',
+                  eventType: 'voice_profile_toggled',
+                  message: `Đã ${next.enabled ? 'bật' : 'tắt'} nhận diện giọng chủ nhân cục bộ.`,
+                });
+              }}
+              ariaLabel="Bật hoặc tắt hồ sơ giọng nói chủ nhân"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+            <div className="p-2.5 rounded-xl bg-white/55 dark:bg-slate-800/60 border border-white/60">
+              <span className="app-text-muted block text-[11px]">Số mẫu đã học</span>
+              <strong className="font-extrabold">{voiceProfile.samples.length} / 5 mẫu</strong>
+            </div>
+            <div className="p-2.5 rounded-xl bg-white/55 dark:bg-slate-800/60 border border-white/60">
+              <span className="app-text-muted block text-[11px]">Cập nhật gần nhất</span>
+              <strong className="font-extrabold">
+                {voiceProfile.updatedAt
+                  ? new Date(voiceProfile.updatedAt).toLocaleString('vi-VN')
+                  : 'Chưa học mẫu'}
+              </strong>
+            </div>
+            <div className="p-2.5 rounded-xl bg-white/55 dark:bg-slate-800/60 border border-white/60">
+              <span className="app-text-muted block text-[11px]">Trạng thái nhận diện</span>
+              <strong className="font-extrabold">
+                {!voiceProfile.enabled
+                  ? 'Đang tắt'
+                  : voiceProfile.samples.length > 0
+                    ? 'Sẵn sàng (Chủ nhân / Người khác)'
+                    : 'Chờ học mẫu giọng'}
+              </strong>
+            </div>
+          </div>
+
+          {voiceProfileNotice && (
+            <p
+              className={`text-xs font-bold ${
+                voiceProfileNotice.ok
+                  ? 'text-emerald-700 dark:text-emerald-300'
+                  : 'text-rose-600 dark:text-rose-400'
+              }`}
+            >
+              {voiceProfileNotice.ok ? '✅ ' : '⚠️ '}
+              {voiceProfileNotice.text}
+            </p>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setFilePrintOpen(true)}
-              className="btn-glass-3d min-h-[40px] px-3.5 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
-            >
-              <FileText className="w-4 h-4" />
-              <span>Chọn file để in</span>
-            </button>
-          </div>
-
-          <div className="app-card-muted p-4 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor="vl-default-invoice-tpl" className="text-xs font-extrabold">
-                Mẫu hóa đơn mặc định ({INVOICE_TEMPLATES.length} mẫu)
-              </label>
-              <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-lg bg-violet-500/15 text-violet-700 dark:text-violet-300">
-                {INVOICE_TEMPLATES.find(
-                  (t) => t.id === (settings.defaultInvoiceTemplate || 'standard')
-                )?.paperBadge || 'A4'}
-              </span>
-            </div>
-            <select
-              id="vl-default-invoice-tpl"
-              value={settings.defaultInvoiceTemplate || 'standard'}
-              onChange={(e) => {
-                const tplId = e.target.value as InvoiceTemplateId;
-                saveInvoiceTemplateId(tplId);
-                onUpdateSettings({ defaultInvoiceTemplate: tplId });
-                const tplMeta = INVOICE_TEMPLATES.find((t) => t.id === tplId);
-                if (tplMeta) {
-                  onSpeakText(`Đã đặt mẫu mặc định là ${tplMeta.shortLabel}`);
+              disabled={enrollingVoice}
+              onClick={async () => {
+                setEnrollingVoice(true);
+                setVoiceProfileNotice({
+                  ok: true,
+                  text: 'Đang thu âm 2.5 giây... Anh hãy nói rõ "OK trợ lý" vào micro.',
+                });
+                onSpeakText('Mời anh nói câu OK trợ lý để máy học mẫu giọng chủ nhân.');
+                try {
+                  const res = await enrollOwnerVoiceSample(false);
+                  setVoiceProfile(res.profile);
+                  setVoiceProfileNotice({ ok: res.ok, text: res.message });
+                  if (res.ok) {
+                    onUpdateSettings({ voiceProfileEnabled: true });
+                  }
+                  recordDiagnosticEvent({
+                    level: res.ok ? 'INFO' : 'WARN',
+                    module: 'voice_profile',
+                    fn: 'enrollOwnerVoiceSample',
+                    eventType: res.ok ? 'voice_enrolled' : 'voice_enroll_failed',
+                    message: res.message,
+                  });
+                } finally {
+                  setEnrollingVoice(false);
                 }
               }}
-              className="w-full min-h-[42px] px-3 text-xs font-bold app-input"
+              className="btn-glass-3d min-h-[38px] px-3.5 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
             >
-              {INVOICE_TEMPLATES.map((tpl) => (
-                <option key={tpl.id} value={tpl.id}>
-                  {tpl.name} ({tpl.paperBadge}) — {tpl.description}
-                </option>
-              ))}
-            </select>
-            <p className="text-[11px] app-text-muted">
-              Hỗ trợ đủ khổ A4, A5, bill nhiệt K58/K80, tem giao hàng COD 100x150mm, song ngữ Anh-Việt và 2 liên giao/lưu.
-            </p>
-          </div>
+              <Mic className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {enrollingVoice
+                  ? 'Đang thu mẫu 2.5s...'
+                  : voiceProfile.samples.length > 0
+                    ? 'Học thêm / Cập nhật giọng chủ nhân'
+                    : 'Học giọng chủ nhân ngay'}
+              </span>
+            </button>
 
-          <div className="app-card-muted p-4 space-y-3 border border-sky-300/60">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Wifi className="w-4 h-4 text-sky-600 dark:text-sky-300" />
-                <p className="text-xs font-extrabold">Máy in Wi-Fi / LAN (RAW TCP 9100)</p>
-              </div>
+            {voiceProfile.samples.length > 0 && (
               <button
                 type="button"
-                disabled={wifiScanning}
-                onClick={async () => {
-                  setWifiScanning(true);
-                  setWifiStatusMsg('Đang quét tìm máy in Wi-Fi / LAN trong mạng...');
-                  const res = await nativeScanWifiPrinters();
-                  setWifiScanning(false);
-                  if (res.printers && res.printers.length > 0) {
-                    setWifiFoundList(res.printers);
-                    setWifiPrinterName(res.printers[0].name);
-                    setWifiPrinterIp(res.printers[0].ip);
-                    setWifiPrinterPort(res.printers[0].port || 9100);
-                    setWifiStatusMsg(`Tìm thấy ${res.printers.length} máy in Wi-Fi.`);
-                  } else {
-                    setWifiStatusMsg(
-                      res.error || 'Chưa thấy máy in tự động, anh có thể nhập IP tĩnh (VD: 192.168.1.200).'
-                    );
-                  }
-                }}
-                className="btn-glass-secondary min-h-[34px] px-3 text-[11px] font-extrabold cursor-pointer disabled:opacity-60"
-              >
-                {wifiScanning ? 'Đang quét...' : 'Quét Wi-Fi'}
-              </button>
-            </div>
-
-            {wifiFoundList.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {wifiFoundList.map((d) => (
-                  <button
-                    key={`${d.ip}:${d.port}`}
-                    type="button"
-                    onClick={() => {
-                      setWifiPrinterName(d.name);
-                      setWifiPrinterIp(d.ip);
-                      setWifiPrinterPort(d.port || 9100);
-                    }}
-                    className="px-2.5 py-1 rounded-xl bg-white/60 dark:bg-white/10 border border-white/60 text-[11px] font-bold cursor-pointer"
-                  >
-                    {d.name} ({d.ip}:{d.port || 9100})
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
-              <input
-                type="text"
-                value={wifiPrinterName}
-                onChange={(e) => setWifiPrinterName(e.target.value)}
-                placeholder="Tên máy in"
-                className="min-h-[38px] px-3 app-input font-bold"
-              />
-              <input
-                type="text"
-                value={wifiPrinterIp}
-                onChange={(e) => setWifiPrinterIp(e.target.value)}
-                placeholder="IP (VD: 192.168.1.200)"
-                className="min-h-[38px] px-3 app-input font-mono"
-              />
-              <input
-                type="number"
-                min={1}
-                max={65535}
-                value={wifiPrinterPort}
-                onChange={(e) => setWifiPrinterPort(Number(e.target.value) || 9100)}
-                placeholder="9100"
-                className="min-h-[38px] px-3 app-input font-mono"
-              />
-            </div>
-
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={async () => {
-                  const ip = wifiPrinterIp.trim();
-                  if (!ip) {
-                    setWifiStatusMsg('Vui lòng nhập IP máy in trước khi lưu.');
-                    return;
-                  }
-                  const saved: SavedWifiPrinter = {
-                    id: `wifi-${ip}-${wifiPrinterPort}`,
-                    name: wifiPrinterName.trim() || `Máy in ${ip}`,
-                    ip,
-                    port: wifiPrinterPort || 9100,
-                    lastConnectedAt: new Date().toISOString(),
-                  };
-                  saveWifiPrinter(saved);
-                  const existing = settings.wifiPrinters || [];
-                  const nextList = [
-                    saved,
-                    ...existing.filter((p) => !(p.ip === saved.ip && p.port === saved.port)),
-                  ].slice(0, 6);
-                  onUpdateSettings({ defaultWifiPrinter: saved, wifiPrinters: nextList });
-                  setWifiStatusMsg(`Đã lưu máy in Wi-Fi mặc định: ${saved.name} (${ip}:${saved.port}).`);
-                }}
-                className="btn-glass-3d min-h-[36px] px-3 text-xs font-extrabold cursor-pointer"
-              >
-                Lưu mặc định
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const ip = wifiPrinterIp.trim();
-                  if (!ip) {
-                    setWifiStatusMsg('Vui lòng nhập IP máy in để kiểm tra.');
-                    return;
-                  }
-                  setWifiStatusMsg(`Đang kiểm tra TCP ${ip}:${wifiPrinterPort}...`);
-                  const test = await nativeTestWifiPrinter(ip, wifiPrinterPort || 9100);
-                  setWifiStatusMsg(
-                    test.reachable
-                      ? `Kết nối TCP ${ip}:${wifiPrinterPort} thành công ✓`
-                      : test.error || `Chưa kết nối được tới ${ip}:${wifiPrinterPort}.`
-                  );
-                }}
-                className="btn-glass-secondary min-h-[36px] px-3 text-xs font-bold cursor-pointer"
-              >
-                Kiểm tra TCP
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const ip = wifiPrinterIp.trim();
-                  if (!ip) {
-                    setWifiStatusMsg('Vui lòng nhập IP máy in để in thử.');
-                    return;
-                  }
-                  const res = await nativePrintOverWifi({
-                    ip,
-                    port: wifiPrinterPort || 9100,
-                    text: [
-                      '================================',
-                      '   VI LUONG Ai BUSINESS - TEST',
-                      `   Printer: ${wifiPrinterName || ip}`,
-                      `   Time: ${new Date().toLocaleString('vi-VN')}`,
-                      '   Ket noi Wi-Fi TCP 9100 OK!',
-                      '================================',
-                      '',
-                    ].join('\n'),
-                    copies: 1,
+                disabled={enrollingVoice}
+                onClick={() => {
+                  const cleared = clearVoiceProfileSamples();
+                  setVoiceProfile(cleared);
+                  setVoiceProfileNotice({
+                    ok: true,
+                    text: 'Đã xóa toàn bộ mẫu giọng đã lưu trên máy.',
                   });
-                  setWifiStatusMsg(
-                    res.printed
-                      ? `Đã gửi trang in thử tới ${ip}:${wifiPrinterPort} ✓`
-                      : res.error || 'Chưa in thử được qua Wi-Fi.'
-                  );
+                  recordDiagnosticEvent({
+                    level: 'INFO',
+                    module: 'voice_profile',
+                    fn: 'clearVoiceProfileSamples',
+                    eventType: 'voice_samples_cleared',
+                    message: 'Đã xóa mẫu giọng nói chủ nhân khỏi bộ nhớ cục bộ.',
+                  });
                 }}
-                className="btn-glass-secondary min-h-[36px] px-3 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                className="btn-glass-secondary min-h-[38px] px-3 text-xs font-bold text-rose-600 dark:text-rose-300 flex items-center gap-1.5 cursor-pointer"
               >
-                <Printer className="w-3.5 h-3.5" />
-                <span>In thử</span>
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Xóa mẫu giọng</span>
               </button>
-              {settings.defaultWifiPrinter && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    clearSavedWifiPrinter();
-                    onUpdateSettings({ defaultWifiPrinter: null });
-                    setWifiStatusMsg('Đã xóa máy in Wi-Fi mặc định.');
-                  }}
-                  className="btn-glass-secondary min-h-[36px] px-3 text-xs font-bold text-rose-700 cursor-pointer"
-                >
-                  Xóa
-                </button>
-              )}
-            </div>
-
-            {wifiStatusMsg && (
-              <p className="text-[11px] font-bold text-sky-800 dark:text-sky-200">{wifiStatusMsg}</p>
-            )}
-          </div>
-        </div>
-
-        {/* Lịch sử lỗi & Chẩn đoán hệ thống */}
-        <div className="app-card p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-2xl bg-rose-500/15 border border-rose-300/60 flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-300" />
-              </div>
-              <div>
-                <h2 className="text-base font-extrabold">
-                  Lịch sử lỗi &amp; Chẩn đoán ({errorHistory.length})
-                </h2>
-                <p className="text-xs app-text-muted">
-                  Tự lưu mọi cảnh báo AI, lưu file, máy in bằng tiếng Việt để xem lại hoặc sao chép
-                </p>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={triggerOpenDiagnosticsDrawer}
-                className="btn-glass-secondary min-h-[36px] px-3 text-[11px] font-extrabold cursor-pointer"
-              >
-                Nhật ký AI chi tiết
-              </button>
-              {errorHistory.length > 0 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(formatErrorHistoryForCopy(errorHistory));
-                        setCopiedErrorHistory(true);
-                        window.setTimeout(() => setCopiedErrorHistory(false), 2000);
-                      } catch {
-                        // Ignore clipboard failure
-                      }
-                    }}
-                    className="btn-glass-secondary min-h-[36px] px-3 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                  >
-                    {copiedErrorHistory ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Clipboard className="w-3.5 h-3.5" />}
-                    <span>{copiedErrorHistory ? 'Đã chép' : 'Sao chép'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => clearErrorHistory()}
-                    className="btn-glass-secondary min-h-[36px] px-3 text-[11px] font-bold text-rose-700 cursor-pointer"
-                  >
-                    Xóa lịch sử
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-
-          <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-            {errorHistory.length === 0 ? (
-              <div className="app-card-muted p-6 text-center text-xs app-text-muted">
-                Chưa có lỗi hoặc cảnh báo nào được ghi nhận. Mọi chức năng đang vận hành bình thường.
-              </div>
-            ) : (
-              errorHistory.map((item) => (
-                <div
-                  key={item.id}
-                  className={`p-3 rounded-2xl border text-xs space-y-1 ${
-                    item.severity === 'error'
-                      ? 'bg-rose-500/12 border-rose-400/50'
-                      : 'bg-amber-500/12 border-amber-400/50'
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-extrabold">{item.title}</span>
-                    <span className="text-[10px] font-mono app-text-muted">
-                      {new Date(item.timestamp).toLocaleString('vi-VN')}
-                    </span>
-                  </div>
-                  <p className="text-[11px] leading-relaxed">{item.message}</p>
-                  {item.details && item.details !== item.message && (
-                    <p className="text-[10px] app-text-muted break-words">{item.details}</p>
-                  )}
-                </div>
-              ))
             )}
           </div>
         </div>
       </div>
+
+      {/* System Diagnostics & Persistent Error Log Center */}
+      <DiagnosticsCenterPanel onSpeakText={onSpeakText} />
 
       {/* Row 3: Logo & Signature Trần Vĩ Lương + 5 Themes + Capacitor */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -3446,7 +3313,7 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
             </div>
 
             {!isNativeAndroid() && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="pt-1">
                 <button
                   type="button"
                   disabled={exportingZip}
@@ -3459,14 +3326,14 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
                       const url = URL.createObjectURL(blob);
                       const a = document.createElement('a');
                       a.href = url;
-                      a.download = 'vi-luong-ai-business-android-source.zip';
+                      a.download = 'vi-luong-ai-business-complete.zip';
                       document.body.appendChild(a);
                       a.click();
                       a.remove();
                       window.setTimeout(() => URL.revokeObjectURL(url), 4000);
                       dispatchActionTtsEvent('save', {
                         entity: 'mã nguồn ZIP',
-                        message: 'Đã tải xong tệp mã nguồn ZIP.',
+                        message: 'Đã tải xong file ZIP toàn bộ dự án.',
                       });
                     } catch {
                       onSpeakText('Không thể tải file ZIP, anh thử bấm lại nhé.');
@@ -3474,44 +3341,13 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
                       setExportingZip(false);
                     }
                   }}
-                  className="btn-glass-3d w-full min-h-[42px] px-4 text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                  className="btn-glass-3d w-full min-h-[44px] px-4 text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                 >
                   <Download className="w-4 h-4 shrink-0" />
-                  <span>{exportingZip ? 'Đang đóng gói...' : 'Tải toàn bộ dự án (.zip)'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={exportingStarterZip}
-                  onClick={async () => {
-                    setExportingStarterZip(true);
-                    try {
-                      const resp = await fetch('/api/export/capacitor-starter.zip');
-                      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-                      const blob = await resp.blob();
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement('a');
-                      a.href = url;
-                      a.download = 'vi-luong-capacitor-7tabs-starter.zip';
-                      document.body.appendChild(a);
-                      a.click();
-                      a.remove();
-                      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-                      dispatchActionTtsEvent('save', {
-                        entity: 'bộ khung Capacitor',
-                        message: 'Đã tải gói cấu trúc Capacitor 7 Tabs.',
-                      });
-                    } catch {
-                      onSpeakText('Không thể tải gói cấu trúc Capacitor, anh thử lại nhé.');
-                    } finally {
-                      setExportingStarterZip(false);
-                    }
-                  }}
-                  className="btn-glass-secondary w-full min-h-[42px] px-4 text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                >
-                  <FolderTree className="w-4 h-4 shrink-0" />
                   <span>
-                    {exportingStarterZip ? 'Đang đóng gói...' : 'Tải gói Capacitor + www 7 Tabs (.zip)'}
+                    {exportingZip
+                      ? 'Đang đóng gói toàn bộ dự án...'
+                      : 'Tải MỘT file ZIP toàn bộ dự án (.zip)'}
                   </span>
                 </button>
               </div>
@@ -3519,13 +3355,6 @@ export const TabSettings: React.FC<TabSettingsProps> = ({
           </div>
         </div>
       </div>
-
-      <FilePrintModal
-        isOpen={filePrintOpen}
-        onClose={() => setFilePrintOpen(false)}
-        defaultWifiPrinter={settings.defaultWifiPrinter || null}
-        onSpeakAction={(t) => onSpeakText(t)}
-      />
     </div>
   );
 };

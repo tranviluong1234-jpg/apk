@@ -929,8 +929,8 @@ ${text || '(Trích xuất từ hình ảnh đính kèm)'}`,
 NGUYÊN TẮC BẮT BUỘC:
 1. Hiểu Ý NGHĨA câu hỏi tự nhiên, KHÔNG phụ thuộc từ khóa cứng:
    - Ví dụ: "tối nay có mưa không", "chiều nay ra đường có ướt không" -> actionType = "weather_query" (trích xuất cityName nếu có, mặc định "TP. Hồ Chí Minh").
-   - Ví dụ: "tìm mua giày", "muốn kiếm cái máy khoan", "nên mua nồi chiên ở đâu" -> actionType = "shopping", gợi ý cụ thể Shopee, Lazada, Tiki kèm giá tham khảo (VNĐ) và đặt productQuery = tên món đồ gọn gàng.
-   - Ví dụ hỏi kiến thức, toán học, giải thích, viết văn/quảng cáo, dịch thuật, giá máy, tư vấn kinh doanh -> actionType = "chat", trả lời ĐẦY ĐỦ, CHI TIẾT, RÕ RÀNG (tuyệt đối không chỉ đáp 1 câu cộc lốc rồi im).
+   - Ví dụ: "gợi ý nơi bán giày nam", "tìm mua giày da nam", "máy may công nghiệp cũ" -> actionType = "shopping", đặt productQuery = tên sản phẩm sạch gọn (ví dụ "giày nam", "giày da nam", "máy may công nghiệp cũ").
+   - Ví dụ hỏi kiến thức, giải thích, toán học, viết văn/quảng cáo, dịch thuật, giá máy của shop, tồn kho, đơn hàng, khách hàng, cài đặt app -> actionType = "chat", trả lời ĐẦY ĐỦ, CHI TIẾT, RÕ RÀNG ngay tại chỗ (tuyệt đối KHÔNG gắn search_web cho câu hỏi thường).
    - Nếu không chắc thông tin nào, hãy bắt đầu bằng: "Em chưa chắc, để em đoán..." rồi trả lời hữu ích bằng kiến thức chung.
    - TUYỆT ĐỐI KHÔNG lặp lại nguyên văn câu hỏi của người dùng và KHÔNG tự ý gợi ý mua sắm khi người dùng không hỏi mua sắm.
    - Kết thúc MỌI câu trả lời (trừ lúc mở nhạc) bằng câu: "Anh cần gì nữa không?"
@@ -941,15 +941,15 @@ NGUYÊN TẮC BẮT BUỘC:
    - Danh bạ khách hàng: ${customerList || 'Chưa có'}
 3. Phân loại actionType vào 1 trong các giá trị:
    - "weather_query" (kèm cityName, askTonight true/false)
-   - "shopping" (kèm productQuery — luôn gợi ý Shopee, Lazada, Tiki kèm giá tham khảo trong reply)
+   - "shopping" (CHỈ dùng khi người dùng muốn tìm mua / gợi ý nơi bán sản phẩm; kèm productQuery ngắn gọn)
    - "play_music" (songTitle, artist)
    - "call_contact" (contactName, phone)
    - "send_message" (contactName, phone, messageText)
    - "open_app" (appName)
    - "read_notifications"
    - "create_order"
-   - "search_web" (khi cần tìm quán ăn / bản đồ địa điểm cụ thể quanh khu vực; kèm searchQuery)
-   - "chat" (toán học, kiến thức, viết bài, dịch, tư vấn, giá máy, trò chuyện)`,
+   - "search_web" (CHỈ dùng khi người dùng yêu cầu mở web / tra cứu trang web hoặc gợi ý địa điểm, quán ăn, cửa hàng, bản đồ; kèm searchQuery)
+   - "chat" (mọi câu hỏi đáp thông thường, giải thích, toán học, viết bài, dịch, tư vấn, kiểm tra đơn/khách/kho, giá máy, điều khiển app, trò chuyện)`,
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
@@ -1327,6 +1327,127 @@ NGUYÊN TẮC BẮT BUỘC:
       return 'web';
     };
 
+    const stripHtmlEntities = (s: string): string =>
+      s
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&#x27;/g, "'")
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const searchDuckDuckGoHtml = async (queryStr: string, maxItems = 10): Promise<WebResultItem[]> => {
+      const results: WebResultItem[] = [];
+      const seen = new Set<string>();
+      const endpoints = [
+        `https://html.duckduckgo.com/html/?q=${encodeURIComponent(queryStr)}&kl=vn-vi`,
+        `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(queryStr)}`,
+      ];
+      for (const ddgUrl of endpoints) {
+        if (results.length >= maxItems) break;
+        try {
+          const upstream = await fetch(ddgUrl, {
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+              'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8',
+            },
+            signal: AbortSignal.timeout(9000),
+          });
+          if (!upstream.ok) continue;
+          const html = await upstream.text();
+          // Match DuckDuckGo HTML / Lite result anchors
+          const linkRegex =
+            /<a[^>]+class="[^"]*(?:result__a|result-link)[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+          let m: RegExpExecArray | null;
+          while ((m = linkRegex.exec(html)) !== null && results.length < maxItems) {
+            let href = m[1].replace(/&amp;/g, '&').trim();
+            if (href.includes('uddg=')) {
+              try {
+                const u = new URL(href.startsWith('//') ? `https:${href}` : href, 'https://duckduckgo.com');
+                const uddg = u.searchParams.get('uddg');
+                if (uddg) href = uddg;
+              } catch {
+                // Keep raw
+              }
+            }
+            if (href.startsWith('//')) href = `https:${href}`;
+            if (!/^https?:\/\//i.test(href)) continue;
+            try {
+              const parsed = new URL(href);
+              const host = parsed.hostname.replace(/^www\./i, '');
+              if (!host || host.includes('duckduckgo.com') || seen.has(parsed.toString())) continue;
+              seen.add(parsed.toString());
+              const title = stripHtmlEntities(m[2]).slice(0, 140) || host;
+              const afterBlock = html.slice(m.index, m.index + 900);
+              const snippetMatch = afterBlock.match(
+                /class="[^"]*(?:result__snippet|result-snippet)[^"]*"[^>]*>([\s\S]*?)<\/(?:a|td|div|span)>/i
+              );
+              const snippet = snippetMatch ? stripHtmlEntities(snippetMatch[1]).slice(0, 220) : undefined;
+              results.push({
+                title,
+                url: parsed.toString(),
+                domain: host,
+                snippet,
+                sourcePlatform: classifyDomain(host),
+              });
+            } catch {
+              // Skip invalid URL
+            }
+          }
+        } catch {
+          // Try next endpoint
+        }
+      }
+      return results;
+    };
+
+    const searchWikipediaViSummary = async (queryStr: string): Promise<{ summary?: string; item?: WebResultItem }> => {
+      try {
+        const searchApi = `https://vi.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(
+          queryStr
+        )}&limit=1&namespace=0&format=json`;
+        const r = await fetch(searchApi, { signal: AbortSignal.timeout(6000) });
+        if (!r.ok) return {};
+        const data = (await r.json()) as [string, string[], string[], string[]];
+        const title = data?.[1]?.[0];
+        const url = data?.[3]?.[0];
+        if (!title || !url) return {};
+        const sumRes = await fetch(
+          `https://vi.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title)}`,
+          { signal: AbortSignal.timeout(6000) }
+        );
+        if (!sumRes.ok) {
+          return {
+            item: {
+              title,
+              url,
+              domain: 'vi.wikipedia.org',
+              sourcePlatform: 'web',
+            },
+          };
+        }
+        const sumJson = (await sumRes.json()) as { extract?: string };
+        const extract = (sumJson.extract || '').trim().slice(0, 380);
+        return {
+          summary: extract || undefined,
+          item: {
+            title: `${title} — Wikipedia`,
+            url,
+            domain: 'vi.wikipedia.org',
+            snippet: extract || undefined,
+            sourcePlatform: 'web',
+          },
+        };
+      } catch {
+        return {};
+      }
+    };
+
     const webTask = async (): Promise<{
       status: 'live' | 'no_api_key' | 'unavailable';
       summary?: string;
@@ -1334,77 +1455,121 @@ NGUYÊN TẮC BẮT BUỘC:
       notice?: string;
     }> => {
       if (!wantWeb) return { status: 'unavailable', results: [] };
+
       const hasAnyKey = Boolean(
         process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY_2 || process.env.GEMINI_API_KEY_3
       );
-      if (!hasAnyKey) {
-        return {
-          status: 'no_api_key',
-          results: [],
-          notice:
-            'Chưa cấu hình GEMINI_API_KEY trên máy chủ để trả danh sách kết quả Web trực tiếp. Bạn vẫn có thể mở trang tìm kiếm công khai của Google hoặc các sàn ngay bên dưới.',
-        };
-      }
-      try {
-        const { result } = await runWithKeyRotation((ai) =>
-          ai.models.generateContent({
-            model: 'gemini-2.5-flash',
-            contents: `Tìm các website và nơi bán uy tín, thực tế tại Việt Nam liên quan đến: "${q}". Tóm tắt ngắn gọn tối đa 2 câu bằng tiếng Việt về nguồn tìm thấy. KHÔNG bịa đường link, KHÔNG bịa giá bán nếu kết quả tìm kiếm không nêu rõ.`,
-            config: {
-              tools: [{ googleSearch: {} }],
-              temperature: 0.2,
-            },
-          })
-        );
-        const rawSummary = String(result.text || '').trim().slice(0, 420);
-        const candidates = (result as {
-          candidates?: Array<{
-            groundingMetadata?: {
-              groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
-            };
-          }>;
-        }).candidates;
-        const chunks = candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-        const seen = new Set<string>();
-        const results: WebResultItem[] = [];
-        for (const ch of chunks) {
-          const uri = String(ch?.web?.uri || '').trim();
-          const title = String(ch?.web?.title || '').trim();
-          if (!uri) continue;
-          try {
-            const parsed = new URL(uri);
-            if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
-            const host = parsed.hostname.replace(/^www\./i, '');
-            if (!host || seen.has(parsed.toString())) continue;
-            seen.add(parsed.toString());
-            results.push({
-              title: title || host,
-              url: parsed.toString(),
-              domain: host,
-              sourcePlatform: classifyDomain(title.includes('.') ? `${host} ${title}` : host),
-            });
-            if (results.length >= 12) break;
-          } catch {
-            // Skip invalid grounding URL
-          }
+
+      // 1. Always try direct open web search (DuckDuckGo + Wikipedia VI) — NO API KEY NEEDED
+      const [ddgResults, wikiRes] = await Promise.all([
+        searchDuckDuckGoHtml(q, 10),
+        searchWikipediaViSummary(q),
+      ]);
+
+      const mergedDirect: WebResultItem[] = [];
+      const seenUrls = new Set<string>();
+      for (const item of ddgResults) {
+        if (!seenUrls.has(item.url)) {
+          seenUrls.add(item.url);
+          mergedDirect.push(item);
         }
+      }
+      if (wikiRes.item && !seenUrls.has(wikiRes.item.url)) {
+        seenUrls.add(wikiRes.item.url);
+        mergedDirect.unshift(wikiRes.item);
+      }
+
+      const directSummary =
+        wikiRes.summary ||
+        ddgResults
+          .slice(0, 2)
+          .map((it) => it.snippet || it.title)
+          .filter(Boolean)
+          .join(' • ')
+          .slice(0, 360) ||
+        undefined;
+
+      if (mergedDirect.length > 0 && !hasAnyKey) {
         return {
-          status: results.length > 0 || rawSummary ? 'live' : 'unavailable',
-          summary: rawSummary || undefined,
-          results,
-          notice:
-            results.length === 0
-              ? 'Google Search chưa trả về đường dẫn trực tiếp cho từ khóa này. Bạn có thể mở trang tìm kiếm công khai bằng nút bên dưới.'
-              : undefined,
-        };
-      } catch {
-        return {
-          status: 'unavailable',
-          results: [],
-          notice:
-            'Tạm thời không truy vấn được kết quả Web trực tiếp từ máy chủ AI. Bạn vẫn có thể mở trang tìm kiếm công khai bên dưới.',
+          status: 'live',
+          summary: directSummary,
+          results: mergedDirect.slice(0, 12),
         };
       }
+
+      // 2. If GEMINI_API_KEY exists, enhance with grounded Search; merge cleanly with direct results
+      if (hasAnyKey) {
+        try {
+          const { result } = await runWithKeyRotation((ai) =>
+            ai.models.generateContent({
+              model: 'gemini-2.5-flash',
+              contents: `Tìm các website và nơi bán uy tín, thực tế tại Việt Nam liên quan đến: "${q}". Tóm tắt ngắn gọn tối đa 2 câu bằng tiếng Việt về nguồn tìm thấy. KHÔNG bịa đường link, KHÔNG bịa giá bán nếu kết quả tìm kiếm không nêu rõ.`,
+              config: {
+                tools: [{ googleSearch: {} }],
+                temperature: 0.2,
+              },
+            })
+          );
+          const rawSummary = String(result.text || '').trim().slice(0, 420);
+          const candidates = (result as {
+            candidates?: Array<{
+              groundingMetadata?: {
+                groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+              };
+            }>;
+          }).candidates;
+          const chunks = candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+          const geminiResults: WebResultItem[] = [];
+          for (const ch of chunks) {
+            const uri = String(ch?.web?.uri || '').trim();
+            const title = String(ch?.web?.title || '').trim();
+            if (!uri) continue;
+            try {
+              const parsed = new URL(uri);
+              if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') continue;
+              const host = parsed.hostname.replace(/^www\./i, '');
+              if (!host || seenUrls.has(parsed.toString())) continue;
+              seenUrls.add(parsed.toString());
+              geminiResults.push({
+                title: title || host,
+                url: parsed.toString(),
+                domain: host,
+                sourcePlatform: classifyDomain(title.includes('.') ? `${host} ${title}` : host),
+              });
+              if (geminiResults.length >= 10) break;
+            } catch {
+              // Skip invalid grounding URL
+            }
+          }
+          const finalResults = [...geminiResults, ...mergedDirect].slice(0, 12);
+          return {
+            status: finalResults.length > 0 || rawSummary || directSummary ? 'live' : 'unavailable',
+            summary: rawSummary || directSummary,
+            results: finalResults,
+            notice:
+              finalResults.length === 0
+                ? 'Chưa thấy đường dẫn trực tiếp cho từ khóa này. Bạn có thể mở trang tìm kiếm công khai bên dưới.'
+                : undefined,
+          };
+        } catch {
+          // Fall through cleanly to direct search results if Gemini key quota exceeded
+        }
+      }
+
+      if (mergedDirect.length > 0 || directSummary) {
+        return {
+          status: 'live',
+          summary: directSummary,
+          results: mergedDirect.slice(0, 12),
+        };
+      }
+
+      return {
+        status: 'unavailable',
+        results: [],
+        notice:
+          'Không lấy được kết quả tìm kiếm web trực tiếp lúc này (do mạng hoặc nguồn chặn truy vấn). Bạn vẫn có thể mở trực tiếp Google hoặc các sàn ngay bên dưới.',
+      };
     };
 
     const ytTask = async (): Promise<YtResultItem[]> => {
@@ -1449,7 +1614,7 @@ NGUYÊN TẮC BẮT BUỘC:
         }
       }
       try {
-        const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`;
+        const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}&sp=EgIQAQ%253D%253D`;
         const upstream = await fetch(searchUrl, {
           headers: {
             'User-Agent':
@@ -1500,6 +1665,28 @@ NGUYÊN TẮC BẮT BUỘC:
             if (out.length > 0) return out;
           }
         }
+        // Fallback regex extraction if JSON layout differs
+        const seenIds = new Set<string>();
+        const fallbackOut: YtResultItem[] = [];
+        const vrRegex = /"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"((?:\\.|[^"\\])*)"/g;
+        let vm: RegExpExecArray | null;
+        while ((vm = vrRegex.exec(html)) !== null && fallbackOut.length < 8) {
+          const vid = vm[1];
+          if (seenIds.has(vid)) continue;
+          seenIds.add(vid);
+          const titleClean = (vm[2] || q)
+            .replace(/\\"/g, '"')
+            .replace(/\\u0026/g, '&')
+            .replace(/\\\\/g, '\\');
+          fallbackOut.push({
+            videoId: vid,
+            title: titleClean,
+            channel: 'YouTube',
+            thumbnailUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+            watchUrl: `https://www.youtube.com/watch?v=${vid}`,
+          });
+        }
+        if (fallbackOut.length > 0) return fallbackOut;
       } catch {
         // Ignore upstream errors
       }
@@ -1516,6 +1703,182 @@ NGUYÊN TẮC BẮT BUỘC:
       youtubeResults,
       notice: webData.notice,
     });
+  });
+
+  // Independent Vietnam Lottery Lookup (NO AI API KEY NEEDED)
+  app.get('/api/lottery', async (req, res) => {
+    const rawRegion = String(req.query.region || 'mb').trim().toLowerCase();
+    const region: 'mb' | 'mt' | 'mn' =
+      rawRegion === 'mt' || rawRegion.includes('trung')
+        ? 'mt'
+        : rawRegion === 'mn' || rawRegion.includes('nam')
+          ? 'mn'
+          : 'mb';
+
+    const regionMeta = {
+      mb: {
+        label: 'Miền Bắc (XSMB)',
+        rssUrl: 'https://xskt.com.vn/rss-feed/mien-bac-xsmb.rss',
+        pageUrl: 'https://xskt.com.vn/xsmb',
+      },
+      mt: {
+        label: 'Miền Trung (XSMT)',
+        rssUrl: 'https://xskt.com.vn/rss-feed/mien-trung-xsmt.rss',
+        pageUrl: 'https://xskt.com.vn/xsmt',
+      },
+      mn: {
+        label: 'Miền Nam (XSMN)',
+        rssUrl: 'https://xskt.com.vn/rss-feed/mien-nam-xsmn.rss',
+        pageUrl: 'https://xskt.com.vn/xsmn',
+      },
+    }[region];
+
+    const decodeXml = (str: string) =>
+      str
+        .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    try {
+      const upstream = await fetch(regionMeta.rssUrl, {
+        headers: {
+          'User-Agent': 'ViLuongBusinessLottery/1.0 (+https)',
+          Accept: 'application/rss+xml, application/xml, text/xml',
+        },
+        signal: AbortSignal.timeout(9000),
+      });
+      if (!upstream.ok) {
+        return res.status(502).json({
+          ok: false,
+          region,
+          regionLabel: regionMeta.label,
+          sourceUrl: regionMeta.pageUrl,
+          error: `Nguồn xổ số trả về HTTP ${upstream.status}.`,
+        });
+      }
+      const xml = await upstream.text();
+      const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
+      const items: Array<{ title: string; link: string; pubDate: string; description: string }> = [];
+      let m: RegExpExecArray | null;
+      while ((m = itemRegex.exec(xml)) !== null && items.length < 14) {
+        const block = m[1];
+        const title = decodeXml(block.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || '');
+        const link = decodeXml(block.match(/<link>([\s\S]*?)<\/link>/i)?.[1] || regionMeta.pageUrl);
+        const pubDate = decodeXml(block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1] || '');
+        const description = decodeXml(block.match(/<description>([\s\S]*?)<\/description>/i)?.[1] || '');
+        if (title || description) {
+          items.push({ title, link, pubDate, description });
+        }
+      }
+      if (items.length === 0) {
+        return res.status(404).json({
+          ok: false,
+          region,
+          regionLabel: regionMeta.label,
+          sourceUrl: regionMeta.pageUrl,
+          error: 'Chưa đọc được bảng kết quả xổ số hôm nay từ nguồn công khai.',
+        });
+      }
+      const latest = items[0];
+      return res.json({
+        ok: true,
+        region,
+        regionLabel: regionMeta.label,
+        title: latest.title,
+        summaryText: latest.description,
+        sourceUrl: latest.link || regionMeta.pageUrl,
+        items,
+      });
+    } catch {
+      return res.status(504).json({
+        ok: false,
+        region,
+        regionLabel: regionMeta.label,
+        sourceUrl: regionMeta.pageUrl,
+        error: 'Hết thời gian kết nối tới trang kết quả xổ số. Bạn có thể bấm mở trang để xem trực tiếp.',
+      });
+    }
+  });
+
+  // Independent Product Lookup across Vietnam Marketplaces (NO AI API KEY NEEDED)
+  app.get('/api/products/search', async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 180);
+    if (!q) {
+      return res.status(400).json({ ok: false, error: 'Thiếu tên sản phẩm cần tìm.' });
+    }
+    const marketplaceLinks = [
+      { id: 'shopee', name: 'Shopee', url: `https://shopee.vn/search?keyword=${encodeURIComponent(q)}` },
+      { id: 'tiktok', name: 'TikTok Shop', url: `https://www.tiktok.com/search?q=${encodeURIComponent(q)}` },
+      { id: 'lazada', name: 'Lazada', url: `https://www.lazada.vn/catalog/?q=${encodeURIComponent(q)}` },
+      { id: 'tiki', name: 'Tiki', url: `https://tiki.vn/search?q=${encodeURIComponent(q)}` },
+      { id: 'sendo', name: 'Sendo', url: `https://www.sendo.vn/tim-kiem?q=${encodeURIComponent(q)}` },
+    ];
+    try {
+      const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`${q} giá bán việt nam`)}&kl=vn-vi`;
+      const upstream = await fetch(ddgUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8',
+        },
+        signal: AbortSignal.timeout(8500),
+      });
+      const results: Array<{ title: string; url: string; domain: string; snippet?: string }> = [];
+      const seen = new Set<string>();
+      if (upstream.ok) {
+        const html = await upstream.text();
+        const linkRegex = /<a[^>]+class="[^"]*(?:result__a|result-link)[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+        let m: RegExpExecArray | null;
+        while ((m = linkRegex.exec(html)) !== null && results.length < 8) {
+          let href = m[1].replace(/&amp;/g, '&').trim();
+          if (href.includes('uddg=')) {
+            try {
+              const u = new URL(href.startsWith('//') ? `https:${href}` : href, 'https://duckduckgo.com');
+              const uddg = u.searchParams.get('uddg');
+              if (uddg) href = uddg;
+            } catch {
+              // ignore
+            }
+          }
+          if (href.startsWith('//')) href = `https:${href}`;
+          if (!/^https?:\/\//i.test(href)) continue;
+          try {
+            const parsed = new URL(href);
+            const host = parsed.hostname.replace(/^www\./i, '');
+            if (!host || host.includes('duckduckgo.com') || seen.has(parsed.toString())) continue;
+            seen.add(parsed.toString());
+            const title = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140) || host;
+            const after = html.slice(m.index, m.index + 850);
+            const snipM = after.match(/class="[^"]*(?:result__snippet|result-snippet)[^"]*"[^>]*>([\s\S]*?)<\/(?:a|td|div|span)>/i);
+            const snippet = snipM
+              ? snipM[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220)
+              : undefined;
+            results.push({ title, url: parsed.toString(), domain: host, snippet });
+          } catch {
+            // skip
+          }
+        }
+      }
+      return res.json({
+        ok: true,
+        query: q,
+        results,
+        marketplaceLinks,
+      });
+    } catch {
+      return res.json({
+        ok: true,
+        query: q,
+        results: [],
+        marketplaceLinks,
+        notice: 'Không lấy được trích đoạn tìm kiếm nhanh, bạn vẫn có thể mở thẳng trang các sàn bên dưới.',
+      });
+    }
   });
 
   app.get('/api/youtube/search', async (req, res) => {
@@ -2279,388 +2642,6 @@ NGUYÊN TẮC BẮT BUỘC:
     }
   });
 
-  // -------------------------------------------------------------------------
-  // Vietnam Lottery Schedule & Live Official Result Fetcher (No Mock Numbers)
-  // -------------------------------------------------------------------------
-  type LotteryRegion = 'mien-bac' | 'mien-trung' | 'mien-nam';
-  interface LotteryStationDef {
-    id: string;
-    name: string;
-    region: LotteryRegion;
-    regionLabel: string;
-    drawTime: string;
-    rssUrl: string;
-    aliases: string[];
-  }
-
-  const getVietnamDateParts = (): {
-    isoDate: string;
-    displayDate: string;
-    dayOfWeek: number;
-    weekdayLabel: string;
-    hour: number;
-    minute: number;
-  } => {
-    const now = new Date();
-    const fmt = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Ho_Chi_Minh',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-      weekday: 'short',
-    });
-    const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]));
-    const wkMap: Record<string, { idx: number; label: string }> = {
-      Sun: { idx: 0, label: 'Chủ Nhật' },
-      Mon: { idx: 1, label: 'Thứ Hai' },
-      Tue: { idx: 2, label: 'Thứ Ba' },
-      Wed: { idx: 3, label: 'Thứ Tư' },
-      Thu: { idx: 4, label: 'Thứ Năm' },
-      Fri: { idx: 5, label: 'Thứ Sáu' },
-      Sat: { idx: 6, label: 'Thứ Bảy' },
-    };
-    const wk = wkMap[parts.weekday] || { idx: 0, label: 'Chủ Nhật' };
-    return {
-      isoDate: `${parts.year}-${parts.month}-${parts.day}`,
-      displayDate: `${parts.day}/${parts.month}/${parts.year}`,
-      dayOfWeek: wk.idx,
-      weekdayLabel: wk.label,
-      hour: Number(parts.hour || 0),
-      minute: Number(parts.minute || 0),
-    };
-  };
-
-  const LOTTERY_STATIONS_BY_ID: Record<string, Omit<LotteryStationDef, 'region' | 'regionLabel' | 'drawTime'>> = {
-    'mien-bac': { id: 'mien-bac', name: 'Miền Bắc', rssUrl: 'https://xskt.com.vn/rss-feed/mien-bac-xsmb.rss', aliases: ['mien bac', 'mb', 'xsmb', 'thu do', 'ha noi', 'quang ninh', 'bac ninh', 'hai phong', 'nam dinh', 'thai binh'] },
-    'tp-hcm': { id: 'tp-hcm', name: 'TP. Hồ Chí Minh', rssUrl: 'https://xskt.com.vn/rss-feed/tp-hcm-xshcm.rss', aliases: ['tp hcm', 'tphcm', 'ho chi minh', 'sai gon', 'hcm', 'xshcm'] },
-    'dong-thap': { id: 'dong-thap', name: 'Đồng Tháp', rssUrl: 'https://xskt.com.vn/rss-feed/dong-thap-xsdt.rss', aliases: ['dong thap', 'xsdt'] },
-    'ca-mau': { id: 'ca-mau', name: 'Cà Mau', rssUrl: 'https://xskt.com.vn/rss-feed/ca-mau-xscm.rss', aliases: ['ca mau', 'xscm'] },
-    'ben-tre': { id: 'ben-tre', name: 'Bến Tre', rssUrl: 'https://xskt.com.vn/rss-feed/ben-tre-xsbt.rss', aliases: ['ben tre', 'xsbt'] },
-    'vung-tau': { id: 'vung-tau', name: 'Vũng Tàu', rssUrl: 'https://xskt.com.vn/rss-feed/vung-tau-xsvt.rss', aliases: ['vung tau', 'xsvt', 'ba ria'] },
-    'bac-lieu': { id: 'bac-lieu', name: 'Bạc Liêu', rssUrl: 'https://xskt.com.vn/rss-feed/bac-lieu-xsbl.rss', aliases: ['bac lieu', 'xsbl'] },
-    'dong-nai': { id: 'dong-nai', name: 'Đồng Nai', rssUrl: 'https://xskt.com.vn/rss-feed/dong-nai-xsdn.rss', aliases: ['dong nai', 'xsdn'] },
-    'can-tho': { id: 'can-tho', name: 'Cần Thơ', rssUrl: 'https://xskt.com.vn/rss-feed/can-tho-xsct.rss', aliases: ['can tho', 'xsct'] },
-    'soc-trang': { id: 'soc-trang', name: 'Sóc Trăng', rssUrl: 'https://xskt.com.vn/rss-feed/soc-trang-xsst.rss', aliases: ['soc trang', 'xsst'] },
-    'tay-ninh': { id: 'tay-ninh', name: 'Tây Ninh', rssUrl: 'https://xskt.com.vn/rss-feed/tay-ninh-xstn.rss', aliases: ['tay ninh', 'xstn'] },
-    'an-giang': { id: 'an-giang', name: 'An Giang', rssUrl: 'https://xskt.com.vn/rss-feed/an-giang-xsag.rss', aliases: ['an giang', 'xsag'] },
-    'binh-thuan': { id: 'binh-thuan', name: 'Bình Thuận', rssUrl: 'https://xskt.com.vn/rss-feed/binh-thuan-xsbth.rss', aliases: ['binh thuan', 'xsbth'] },
-    'vinh-long': { id: 'vinh-long', name: 'Vĩnh Long', rssUrl: 'https://xskt.com.vn/rss-feed/vinh-long-xsvl.rss', aliases: ['vinh long', 'xsvl'] },
-    'binh-duong': { id: 'binh-duong', name: 'Bình Dương', rssUrl: 'https://xskt.com.vn/rss-feed/binh-duong-xsbd.rss', aliases: ['binh duong', 'xsbd'] },
-    'tra-vinh': { id: 'tra-vinh', name: 'Trà Vinh', rssUrl: 'https://xskt.com.vn/rss-feed/tra-vinh-xstv.rss', aliases: ['tra vinh', 'xstv'] },
-    'long-an': { id: 'long-an', name: 'Long An', rssUrl: 'https://xskt.com.vn/rss-feed/long-an-xsla.rss', aliases: ['long an', 'xsla'] },
-    'binh-phuoc': { id: 'binh-phuoc', name: 'Bình Phước', rssUrl: 'https://xskt.com.vn/rss-feed/binh-phuoc-xsbp.rss', aliases: ['binh phuoc', 'xsbp'] },
-    'hau-giang': { id: 'hau-giang', name: 'Hậu Giang', rssUrl: 'https://xskt.com.vn/rss-feed/hau-giang-xshg.rss', aliases: ['hau giang', 'xshg'] },
-    'tien-giang': { id: 'tien-giang', name: 'Tiền Giang', rssUrl: 'https://xskt.com.vn/rss-feed/tien-giang-xstg.rss', aliases: ['tien giang', 'xstg'] },
-    'kien-giang': { id: 'kien-giang', name: 'Kiên Giang', rssUrl: 'https://xskt.com.vn/rss-feed/kien-giang-xskg.rss', aliases: ['kien giang', 'xskg'] },
-    'da-lat': { id: 'da-lat', name: 'Đà Lạt (Lâm Đồng)', rssUrl: 'https://xskt.com.vn/rss-feed/da-lat-xsdl.rss', aliases: ['da lat', 'lam dong', 'xsdl'] },
-    'thua-thien-hue': { id: 'thua-thien-hue', name: 'Thừa Thiên Huế', rssUrl: 'https://xskt.com.vn/rss-feed/thua-thien-hue-xstth.rss', aliases: ['hue', 'thua thien hue', 'xstth'] },
-    'phu-yen': { id: 'phu-yen', name: 'Phú Yên', rssUrl: 'https://xskt.com.vn/rss-feed/phu-yen-xspy.rss', aliases: ['phu yen', 'xspy'] },
-    'dak-lak': { id: 'dak-lak', name: 'Đắk Lắk', rssUrl: 'https://xskt.com.vn/rss-feed/dak-lak-xsdlk.rss', aliases: ['dak lak', 'dac lac', 'xsdlk'] },
-    'quang-nam': { id: 'quang-nam', name: 'Quảng Nam', rssUrl: 'https://xskt.com.vn/rss-feed/quang-nam-xsqnm.rss', aliases: ['quang nam', 'xsqnm'] },
-    'da-nang': { id: 'da-nang', name: 'Đà Nẵng', rssUrl: 'https://xskt.com.vn/rss-feed/da-nang-xsdng.rss', aliases: ['da nang', 'xsdng'] },
-    'khanh-hoa': { id: 'khanh-hoa', name: 'Khánh Hòa', rssUrl: 'https://xskt.com.vn/rss-feed/khanh-hoa-xskh.rss', aliases: ['khanh hoa', 'nha trang', 'xskh'] },
-    'binh-dinh': { id: 'binh-dinh', name: 'Bình Định', rssUrl: 'https://xskt.com.vn/rss-feed/binh-dinh-xsbdi.rss', aliases: ['binh dinh', 'xsbdi'] },
-    'quang-tri': { id: 'quang-tri', name: 'Quảng Trị', rssUrl: 'https://xskt.com.vn/rss-feed/quang-tri-xsqt.rss', aliases: ['quang tri', 'xsqt'] },
-    'quang-binh': { id: 'quang-binh', name: 'Quảng Bình', rssUrl: 'https://xskt.com.vn/rss-feed/quang-binh-xsqb.rss', aliases: ['quang binh', 'xsqb'] },
-    'gia-lai': { id: 'gia-lai', name: 'Gia Lai', rssUrl: 'https://xskt.com.vn/rss-feed/gia-lai-xsgl.rss', aliases: ['gia lai', 'xsgl'] },
-    'ninh-thuan': { id: 'ninh-thuan', name: 'Ninh Thuận', rssUrl: 'https://xskt.com.vn/rss-feed/ninh-thuan-xsnt.rss', aliases: ['ninh thuan', 'xsnt'] },
-    'quang-ngai': { id: 'quang-ngai', name: 'Quảng Ngãi', rssUrl: 'https://xskt.com.vn/rss-feed/quang-ngai-xsqng.rss', aliases: ['quang ngai', 'xsqng'] },
-    'dak-nong': { id: 'dak-nong', name: 'Đắk Nông', rssUrl: 'https://xskt.com.vn/rss-feed/dak-nong-xsdno.rss', aliases: ['dak nong', 'dac nong', 'xsdno'] },
-    'kon-tum': { id: 'kon-tum', name: 'Kon Tum', rssUrl: 'https://xskt.com.vn/rss-feed/kon-tum-xskt.rss', aliases: ['kon tum', 'kontum', 'xskt'] },
-  };
-
-  const buildDailyLotterySchedule = (dayOfWeek: number): LotteryStationDef[] => {
-    const mnMap: Record<number, string[]> = {
-      0: ['tien-giang', 'kien-giang', 'da-lat'],
-      1: ['tp-hcm', 'dong-thap', 'ca-mau'],
-      2: ['ben-tre', 'vung-tau', 'bac-lieu'],
-      3: ['dong-nai', 'can-tho', 'soc-trang'],
-      4: ['tay-ninh', 'an-giang', 'binh-thuan'],
-      5: ['vinh-long', 'binh-duong', 'tra-vinh'],
-      6: ['tp-hcm', 'long-an', 'binh-phuoc', 'hau-giang'],
-    };
-    const mtMap: Record<number, string[]> = {
-      0: ['kon-tum', 'khanh-hoa', 'thua-thien-hue'],
-      1: ['thua-thien-hue', 'phu-yen'],
-      2: ['dak-lak', 'quang-nam'],
-      3: ['da-nang', 'khanh-hoa'],
-      4: ['binh-dinh', 'quang-tri', 'quang-binh'],
-      5: ['gia-lai', 'ninh-thuan'],
-      6: ['da-nang', 'quang-ngai', 'dak-nong'],
-    };
-    const mbProvinceByDay: Record<number, string> = {
-      0: 'Thái Bình',
-      1: 'Hà Nội',
-      2: 'Quảng Ninh',
-      3: 'Bắc Ninh',
-      4: 'Hà Nội',
-      5: 'Hải Phòng',
-      6: 'Nam Định',
-    };
-    const out: LotteryStationDef[] = [
-      {
-        ...LOTTERY_STATIONS_BY_ID['mien-bac'],
-        name: `Miền Bắc (${mbProvinceByDay[dayOfWeek] || 'Hà Nội'})`,
-        region: 'mien-bac',
-        regionLabel: 'Miền Bắc',
-        drawTime: '18:15',
-      },
-    ];
-    for (const id of mtMap[dayOfWeek] || []) {
-      const base = LOTTERY_STATIONS_BY_ID[id];
-      if (base) out.push({ ...base, region: 'mien-trung', regionLabel: 'Miền Trung', drawTime: '17:15' });
-    }
-    for (const id of mnMap[dayOfWeek] || []) {
-      const base = LOTTERY_STATIONS_BY_ID[id];
-      if (base) out.push({ ...base, region: 'mien-nam', regionLabel: 'Miền Nam', drawTime: '16:15' });
-    }
-    return out;
-  };
-
-  const normalizeLotteryText = (raw: string): string =>
-    raw
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/đ/gi, 'd')
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-  const resolveLotteryStation = (query: string, todayStations: LotteryStationDef[]): LotteryStationDef | null => {
-    const clean = normalizeLotteryText(query);
-    if (!clean) return null;
-
-    // Prioritize today's scheduled stations first
-    for (const st of todayStations) {
-      if (st.id === clean || normalizeLotteryText(st.name) === clean) return st;
-      if (st.aliases.some((a) => clean === a || clean.includes(a))) return st;
-    }
-
-    // Fallback to all known stations
-    for (const [id, st] of Object.entries(LOTTERY_STATIONS_BY_ID)) {
-      if (id === clean || normalizeLotteryText(st.name) === clean || st.aliases.some((a) => clean === a || clean.includes(a))) {
-        const region: LotteryRegion = id === 'mien-bac'
-          ? 'mien-bac'
-          : ['thua-thien-hue', 'phu-yen', 'dak-lak', 'quang-nam', 'da-nang', 'khanh-hoa', 'binh-dinh', 'quang-tri', 'quang-binh', 'gia-lai', 'ninh-thuan', 'quang-ngai', 'dak-nong', 'kon-tum'].includes(id)
-            ? 'mien-trung'
-            : 'mien-nam';
-        return {
-          ...st,
-          region,
-          regionLabel: region === 'mien-bac' ? 'Miền Bắc' : region === 'mien-trung' ? 'Miền Trung' : 'Miền Nam',
-          drawTime: region === 'mien-bac' ? '18:15' : region === 'mien-trung' ? '17:15' : '16:15',
-        };
-      }
-    }
-    return null;
-  };
-
-  const parseLotteryRssItem = (xml: string): {
-    itemDate: string;
-    title: string;
-    prizes: Array<{ label: string; numbers: string[] }>;
-  } | null => {
-    const itemMatch = xml.match(/<item>([\s\S]*?)<\/item>/i);
-    if (!itemMatch) return null;
-    const itemBody = itemMatch[1];
-    const titleRaw = (itemBody.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i)?.[1] || '').trim();
-    const descRaw = (itemBody.match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/i)?.[1] || '')
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/&nbsp;/gi, ' ')
-      .trim();
-
-    const dateMatch = `${titleRaw} ${descRaw}`.match(/(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?/);
-    const itemDate = dateMatch
-      ? `${dateMatch[1].padStart(2, '0')}/${dateMatch[2].padStart(2, '0')}${dateMatch[3] ? `/${dateMatch[3].length === 2 ? `20${dateMatch[3]}` : dateMatch[3]}` : ''}`
-      : '';
-
-    const normalizedDesc = descRaw
-      .replace(/G\.?\s*([1-8])\s*:/gi, '\nG$1:')
-      .replace(/Giải\s*([1-8])\s*:/gi, '\nG$1:')
-      .replace(/Giải\s*(ĐB|DB)\s*:/gi, '\nĐB:')
-      .replace(/(ĐB|DB)\s*:/gi, '\nĐB:')
-      .replace(/(\d+)([1-8])\s*:\s*/g, '$1\nG$2: ')
-      .replace(/(?:^|\s)([1-8])\s*:\s*/g, '\nG$1: ')
-      .trim();
-    const lines = normalizedDesc.split(/\n+/).map((l) => l.trim()).filter(Boolean);
-
-    const prizeNameMap: Record<string, string> = {
-      'ĐB': 'Giải Đặc Biệt',
-      'DB': 'Giải Đặc Biệt',
-      'G1': 'Giải Nhất',
-      'G2': 'Giải Nhì',
-      'G3': 'Giải Ba',
-      'G4': 'Giải Tư',
-      'G5': 'Giải Năm',
-      'G6': 'Giải Sáu',
-      'G7': 'Giải Bảy',
-      'G8': 'Giải Tám',
-    };
-
-    const prizes: Array<{ label: string; numbers: string[] }> = [];
-    for (const line of lines) {
-      const m = line.match(/^(ĐB|DB|G[1-8])\s*:\s*(.+)$/i);
-      if (!m) continue;
-      const rawKey = m[1].toUpperCase();
-      const label = prizeNameMap[rawKey] || `Giải ${rawKey}`;
-      const nums = (m[2].match(/\d{2,6}/g) || []).map((n) => n.trim());
-      if (nums.length > 0) {
-        prizes.push({ label, numbers: nums });
-      }
-    }
-
-    if (prizes.length === 0) return null;
-    return { itemDate, title: titleRaw, prizes };
-  };
-
-  app.get('/api/lottery/schedule', (_req, res) => {
-    const vn = getVietnamDateParts();
-    const stations = buildDailyLotterySchedule(vn.dayOfWeek);
-    return res.json({
-      ok: true,
-      timezone: 'Asia/Ho_Chi_Minh',
-      isoDate: vn.isoDate,
-      displayDate: vn.displayDate,
-      weekdayLabel: vn.weekdayLabel,
-      currentTime: `${String(vn.hour).padStart(2, '0')}:${String(vn.minute).padStart(2, '0')}`,
-      stations: stations.map((s) => ({
-        id: s.id,
-        name: s.name,
-        region: s.region,
-        regionLabel: s.regionLabel,
-        drawTime: s.drawTime,
-      })),
-    });
-  });
-
-  app.get('/api/lottery/results', async (req, res) => {
-    const stationQuery = String(req.query.station || req.query.q || '').trim();
-    const vn = getVietnamDateParts();
-    const todayStations = buildDailyLotterySchedule(vn.dayOfWeek);
-    const station = resolveLotteryStation(stationQuery, todayStations);
-
-    if (!station) {
-      return res.status(400).json({
-        ok: false,
-        status: 'station_not_found',
-        displayDate: vn.displayDate,
-        weekdayLabel: vn.weekdayLabel,
-        todayStations: todayStations.map((s) => ({
-          id: s.id,
-          name: s.name,
-          regionLabel: s.regionLabel,
-          drawTime: s.drawTime,
-        })),
-        message: 'Không nhận diện được đài xổ số anh yêu cầu. Vui lòng chọn một trong các đài mở thưởng hôm nay.',
-      });
-    }
-
-    try {
-      const resp = await fetch(station.rssUrl, {
-        headers: {
-          'User-Agent': 'ViLuongAssistant/1.0 (+https://viluong.business)',
-          Accept: 'application/rss+xml, application/xml, text/xml',
-        },
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!resp.ok) {
-        return res.json({
-          ok: false,
-          status: 'source_unavailable',
-          station: {
-            id: station.id,
-            name: station.name,
-            regionLabel: station.regionLabel,
-            drawTime: station.drawTime,
-          },
-          displayDate: vn.displayDate,
-          message: `Nguồn kết quả ${station.name} tạm phản hồi HTTP ${resp.status}. Anh thử lại sau nhé.`,
-        });
-      }
-
-      const xml = await resp.text();
-      const parsed = parseLotteryRssItem(xml);
-      if (!parsed || parsed.prizes.length === 0) {
-        return res.json({
-          ok: false,
-          status: 'source_unavailable',
-          station: {
-            id: station.id,
-            name: station.name,
-            regionLabel: station.regionLabel,
-            drawTime: station.drawTime,
-          },
-          displayDate: vn.displayDate,
-          message: `Chưa đọc được bảng số hợp lệ từ nguồn ${station.name}.`,
-        });
-      }
-
-      const [drawHour, drawMin] = station.drawTime.split(':').map(Number);
-      const nowMins = vn.hour * 60 + vn.minute;
-      const drawMins = drawHour * 60 + drawMin;
-      const shortToday = vn.displayDate.slice(0, 5); // dd/MM
-      const matchesToday =
-        parsed.itemDate.startsWith(shortToday) || parsed.itemDate === vn.displayDate;
-      const scheduledToday = todayStations.some((s) => s.id === station.id);
-
-      if (scheduledToday && !matchesToday && nowMins < drawMins + 15) {
-        return res.json({
-          ok: true,
-          status: 'not_drawn_yet',
-          isTodayResult: false,
-          station: {
-            id: station.id,
-            name: station.name,
-            regionLabel: station.regionLabel,
-            drawTime: station.drawTime,
-          },
-          displayDate: vn.displayDate,
-          latestAvailableDate: parsed.itemDate,
-          prizes: parsed.prizes,
-          sourceUrl: station.rssUrl,
-          message: `Đài ${station.name} hôm nay (${vn.weekdayLabel} ${vn.displayDate}) quay lúc ${station.drawTime} nên hiện chưa có kết quả hôm nay. Kỳ mở thưởng gần nhất hiện có là ngày ${parsed.itemDate || 'gần nhất'}.`,
-        });
-      }
-
-      return res.json({
-        ok: true,
-        status: 'available',
-        isTodayResult: matchesToday,
-        station: {
-          id: station.id,
-          name: station.name,
-          regionLabel: station.regionLabel,
-          drawTime: station.drawTime,
-        },
-        displayDate: matchesToday ? vn.displayDate : (parsed.itemDate || vn.displayDate),
-        weekdayLabel: vn.weekdayLabel,
-        prizes: parsed.prizes,
-        sourceUrl: station.rssUrl,
-        message: matchesToday
-          ? `Kết quả xổ số đài ${station.name} hôm nay ${vn.displayDate}:`
-          : `Kết quả xổ số đài ${station.name} kỳ ${parsed.itemDate || 'mới nhất'} (Hôm nay chưa có kỳ quay hoặc chưa cập nhật):`,
-      });
-    } catch {
-      return res.json({
-        ok: false,
-        status: 'source_unavailable',
-        station: {
-          id: station.id,
-          name: station.name,
-          regionLabel: station.regionLabel,
-          drawTime: station.drawTime,
-        },
-        displayDate: vn.displayDate,
-        message: `Không kết nối được nguồn dữ liệu xổ số cho đài ${station.name} lúc này.`,
-      });
-    }
-  });
-
   const crc32Table = (() => {
     const tbl = new Uint32Array(256);
     for (let n = 0; n < 256; n += 1) {
@@ -2865,22 +2846,7 @@ NGUYÊN TẮC BẮT BUỘC:
   });
 
   app.get('/api/export/capacitor-starter.zip', (_req, res) => {
-    try {
-      const zipBuffer = buildProjectZipBuffer(__dirname, new Set(CAPACITOR_STARTER_FILES));
-      res.setHeader('Content-Type', 'application/zip');
-      res.setHeader(
-        'Content-Disposition',
-        'attachment; filename="vi-luong-capacitor-7tabs-starter.zip"'
-      );
-      res.setHeader('Content-Length', String(zipBuffer.length));
-      res.setHeader('Cache-Control', 'no-store');
-      return res.status(200).send(zipBuffer);
-    } catch (err: unknown) {
-      return res.status(500).json({
-        ok: false,
-        error: err instanceof Error ? err.message : 'Không thể đóng gói file ZIP cấu trúc.',
-      });
-    }
+    return res.redirect(302, '/api/export/source.zip');
   });
 
   app.get('/api/export/source.zip', (_req, res) => {
@@ -2889,7 +2855,7 @@ NGUYÊN TẮC BẮT BUỘC:
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader(
         'Content-Disposition',
-        'attachment; filename="vi-luong-ai-business-android-source.zip"'
+        'attachment; filename="vi-luong-ai-business-complete.zip"'
       );
       res.setHeader('Content-Length', String(zipBuffer.length));
       res.setHeader('Cache-Control', 'no-store');

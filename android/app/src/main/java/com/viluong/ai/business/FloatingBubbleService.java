@@ -26,7 +26,6 @@ import android.graphics.Shader;
 import android.graphics.SweepGradient;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.media.AudioManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -56,6 +55,18 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Dedicated Liquid Glass 3D Floating Assistant Overlay Service.
+ *
+ * Key guarantees:
+ * 1. Strictly checks Settings.canDrawOverlays(context) before adding TYPE_APPLICATION_OVERLAY.
+ *    If permission is missing or denied, falls back safely to a tap-to-open notification without crashing.
+ * 2. Connected directly to real assistant states (IDLE, LISTENING, THINKING, SPEAKING, ERROR) and
+ *    real microphone RMS amplitude from AudioCoordinator's single shared SpeechRecognizer.
+ * 3. Every wake session gets a unique monotonic sessionId (AtomicLong). Per-session silence timeout
+ *    (default 7,000 ms, configurable 4,000-15,000 ms), active-speech cap (18s), processing watchdog (22s),
+ *    and exit animations are strictly gated by sessionId so stale callbacks NEVER hang or dismiss a new session.
+ * 4. Smoothly remembers user-dragged (x, y) coordinates in SharedPreferences and clamps to screen bounds.
+ * 5. Handles WebView-dead/backgrounded delivery cleanly with ACK verification, basic offline time/date
+ *    fallback, Activity launch when allowed, and honest native TTS status if Android suspended the WebView.
  */
 public class FloatingBubbleService extends Service {
     private static final String TAG = "FloatingBubbleService";
@@ -75,7 +86,7 @@ public class FloatingBubbleService extends Service {
     private static final long SPEAKING_WATCHDOG_MS = 32000L;
     private static final long ERROR_DISPLAY_MS = 2500L;
     private static final long POST_SPEECH_LINGER_MS = 1400L;
-    private static final long WAKE_RESUME_COOLDOWN_MS = 10000L;
+    private static final long WAKE_RESUME_COOLDOWN_MS = 450L;
 
     public static final String ACTION_START_WAKE_SESSION = "com.viluong.ai.business.BUBBLE_START_WAKE";
     public static final String ACTION_UPDATE_STATE = "com.viluong.ai.business.BUBBLE_UPDATE_STATE";
@@ -123,6 +134,10 @@ public class FloatingBubbleService extends Service {
     private volatile boolean speechDetectedInSession = false;
     private volatile boolean currentSessionLocked = false;
     private volatile String currentTriggerSource = "wake_word";
+
+    // -------------------------------------------------------------------------
+    // Public Static Control API
+    // -------------------------------------------------------------------------
 
     public static boolean isSessionActive() {
         BubbleState st = currentState;
@@ -194,7 +209,7 @@ public class FloatingBubbleService extends Service {
         } catch (Exception e) {
             Log.w(TAG, "Unable to start FloatingBubbleService from background: " + e.getMessage());
             postWakeTapNotification(context, cleanRem, "Chạm để nói lệnh với Trợ lý Vĩ Lương");
-            AiForegroundService.syncWakePauseFromSavedState();
+            AiForegroundService.setWakeListenerPaused(false);
         }
         return sessionId;
     }
@@ -289,7 +304,8 @@ public class FloatingBubbleService extends Service {
         currentState = BubbleState.IDLE;
         currentCaption = "";
         overlayAttached = false;
-        AiForegroundService.syncWakePauseFromSavedState();
+        AiForegroundService.setProcessingCommand(context, false);
+        AiForegroundService.setWakeListenerPaused(false);
         if (context != null) {
             try {
                 context.getApplicationContext().stopService(new Intent(context.getApplicationContext(), FloatingBubbleService.class));
@@ -314,14 +330,9 @@ public class FloatingBubbleService extends Service {
         return clean.length() > 78 ? clean.substring(0, 75) + "..." : clean;
     }
 
-    private boolean isMusicOrMediaPlayingNow() {
-        try {
-            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-            return am != null && am.isMusicActive();
-        } catch (Exception ignored) {
-            return false;
-        }
-    }
+    // -------------------------------------------------------------------------
+    // Service Lifecycle
+    // -------------------------------------------------------------------------
 
     @Override
     public void onCreate() {
@@ -381,7 +392,8 @@ public class FloatingBubbleService extends Service {
         currentCaption = "";
         overlayAttached = false;
         activeService = null;
-        AiForegroundService.syncWakePauseFromSavedState();
+        AiForegroundService.setProcessingCommand(this, false);
+        AiForegroundService.setWakeListenerPaused(false);
         super.onDestroy();
     }
 
@@ -390,6 +402,10 @@ public class FloatingBubbleService extends Service {
         return null;
     }
 
+    // -------------------------------------------------------------------------
+    // Core Wake Session State Machine (Main Thread Only)
+    // -------------------------------------------------------------------------
+
     private void beginWakeSessionOnMain(
         long sessionId,
         String remainder,
@@ -397,17 +413,12 @@ public class FloatingBubbleService extends Service {
         String triggerSource,
         boolean startListening
     ) {
+        // Ignore superseded wake requests
         if (sessionId < currentSessionId) {
             return;
         }
 
-        if ("wake_word".equals(triggerSource) && remainder.isEmpty() && isMusicOrMediaPlayingNow()) {
-            currentSessionId = 0L;
-            currentState = BubbleState.IDLE;
-            scheduleResumeWakeOnMain();
-            return;
-        }
-
+        // Cancel any previous session's timers, hide animation, and background mic cleanly
         cancelAllSessionTimersOnMain();
         cancelResumeWakeTimerOnMain();
         if (hideAnimator != null) {
@@ -437,11 +448,10 @@ public class FloatingBubbleService extends Service {
                 dispatchTranscriptOnMain(sessionId, remainder);
                 return;
             }
-            if (!isLocked) {
-                currentSessionId = 0L;
-                currentState = BubbleState.IDLE;
-                scheduleResumeWakeOnMain();
-            }
+            // Always release wake listener cleanly when overlay cannot be attached so it never gets stuck paused
+            currentSessionId = 0L;
+            currentState = BubbleState.IDLE;
+            scheduleResumeWakeOnMain();
             return;
         }
 
@@ -454,6 +464,7 @@ public class FloatingBubbleService extends Service {
             return;
         }
 
+        // Immediate inline command captured right after the wake phrase (e.g. "OK trợ lý mấy giờ rồi")
         if (!remainder.isEmpty()) {
             if (AiForegroundService.isEndConversationCommand(remainder)) {
                 applyVisualStateOnMain(BubbleState.IDLE, "Đã đóng trợ lý");
@@ -482,118 +493,119 @@ public class FloatingBubbleService extends Service {
             return;
         }
 
-        if ("wake_word".equals(triggerSource)) {
-            applyVisualStateOnMain(BubbleState.SPEAKING, "Có tôi đây, bạn cần tôi giúp gì?");
-            AudioCoordinator.getInstance(this).enqueueAssistantSpeech(
-                "Có tôi đây, bạn cần tôi giúp gì?",
-                true,
-                () -> mainHandler.post(() -> {
-                    if (currentSessionId == sessionId) {
-                        startListeningForCommandOnMain(sessionId);
-                    }
-                })
-            );
-            // Dự phòng nếu TTS bị kẹt thì vẫn mở nghe sau 1.4s
-            mainHandler.postDelayed(() -> {
-                if (currentSessionId == sessionId && currentState == BubbleState.SPEAKING && !nativeOwnedSpeechForSession) {
-                    startListeningForCommandOnMain(sessionId);
+        Runnable openCommandRecognizer = () -> {
+            if (currentSessionId != sessionId) return;
+            if (!FloatingBubbleService.isSessionActive()) return;
+            applyVisualStateOnMain(BubbleState.LISTENING, "Đang nghe lệnh...");
+            long silenceTimeoutMs = clampSilenceTimeout(AiForegroundService.bubbleSilenceTimeoutMs);
+            armSilenceTimeoutOnMain(sessionId, silenceTimeoutMs);
+
+            AudioCoordinator.getInstance(this).startBackgroundCommandRecognition(new AudioCoordinator.CommandSpeechCallback() {
+                @Override
+                public void onReady() {
+                    if (currentSessionId != sessionId) return;
+                    applyVisualStateOnMain(BubbleState.LISTENING, "Đang nghe lệnh...");
                 }
-            }, 1400L);
-            return;
-        }
 
-        startListeningForCommandOnMain(sessionId);
-    }
-
-    private void startListeningForCommandOnMain(long sessionId) {
-        if (currentSessionId != sessionId) return;
-        applyVisualStateOnMain(BubbleState.LISTENING, "Đang nghe anh nói...");
-        long silenceTimeoutMs = clampSilenceTimeout(AiForegroundService.bubbleSilenceTimeoutMs);
-        armSilenceTimeoutOnMain(sessionId, silenceTimeoutMs);
-
-        AudioCoordinator.getInstance(this).startBackgroundCommandRecognition(new AudioCoordinator.CommandSpeechCallback() {
-            @Override
-            public void onReady() {
-                if (currentSessionId != sessionId) return;
-                applyVisualStateOnMain(BubbleState.LISTENING, "Đang nghe lệnh...");
-            }
-
-            @Override
-            public void onBeginningOfSpeech() {
-                if (currentSessionId != sessionId) return;
-                speechDetectedInSession = true;
-                armSilenceTimeoutOnMain(sessionId, ACTIVE_SPEECH_MAX_MS);
-            }
-
-            @Override
-            public void onRmsChanged(float rmsdB) {
-                if (currentSessionId != sessionId || orbView == null) return;
-                float normalized = Math.max(0f, Math.min(1f, (rmsdB + 2f) / 12f));
-                orbView.setAudioLevel(normalized);
-            }
-
-            @Override
-            public void onPartial(String text) {
-                if (currentSessionId != sessionId) return;
-                String clean = text != null ? text.trim() : "";
-                if (!clean.isEmpty()) {
+                @Override
+                public void onBeginningOfSpeech() {
+                    if (currentSessionId != sessionId) return;
                     speechDetectedInSession = true;
+                    // User is speaking: replace initial 6-8s silence timeout with generous active-speech safety cap
                     armSilenceTimeoutOnMain(sessionId, ACTIVE_SPEECH_MAX_MS);
-                    applyVisualStateOnMain(
-                        BubbleState.LISTENING,
-                        currentSessionLocked ? "Đang nghe..." : truncateCaption(clean)
-                    );
-                }
-            }
-
-            @Override
-            public void onResult(String text) {
-                if (currentSessionId != sessionId) return;
-                cancelSilenceTimeoutOnMain();
-                if (orbView != null) orbView.setAudioLevel(0f);
-
-                String raw = text != null ? text.trim() : "";
-                String stripped = AiForegroundService.extractAfterWakeWord(raw);
-                String command = !stripped.isEmpty() ? stripped : raw;
-
-                if (command.isEmpty()) {
-                    finishAndHideSessionOnMain(sessionId, true);
-                    return;
-                }
-                if (AiForegroundService.isEndConversationCommand(raw) || AiForegroundService.isEndConversationCommand(command)) {
-                    speakNativeBubbleReplyOnMain(sessionId, "Dạ, em đóng trợ lý đây ạ.");
-                    return;
-                }
-                dispatchTranscriptOnMain(sessionId, command);
-            }
-
-            @Override
-            public void onError(int errorCode) {
-                if (currentSessionId != sessionId) return;
-                cancelSilenceTimeoutOnMain();
-                if (orbView != null) orbView.setAudioLevel(0f);
-
-                if (errorCode == SpeechRecognizer.ERROR_NO_MATCH
-                    || errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                    finishAndHideSessionOnMain(sessionId, true);
-                    return;
                 }
 
-                String errMsg = mapSpeechErrorToVietnamese(errorCode);
-                applyVisualStateOnMain(BubbleState.ERROR, errMsg);
-                scheduleAutoDismissOnMain(sessionId, ERROR_DISPLAY_MS);
-            }
+                @Override
+                public void onRmsChanged(float rmsdB) {
+                    if (currentSessionId != sessionId || orbView == null) return;
+                    float normalized = Math.max(0f, Math.min(1f, (rmsdB + 2f) / 12f));
+                    orbView.setAudioLevel(normalized);
+                }
 
-            @Override
-            public void onEnded() {
-            }
-        });
+                @Override
+                public void onPartial(String text) {
+                    if (currentSessionId != sessionId) return;
+                    String clean = text != null ? text.trim() : "";
+                    if (!clean.isEmpty()) {
+                        speechDetectedInSession = true;
+                        armSilenceTimeoutOnMain(sessionId, ACTIVE_SPEECH_MAX_MS);
+                        applyVisualStateOnMain(
+                            BubbleState.LISTENING,
+                            currentSessionLocked ? "Đang nghe..." : truncateCaption(clean)
+                        );
+                    }
+                }
+
+                @Override
+                public void onResult(String text) {
+                    if (currentSessionId != sessionId) return;
+                    cancelSilenceTimeoutOnMain();
+                    if (orbView != null) orbView.setAudioLevel(0f);
+
+                    String raw = text != null ? text.trim() : "";
+                    String stripped = AiForegroundService.extractAfterWakeWord(raw);
+                    String command = !stripped.isEmpty() ? stripped : raw;
+
+                    if (command.isEmpty()) {
+                        finishAndHideSessionOnMain(sessionId, true);
+                        return;
+                    }
+                    if (AiForegroundService.isEndConversationCommand(raw) || AiForegroundService.isEndConversationCommand(command)) {
+                        applyVisualStateOnMain(BubbleState.IDLE, "Đã đóng trợ lý");
+                        scheduleAutoDismissOnMain(sessionId, 550L);
+                        return;
+                    }
+                    dispatchTranscriptOnMain(sessionId, command);
+                }
+
+                @Override
+                public void onError(int errorCode) {
+                    if (currentSessionId != sessionId) return;
+                    cancelSilenceTimeoutOnMain();
+                    if (orbView != null) orbView.setAudioLevel(0f);
+
+                    // No speech / timeout -> hide cleanly without lingering
+                    if (errorCode == SpeechRecognizer.ERROR_NO_MATCH
+                        || errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                        finishAndHideSessionOnMain(sessionId, true);
+                        return;
+                    }
+
+                    String errMsg = mapSpeechErrorToVietnamese(errorCode);
+                    applyVisualStateOnMain(BubbleState.ERROR, errMsg);
+                    scheduleAutoDismissOnMain(sessionId, ERROR_DISPLAY_MS);
+                }
+
+                @Override
+                public void onEnded() {
+                    // Result/error already transitioned state
+                }
+            });
+        };
+
+        boolean shouldPlayCue = "wake_word".equals(currentTriggerSource)
+            || "system_assist".equals(currentTriggerSource)
+            || "voice_command".equals(currentTriggerSource)
+            || "manual_trigger".equals(currentTriggerSource)
+            || "lock_test".equals(currentTriggerSource);
+
+        if (shouldPlayCue) {
+            applyVisualStateOnMain(BubbleState.LISTENING, "Nghe đây anh Lương...");
+            AudioCoordinator.getInstance(this).playNativeTingChime(true, () -> {
+                if (currentSessionId == sessionId) {
+                    openCommandRecognizer.run();
+                }
+            });
+        } else {
+            openCommandRecognizer.run();
+        }
     }
 
     private void dispatchTranscriptOnMain(long sessionId, String command) {
         if (currentSessionId != sessionId) return;
         cancelSilenceTimeoutOnMain();
         cancelAutoDismissOnMain();
+        AiForegroundService.setProcessingCommand(this, true);
 
         String shownText = currentSessionLocked ? "Đang xử lý câu lệnh..." : truncateCaption(command);
         applyVisualStateOnMain(BubbleState.THINKING, shownText);
@@ -602,6 +614,24 @@ public class FloatingBubbleService extends Service {
         boolean isLockedNow = isDeviceLocked();
         currentSessionLocked = isLockedNow;
 
+        // Instant pure-native answers (time/date, open installed app) when locked or UI closed
+        if (isLockedNow || !ViLuongBridgePlugin.isWebViewBridgeAlive()) {
+            String offlineReply = tryInstantLocalTimeDateAnswer(command);
+            if (offlineReply != null) {
+                speakNativeBubbleReplyOnMain(sessionId, offlineReply);
+                return;
+            }
+            if (!isLockedNow) {
+                String appOpenReply = tryOpenCommonAppDirectly(command);
+                if (appOpenReply != null) {
+                    speakNativeBubbleReplyOnMain(sessionId, appOpenReply);
+                    return;
+                }
+            }
+        }
+
+        // Route to the live WebView AI engine when available (handles Gemini, music, orders, maps, history)
+        boolean bridgeAlive = ViLuongBridgePlugin.isWebViewBridgeAlive();
         boolean dispatchedToLiveBridge = ViLuongBridgePlugin.emitNativeVoiceCommand(
             sessionId,
             command,
@@ -609,36 +639,104 @@ public class FloatingBubbleService extends Service {
             currentTriggerSource
         );
 
+        // If UI was closed completely while background service stayed ON, immediately launch MainActivity when unlocked
+        if ((!dispatchedToLiveBridge || !bridgeAlive) && !isLockedNow) {
+            boolean launched = tryLaunchMainActivityForPendingCommand(sessionId, command, false);
+            if (launched) {
+                cancelBridgeAckTimerOnMain();
+                bridgeAckTimeoutRunnable = () -> {
+                    if (currentSessionId != sessionId || sessionAcknowledgedByJs) return;
+                    handleUnreachableWebViewFallbackOnMain(sessionId, command);
+                };
+                mainHandler.postDelayed(bridgeAckTimeoutRunnable, BRIDGE_COLD_BOOT_WAIT_MS);
+                return;
+            }
+        } else if (isLockedNow && !bridgeAlive) {
+            String lockPrompt = "Để thực hiện lệnh này hoặc mở nhạc, anh mở khóa màn hình giúp em nhé.";
+            postWakeTapNotification(this, command, "Mở khóa để thực hiện: " + truncateCaption(command));
+            speakNativeBubbleReplyOnMain(sessionId, lockPrompt);
+            return;
+        }
+
         cancelBridgeAckTimerOnMain();
         bridgeAckTimeoutRunnable = () -> {
             if (currentSessionId != sessionId || sessionAcknowledgedByJs) return;
-
-            String offlineReply = tryInstantLocalReply(command);
-            if (offlineReply != null) {
-                speakNativeBubbleReplyOnMain(sessionId, offlineReply);
+            boolean launched = tryLaunchMainActivityForPendingCommand(sessionId, command, isLockedNow);
+            if (launched) {
+                bridgeAckTimeoutRunnable = () -> {
+                    if (currentSessionId != sessionId || sessionAcknowledgedByJs) return;
+                    handleUnreachableWebViewFallbackOnMain(sessionId, command);
+                };
+                mainHandler.postDelayed(bridgeAckTimeoutRunnable, BRIDGE_COLD_BOOT_WAIT_MS);
                 return;
             }
-
-            if (!dispatchedToLiveBridge || !ViLuongBridgePlugin.isWebViewBridgeAlive()) {
-                boolean launched = tryLaunchMainActivityForPendingCommand(sessionId, command, isLockedNow);
-                if (launched) {
-                    bridgeAckTimeoutRunnable = () -> {
-                        if (currentSessionId != sessionId || sessionAcknowledgedByJs) return;
-                        handleUnreachableWebViewFallbackOnMain(sessionId, command);
-                    };
-                    mainHandler.postDelayed(bridgeAckTimeoutRunnable, BRIDGE_COLD_BOOT_WAIT_MS);
-                    return;
-                }
-            }
-
             handleUnreachableWebViewFallbackOnMain(sessionId, command);
         };
         mainHandler.postDelayed(bridgeAckTimeoutRunnable, BRIDGE_ACK_TIMEOUT_MS);
     }
 
+    private String tryOpenCommonAppDirectly(String transcript) {
+        if (transcript == null) return null;
+        String norm = Normalizer.normalize(transcript, Normalizer.Form.NFD)
+            .replaceAll("[\\p{InCombiningDiacriticalMarks}]", "")
+            .replace('đ', 'd')
+            .replace('Đ', 'D')
+            .toLowerCase(Locale.ROOT)
+            .trim();
+        if (!norm.startsWith("mo ") && !norm.contains("mo ung dung") && !norm.contains("mo app")) {
+            return null;
+        }
+        // Skip song/video/order commands ("mở bài ...", "mở nhạc ...") so they route to WebView/Music engine
+        if (norm.contains("bai ") || norm.contains("nhac") || norm.contains("phim") || norm.contains("video")) {
+            return null;
+        }
+        String targetPkg = null;
+        String appLabel = null;
+        if (norm.contains("zalo")) {
+            targetPkg = "com.zing.zalo";
+            appLabel = "Zalo";
+        } else if (norm.contains("youtube")) {
+            targetPkg = "com.google.android.youtube";
+            appLabel = "YouTube";
+        } else if (norm.contains("facebook")) {
+            targetPkg = "com.facebook.katana";
+            appLabel = "Facebook";
+        } else if (norm.contains("messenger")) {
+            targetPkg = "com.facebook.orca";
+            appLabel = "Messenger";
+        } else if (norm.contains("tiktok")) {
+            targetPkg = "com.ss.android.ugc.trill";
+            appLabel = "TikTok";
+        } else if (norm.contains("ban do") || norm.contains("google maps") || norm.contains("maps")) {
+            targetPkg = "com.google.android.apps.maps";
+            appLabel = "Google Maps";
+        } else if (norm.contains("cai dat") || norm.contains("settings")) {
+            try {
+                Intent settingsIntent = new Intent(android.provider.Settings.ACTION_SETTINGS);
+                settingsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(settingsIntent);
+                return "Đang mở Cài đặt điện thoại anh nhé.";
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+        if (targetPkg != null) {
+            try {
+                Intent launchIntent = getPackageManager().getLaunchIntentForPackage(targetPkg);
+                if (launchIntent != null) {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(launchIntent);
+                    return "Đang mở " + appLabel + " giúp anh.";
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
     private void handleUnreachableWebViewFallbackOnMain(long sessionId, String command) {
         if (currentSessionId != sessionId) return;
-        String msg = "Em đã nghe câu \"" + truncateCaption(command) + "\" nhưng giao diện đang nghỉ. Anh chạm mở app để xử lý chi tiết nhé.";
+        String msg = "Ứng dụng đang bị hệ thống tạm dừng nền. Anh chạm vào thông báo để mở trợ lý xử lý lệnh này.";
         postWakeTapNotification(this, command, "Chạm để trả lời: " + truncateCaption(command));
         speakNativeBubbleReplyOnMain(sessionId, msg);
     }
@@ -653,6 +751,7 @@ public class FloatingBubbleService extends Service {
             if (mainHandler != null) {
                 mainHandler.post(() -> {
                     nativeOwnedSpeechForSession = false;
+                    AiForegroundService.setProcessingCommand(FloatingBubbleService.this, false);
                     if (currentSessionId == sessionId) {
                         scheduleAutoDismissOnMain(sessionId, POST_SPEECH_LINGER_MS);
                     }
@@ -683,7 +782,7 @@ public class FloatingBubbleService extends Service {
         }
     }
 
-    private String tryInstantLocalReply(String transcript) {
+    private String tryInstantLocalTimeDateAnswer(String transcript) {
         if (transcript == null) return null;
         String norm = Normalizer.normalize(transcript, Normalizer.Form.NFD)
             .replaceAll("[\\p{InCombiningDiacriticalMarks}]", "")
@@ -698,9 +797,6 @@ public class FloatingBubbleService extends Service {
         if (norm.contains("hom nay ngay may") || norm.contains("hom nay thu may") || norm.equals("ngay hom nay")) {
             SimpleDateFormat sdf = new SimpleDateFormat("EEEE, 'ngày' dd 'tháng' MM 'năm' yyyy", new Locale("vi", "VN"));
             return "Hôm nay là " + sdf.format(new Date()) + " anh nhé.";
-        }
-        if (norm.equals("alo") || norm.equals("nghe khong") || norm.equals("co do khong") || norm.equals("test")) {
-            return "Dạ em vẫn nghe rõ anh nói đây ạ.";
         }
         return null;
     }
@@ -722,6 +818,10 @@ public class FloatingBubbleService extends Service {
                 return "Không bật được micro (mã " + errorCode + ")";
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Per-Session Timers & Safe Dismissal (Zero Stale Callback Leaks)
+    // -------------------------------------------------------------------------
 
     private void armSilenceTimeoutOnMain(long sessionId, long delayMs) {
         cancelSilenceTimeoutOnMain();
@@ -797,6 +897,7 @@ public class FloatingBubbleService extends Service {
     }
 
     private void finishAndHideSessionOnMain(long sessionId, boolean resumeWakeListener) {
+        // Ignore stale dismissal targeting an older session (sessionId <= 0 forces immediate dismiss)
         if (sessionId > 0L && currentSessionId != sessionId) {
             return;
         }
@@ -811,6 +912,7 @@ public class FloatingBubbleService extends Service {
         sessionAcknowledgedByJs = false;
         nativeOwnedSpeechForSession = false;
 
+        AiForegroundService.setProcessingCommand(this, false);
         ViLuongBridgePlugin.emitFloatingBubbleState(closingSessionId, "idle", "");
 
         if (rootLayout != null && overlayAttached) {
@@ -832,6 +934,7 @@ public class FloatingBubbleService extends Service {
                 @Override
                 public void onAnimationEnd(Animator animation) {
                     hideAnimator = null;
+                    // Only remove if no newer wake session started during the 220ms fade-out
                     if (currentSessionId == 0L && rootLayout == target) {
                         removeOverlayImmediatelyOnMain();
                     }
@@ -851,7 +954,7 @@ public class FloatingBubbleService extends Service {
         cancelResumeWakeTimerOnMain();
         resumeWakeRunnable = () -> {
             if (currentSessionId == 0L) {
-                AiForegroundService.syncWakePauseFromSavedState();
+                AiForegroundService.setWakeListenerPaused(false);
             }
         };
         mainHandler.postDelayed(resumeWakeRunnable, WAKE_RESUME_COOLDOWN_MS);
@@ -896,6 +999,10 @@ public class FloatingBubbleService extends Service {
         }
         ViLuongBridgePlugin.emitFloatingBubbleState(currentSessionId, state.name().toLowerCase(Locale.ROOT), currentCaption);
     }
+
+    // -------------------------------------------------------------------------
+    // Overlay View Construction (Compact Liquid Glass 3D Orb + Caption Pill)
+    // -------------------------------------------------------------------------
 
     @SuppressLint("ClickableViewAccessibility")
     private void ensureOverlayAttachedOnMain() {
@@ -961,9 +1068,10 @@ public class FloatingBubbleService extends Service {
         caption.setPadding(dp(12), dp(8), dp(12), dp(8));
         caption.setElevation(dp(6));
         caption.setOnClickListener(v -> {
+            // Tapping the caption pill opens the main assistant UI smoothly
             try {
                 Intent open = new Intent(this, MainActivity.class);
-                open.putExtra(MainActivity.EXTRA_LOCK_SCREEN_WAKE, isDeviceLocked());
+                open.putExtra(MainActivity.EXTRA_LOCK_SCREEN_WAKE, false);
                 open.putExtra(MainActivity.EXTRA_SKIP_AUTO_LISTEN, isSessionActive());
                 open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                 startActivity(open);
@@ -1045,6 +1153,7 @@ public class FloatingBubbleService extends Service {
                                 .putInt(KEY_POS_Y, params.y)
                                 .apply();
                         } else {
+                            // Single tap starts a fresh active listening session
                             long nextSid = sessionCounter.incrementAndGet();
                             beginWakeSessionOnMain(nextSid, "", isDeviceLocked(), "bubble_tap", true);
                         }
@@ -1182,6 +1291,10 @@ public class FloatingBubbleService extends Service {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Custom Liquid Glass 3D Sphere View (Blue · Cyan/Teal · Violet)
+    // -------------------------------------------------------------------------
+
     private static final class LiquidGlassBubbleView extends View {
         private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint corePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1265,6 +1378,7 @@ public class FloatingBubbleService extends Service {
             }
             float r = baseRadius + pulse;
 
+            // 1. Expanding outer glass ripple rings (active on LISTENING & SPEAKING)
             if (state == BubbleState.LISTENING || state == BubbleState.SPEAKING) {
                 int ringColor = state == BubbleState.SPEAKING
                     ? Color.rgb(45, 212, 191)
@@ -1279,6 +1393,7 @@ public class FloatingBubbleService extends Service {
                 }
             }
 
+            // 2. Soft ambient translucent halo
             int haloColor = state == BubbleState.ERROR
                 ? Color.argb(95, 248, 113, 113)
                 : state == BubbleState.SPEAKING
@@ -1289,6 +1404,7 @@ public class FloatingBubbleService extends Service {
             glowPaint.setColor(haloColor);
             canvas.drawCircle(cx, cy, r * 1.14f, glowPaint);
 
+            // 3. Base Liquid Glass 3D sphere gradient (Blue -> Teal -> Violet)
             int[] baseColors = state == BubbleState.ERROR
                 ? new int[]{Color.parseColor("#FB7185"), Color.parseColor("#E11D48"), Color.parseColor("#7C3AED")}
                 : new int[]{Color.parseColor("#38BDF8"), Color.parseColor("#2563EB"), Color.parseColor("#7C3AED")};
@@ -1302,6 +1418,7 @@ public class FloatingBubbleService extends Service {
             corePaint.setAlpha(238);
             canvas.drawCircle(cx, cy, r, corePaint);
 
+            // 4. Rotating translucent aurora sheen inside the sphere
             SweepGradient aurora = new SweepGradient(
                 cx, cy,
                 new int[]{
@@ -1320,6 +1437,7 @@ public class FloatingBubbleService extends Service {
             auroraPaint.setShader(aurora);
             canvas.drawCircle(cx, cy, r * 0.92f, auroraPaint);
 
+            // 5. Curved top-left specular glass reflection highlight for 3D depth
             specRect.set(cx - r * 0.68f, cy - r * 0.76f, cx + r * 0.52f, cy - r * 0.04f);
             LinearGradient specGrad = new LinearGradient(
                 cx, cy - r * 0.8f, cx, cy,
@@ -1330,6 +1448,7 @@ public class FloatingBubbleService extends Service {
             specularPaint.setShader(specGrad);
             canvas.drawOval(specRect, specularPaint);
 
+            // 6. Frosted glass outer rim
             LinearGradient rimGrad = new LinearGradient(
                 cx - r, cy - r, cx + r, cy + r,
                 Color.argb(235, 255, 255, 255),
@@ -1340,6 +1459,7 @@ public class FloatingBubbleService extends Service {
             rimPaint.setStrokeWidth(Math.max(2.5f, r * 0.075f));
             canvas.drawCircle(cx, cy, r - rimPaint.getStrokeWidth() * 0.5f, rimPaint);
 
+            // 7. Orbiting luminous thinking arc
             if (state == BubbleState.THINKING) {
                 arcRect.set(cx - r * 1.09f, cy - r * 1.09f, cx + r * 1.09f, cy + r * 1.09f);
                 spinnerPaint.setStrokeWidth(Math.max(3f, r * 0.1f));
@@ -1349,6 +1469,7 @@ public class FloatingBubbleService extends Service {
                 canvas.drawArc(arcRect, rotDeg * 1.4f + 180f, 80f, false, spinnerPaint);
             }
 
+            // 8. Center animated audio bars (driven by real mic RMS during LISTENING)
             int barCount = 5;
             float barWidth = r * 0.125f;
             float barGap = r * 0.095f;
@@ -1376,4 +1497,4 @@ public class FloatingBubbleService extends Service {
             }
         }
     }
-    }
+}

@@ -36,8 +36,7 @@ import {
 import { FloatingToastBubble } from './components/FloatingToastBubble';
 import { LiquidMediaPlayer } from './components/LiquidMediaPlayer';
 import { audioTaskManager } from './services/audioTaskManager';
-import { handleNativeMediaSessionAction } from './services/mediaPlayerStore';
-import { recordErrorHistory, showFloatingToast } from './services/toastBus';
+import { showFloatingToast } from './services/toastBus';
 import { hasOpenBackModal } from './utils/backNavigation';
 import { formatVND, normalizeVNPhone } from './utils/format';
 import {
@@ -48,7 +47,7 @@ import {
   fetchDetailedRainForecast,
   requestAecMicrophone,
   setCustomWakeWordRuntime,
-  setGlobalTingGuardState,
+  setGlobalTingEnabled,
   stripAccentsLower,
 } from './utils/assistantEngine';
 import {
@@ -58,14 +57,16 @@ import {
   nativeAcknowledgeVoiceCommand,
   nativeCallPhone,
   nativeGetCurrentGps,
-  nativeGetPocketDetectionState,
   nativeGetRecentNativeNotifications,
+  nativeGetWakeAssistantStatus,
   nativeReplayLastNotificationTenTimes,
-  nativeSetAssistantSwitchConfig,
-  nativeSetPocketDetectionConfig,
+  nativeSetWakeAssistantEnabled,
+  nativeShowNotification,
   nativeSyncNotificationTtsConfig,
   nativeSyncSystemBarTheme,
   nativeUpdateFloatingBubbleState,
+  sanitizePhoneForDial,
+  WakeAssistantRuntimeStatus,
 } from './utils/capacitorBridge';
 import {
   clearAllLearnedHabits,
@@ -104,6 +105,7 @@ import {
   parseVietnameseMoneyPhrase,
 } from './utils/voiceBusinessParser';
 import { initFirebaseConfig } from './services/firebaseConfig';
+import { stopMusic, stopVideo } from './services/mediaPlayerStore';
 import {
   getGoogleAccessToken,
   getSavedGoogleProfile,
@@ -136,12 +138,17 @@ import {
 } from './services/shopLocationService';
 import {
   analyzeNotificationForProactivePrompt,
+  getPendingStartupWorkTasks,
   isWithinProactiveQuietHours,
   loadProactiveSuggestions,
   PROACTIVE_GROUP_LABELS,
   ProactiveNotifSuggestion,
   saveProactiveSuggestions,
 } from './services/proactiveNotificationAssistant';
+import {
+  installGlobalDiagnosticHooks,
+  recordDiagnosticEvent,
+} from './services/systemDiagnostics';
 import { registerBackModalHandler, tryHandleTopModalBack } from './utils/backNavigation';
 import { Icon3D, Icon3DName } from './components/Icon3D';
 import { TabOverview } from './components/TabOverview';
@@ -383,6 +390,8 @@ export default function App() {
   } | null>(null);
   const [incomingTransferAlert, setIncomingTransferAlert] =
     useState<ParsedTransferAlert | null>(null);
+  const [latestTransferAlert, setLatestTransferAlert] =
+    useState<ParsedTransferAlert | null>(null);
   const [showExistingOrderPicker, setShowExistingOrderPicker] = useState(false);
   const [calendarToast, setCalendarToast] = useState<string | null>(null);
   const [calendarReminders, setCalendarReminders] = useState<CalendarReminderRecord[]>(() => {
@@ -405,6 +414,10 @@ export default function App() {
     statusLine: string;
   } | null>(null);
   const [pendingAssistantCommand, setPendingAssistantCommand] = useState<string | null>(null);
+  const [assistantWakeListenSignal, setAssistantWakeListenSignal] = useState(0);
+  const [assistantWakeSkipTing, setAssistantWakeSkipTing] = useState(false);
+  const [nativeWakeStatus, setNativeWakeStatus] = useState<WakeAssistantRuntimeStatus | null>(null);
+  const [nativeWakeHydrated, setNativeWakeHydrated] = useState<boolean>(() => !isNativeAndroid());
   const [learnedHabits, setLearnedHabits] = useState<LearnedHabits>(() =>
     computeAndSaveHabits(orders, customers)
   );
@@ -428,16 +441,13 @@ export default function App() {
   );
   const [isScreenLocked, setIsScreenLocked] = useState(false);
   const [micPaused, setMicPaused] = useState(false);
-  const [pocketPaused, setPocketPaused] = useState(false);
-  const micPausedRef = useRef(micPaused);
-  micPausedRef.current = micPaused;
-  const pocketPausedRef = useRef(pocketPaused);
-  pocketPausedRef.current = pocketPaused;
   const [showLockPermissionsModal, setShowLockPermissionsModal] = useState(false);
   const [showPinUnlockPrompt, setShowPinUnlockPrompt] = useState(false);
   const [pinInput, setPinInput] = useState('');
   const [wakeTestSignal, setWakeTestSignal] = useState(0);
   const [wakeTestRemainder, setWakeTestRemainder] = useState<string | undefined>(undefined);
+  const [wakeTestSource, setWakeTestSource] = useState<'passive_wake' | 'manual_test' | 'lock_test'>('manual_test');
+  const [lockTestMode, setLockTestMode] = useState(false);
   const [proactiveSuggestions, setProactiveSuggestions] = useState<ProactiveNotifSuggestion[]>(
     loadProactiveSuggestions
   );
@@ -563,7 +573,7 @@ export default function App() {
   };
 
   const handleMainTouchStart = (e: React.TouchEvent<HTMLElement>) => {
-    if (e.touches.length !== 1 || isScreenLocked || hasOpenBackModal()) {
+    if (e.touches.length !== 1 || hasOpenBackModal()) {
       resetSwipeGesture();
       return;
     }
@@ -686,6 +696,22 @@ export default function App() {
     }
   };
 
+  const handleBeforeOpenWebCommand = (target: 'browser' | 'maps' | 'media') => {
+    if (target === 'browser') {
+      stopMusic(true);
+      stopVideo(true);
+      setActiveEmbed(null);
+      miniBrowserRef.current?.setExpanded(true);
+    } else if (target === 'maps') {
+      stopMusic(true);
+      stopVideo(true);
+      miniBrowserRef.current?.setExpanded(false);
+    } else if (target === 'media') {
+      setActiveEmbed(null);
+      miniBrowserRef.current?.setExpanded(false);
+    }
+  };
+
   const handleOpenShopSettings = () => {
     handleSelectTab('settings');
     window.setTimeout(() => {
@@ -703,7 +729,20 @@ export default function App() {
   useEffect(() => saveStorageSafe('vl_inventory', inventory), [inventory]);
   useEffect(() => saveStorageSafe('vl_settings', settings), [settings]);
   useEffect(() => saveStorageSafe('vl_saved_bank', savedBank), [savedBank]);
-  useEffect(() => saveStorageSafe('vl_monitored_apps', apps), [apps]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('vl_monitored_apps', JSON.stringify(apps));
+    } catch {
+      try {
+        localStorage.setItem(
+          'vl_monitored_apps',
+          JSON.stringify(apps.map((a) => ({ ...a, iconBase64: undefined })))
+        );
+      } catch {
+        // Ignore strict WebView storage restrictions
+      }
+    }
+  }, [apps]);
   useEffect(() => saveStorageSafe('vl_notifications', notifications), [notifications]);
   useEffect(
     () =>
@@ -733,6 +772,40 @@ export default function App() {
     proactiveSuggestionsRef.current = proactiveSuggestions;
     saveProactiveSuggestions(proactiveSuggestions);
   }, [proactiveSuggestions]);
+  const startupPendingRemindedRef = useRef(false);
+  useEffect(() => {
+    installGlobalDiagnosticHooks();
+  }, []);
+
+  useEffect(() => {
+    if (startupPendingRemindedRef.current) return;
+    startupPendingRemindedRef.current = true;
+    const savedTasks = getPendingStartupWorkTasks(proactiveSuggestionsRef.current);
+    if (savedTasks.length === 0) return;
+    const topTask = savedTasks[0];
+    setActiveProactiveBanner((cur) => cur || topTask);
+    showFloatingToast({
+      severity: 'info',
+      title: `Có ${savedTasks.length} công việc đã lưu từ thông báo`,
+      message: topTask.shortSummary,
+      durationMs: 4500,
+    });
+    if (settingsRef.current.assistantEnabled && settingsRef.current.assistantReadAloud) {
+      window.setTimeout(() => {
+        speakVietnamese(
+          `Anh Lương ơi, còn ${savedTasks.length} việc đã lưu trong lịch sử chưa xử lý: ${topTask.shortSummary}`,
+          {
+            volume: settingsRef.current.assistantVolume,
+            persona: settingsRef.current.voicePersona,
+            enabled: settingsRef.current.assistantEnabled,
+            interrupt: false,
+            channel: 'notification',
+          }
+        );
+      }, 1600);
+    }
+  }, []);
+
   useEffect(() => {
     if (!viewingProactiveOriginal) return;
     return registerBackModalHandler('app-proactive-original-modal', () => {
@@ -885,10 +958,12 @@ export default function App() {
                 if (installedRes?.apps && installedRes.apps.length > 0) {
                   setApps((prevApps) => {
                     const prevSel = new Map(prevApps.map((a) => [a.packageName, a.selected]));
+                    const prevIcons = new Map(prevApps.map((a) => [a.packageName, a.iconBase64]));
                     return installedRes.apps
                       .filter((a) => a.installed !== false)
                       .map((a) => ({
                         ...a,
+                        iconBase64: a.iconBase64 || prevIcons.get(a.packageName) || undefined,
                         installed: true,
                         selected: prevSel.has(a.packageName)
                           ? Boolean(prevSel.get(a.packageName))
@@ -1059,6 +1134,9 @@ export default function App() {
     }
 
     const vv = window.visualViewport;
+    let baselineHeight = Math.max(window.innerHeight, vv?.height || 0);
+    let nativeKbVisible = false;
+    let nativeKbDp = 0;
     let scrollTimer: number | null = null;
     const scrollFocusedFieldIntoView = () => {
       const el = document.activeElement as HTMLElement | null;
@@ -1083,132 +1161,107 @@ export default function App() {
         } catch {
           // Ignore older WebView scrollIntoView option errors
         }
-      }, 140);
+      }, 150);
     };
 
     const syncKeyboardOffset = () => {
-      if (!vv) {
-        setKeyboardOffset(0);
-        return;
+      const currentH = Math.max(window.innerHeight, vv?.height || 0);
+      if (!nativeKbVisible && currentH > baselineHeight) {
+        baselineHeight = currentH;
       }
-      const gap = Math.max(0, Math.round(window.innerHeight - (vv.height + vv.offsetTop)));
-      const nextOffset = gap > 40 ? gap : 0;
+      const vvGap = vv ? Math.max(0, Math.round(window.innerHeight - (vv.height + vv.offsetTop))) : 0;
+      const winGap = Math.max(0, Math.round(baselineHeight - currentH));
+      const nativeGap = nativeKbVisible ? Math.max(180, Math.round(nativeKbDp)) : 0;
+      const gap = Math.max(vvGap, winGap, nativeGap);
+      const nextOffset = gap > 72 ? gap : 0;
       setKeyboardOffset(nextOffset);
       if (nextOffset > 100) {
         scrollFocusedFieldIntoView();
       }
     };
     const handleFocusIn = () => {
+      syncKeyboardOffset();
       scrollFocusedFieldIntoView();
     };
     vv?.addEventListener('resize', syncKeyboardOffset);
     vv?.addEventListener('scroll', syncKeyboardOffset);
-    window.addEventListener('resize', syncBarHeight);
+    window.addEventListener('resize', () => {
+      syncBarHeight();
+      syncKeyboardOffset();
+    });
     document.addEventListener('focusin', handleFocusIn, true);
 
+    let kbHandle: { remove: () => Promise<void> } | null = null;
+    let kbCancelled = false;
+    const kbBridge = getBridge();
+    if (kbBridge?.addListener) {
+      void kbBridge
+        .addListener('nativeKeyboardChange', (payload: { visible?: boolean; heightDp?: number }) => {
+          nativeKbVisible = Boolean(payload?.visible);
+          nativeKbDp = typeof payload?.heightDp === 'number' ? payload.heightDp : 0;
+          syncKeyboardOffset();
+        })
+        .then((h) => {
+          if (kbCancelled) {
+            void h.remove().catch(() => {});
+          } else {
+            kbHandle = h;
+          }
+        })
+        .catch(() => {});
+    }
+
     return () => {
+      kbCancelled = true;
       ro?.disconnect();
       if (scrollTimer !== null) window.clearTimeout(scrollTimer);
       vv?.removeEventListener('resize', syncKeyboardOffset);
       vv?.removeEventListener('scroll', syncKeyboardOffset);
       window.removeEventListener('resize', syncBarHeight);
       document.removeEventListener('focusin', handleFocusIn, true);
+      void kbHandle?.remove().catch(() => {});
     };
   }, []);
 
-  // Keep runtime wake-word parser in sync on both Web and Android
+  // Keep runtime wake-word & ting sound preference in sync on both Web and Android
   useEffect(() => {
     setCustomWakeWordRuntime(settings.customWakeWord);
-  }, [settings.customWakeWord]);
+    setGlobalTingEnabled(settings.tingSoundEnabled !== false);
+  }, [settings.customWakeWord, settings.tingSoundEnabled]);
 
-  // Synchronize unified Ting guard policy across AudioTaskManager & assistantEngine
-  useEffect(() => {
-    const policy = {
-      tingEnabled: settings.tingSoundEnabled !== false,
-      assistantEnabled: settings.assistantEnabled,
-      micPaused,
-      pocketPaused,
-    };
-    audioTaskManager.setTingPolicy(policy);
-    setGlobalTingGuardState(policy);
-  }, [settings.tingSoundEnabled, settings.assistantEnabled, micPaused, pocketPaused]);
-
-  // Auto-dismiss top floating cards/alerts cleanly so nothing remains sticky
-  useEffect(() => {
-    if (!calendarToast) return;
-    const t = window.setTimeout(() => setCalendarToast(null), 7500);
-    return () => window.clearTimeout(t);
-  }, [calendarToast]);
-
-  useEffect(() => {
-    if (!activeProactiveBanner) return;
-    const t = window.setTimeout(() => setActiveProactiveBanner(null), 10000);
-    return () => window.clearTimeout(t);
-  }, [activeProactiveBanner]);
-
-  useEffect(() => {
-    if (!globalAlert) return;
-    const t = window.setTimeout(() => setGlobalAlert(null), 9000);
-    return () => window.clearTimeout(t);
-  }, [globalAlert]);
-
-  // Sync unified Assistant Switches, Lock-Screen Assistant, Pocket Detection & wake service ONLY after appReady
+  // Sync Lock-Screen Assistant, wakeMicEnabled & custom wake word config ONLY after appReady + native wake hydration
   useEffect(() => {
     if (!appReady) return;
+    if (isNativeAndroid() && !nativeWakeHydrated) return;
     const bridge = getBridge();
+    if (!bridge) return;
     const wakeEnabled =
-      settings.assistantEnabled &&
       !micPaused &&
-      !pocketPaused &&
       Boolean(settings.backgroundAssistantEverywhere ?? settings.wakeWordEnabled);
-    const pocketEnabled = Boolean(settings.pocketDetectionEnabled);
-
-    void nativeSetAssistantSwitchConfig({
-      assistantEnabled: settings.assistantEnabled,
-      lockScreenEnabled: settings.lockScreenAssistantEnabled !== false,
-      wakeMicEnabled: wakeEnabled,
-      micPaused,
-      tingSoundEnabled: settings.tingSoundEnabled !== false,
-      pocketDetectionEnabled: pocketEnabled,
-      sensitivityBoost: settings.micSensitivityBoostPercent ?? 0,
-      minNoiseDb: settings.noiseFilterMinDb ?? 40,
-      customWakeWord: settings.customWakeWord?.trim() || 'OK trợ lý',
-    });
-
-    void nativeSetPocketDetectionConfig(pocketEnabled).then((res) => {
-      if (!pocketEnabled) {
-        setPocketPaused(false);
-      } else if (res && typeof res.inPocket === 'boolean') {
-        setPocketPaused(res.inPocket);
-      }
-    });
-
-    if (isNativeAndroid() && bridge) {
-      if (wakeEnabled) {
-        bridge.startWakeWordService?.().catch(() => {});
-      } else {
-        bridge.stopWakeWordService?.().catch(() => {});
-        bridge.stopNativeSpeechRecognition?.().catch(() => {});
-        if (!settings.assistantEnabled || micPaused || !(settings.backgroundAssistantEverywhere ?? settings.wakeWordEnabled)) {
-          bridge.dismissFloatingBubble?.().catch(() => {});
-        }
-        audioTaskManager.endListening();
-      }
-    }
+    bridge
+      .setLockScreenAssistantConfig?.({
+        enabled: settings.lockScreenAssistantEnabled !== false,
+        wakeMicEnabled: wakeEnabled,
+        sensitivityBoost: settings.micSensitivityBoostPercent ?? 0,
+        minNoiseDb: settings.noiseFilterMinDb ?? 40,
+        customWakeWord: settings.customWakeWord?.trim() || 'OK trợ lý',
+        tingSoundEnabled: settings.tingSoundEnabled !== false,
+        pocketSensorEnabled: settings.pocketSensorEnabled === true,
+      })
+      .catch(() => {});
   }, [
     appReady,
+    nativeWakeHydrated,
     micPaused,
-    pocketPaused,
-    settings.assistantEnabled,
     settings.wakeWordEnabled,
     settings.backgroundAssistantEverywhere,
     settings.lockScreenAssistantEnabled,
-    settings.tingSoundEnabled,
-    settings.pocketDetectionEnabled,
     settings.micSensitivityBoostPercent,
     settings.noiseFilterMinDb,
     settings.shakeAndPowerFallbackEnabled,
     settings.customWakeWord,
+    settings.tingSoundEnabled,
+    settings.pocketSensorEnabled,
   ]);
 
   // Sync monitored packages to Android NotificationReaderService ONLY after appReady
@@ -1273,14 +1326,38 @@ export default function App() {
     const bridge = getBridge();
     if (!bridge?.addListener) return;
     let wakeHandle: { remove: () => Promise<void> } | null = null;
+    let wakeStateHandle: { remove: () => Promise<void> } | null = null;
+    let appStateHandle: { remove: () => Promise<void> } | null = null;
     let voiceCmdHandle: { remove: () => Promise<void> } | null = null;
     let bubbleStateHandle: { remove: () => Promise<void> } | null = null;
     let permsHandle: { remove: () => Promise<void> } | null = null;
     let lockStateHandle: { remove: () => Promise<void> } | null = null;
     let notifHandle: { remove: () => Promise<void> } | null = null;
-    let pocketHandle: { remove: () => Promise<void> } | null = null;
-    let mediaSessionHandle: { remove: () => Promise<void> } | null = null;
+    let openTabHandle: { remove: () => Promise<void> } | null = null;
     const recentSigMap = new Map<string, number>();
+
+    const applyWakeStatusFromNative = (st: WakeAssistantRuntimeStatus | null) => {
+      if (!st) return;
+      setNativeWakeStatus(st);
+      const nativeMaster = Boolean(st.wakeWordMasterEnabled);
+      setSettings((prev) => {
+        const curMaster = Boolean(prev.backgroundAssistantEverywhere ?? prev.wakeWordEnabled);
+        const nextMicPerm =
+          typeof st.recordAudioGranted === 'boolean' ? st.recordAudioGranted : prev.permissions.microphone;
+        if (curMaster === nativeMaster && prev.permissions.microphone === nextMicPerm) {
+          return prev;
+        }
+        return {
+          ...prev,
+          backgroundAssistantEverywhere: nativeMaster,
+          wakeWordEnabled: nativeMaster,
+          permissions: {
+            ...prev.permissions,
+            microphone: nextMicPerm,
+          },
+        };
+      });
+    };
 
     const syncRealPermissionsFromNative = () => {
       void bridge.getPermissionStatuses?.()
@@ -1308,6 +1385,37 @@ export default function App() {
     };
     syncRealPermissionsFromNative();
 
+    // Hydrate wake-assistant state from native source of truth first (prevents clobbering Quick Settings Tile)
+    void nativeGetWakeAssistantStatus()
+      .then((st) => {
+        if (st) {
+          applyWakeStatusFromNative(st);
+        }
+      })
+      .finally(() => {
+        setNativeWakeHydrated(true);
+      });
+
+    bridge
+      .addListener('wakeAssistantState', (st: WakeAssistantRuntimeStatus) => {
+        applyWakeStatusFromNative(st);
+      })
+      .then((h) => {
+        wakeStateHandle = h;
+      })
+      .catch(() => {});
+
+    CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) {
+        syncRealPermissionsFromNative();
+        void nativeGetWakeAssistantStatus().then((st) => applyWakeStatusFromNative(st));
+      }
+    })
+      .then((h) => {
+        appStateHandle = h;
+      })
+      .catch(() => {});
+
     void bridge.isDeviceLocked?.()
       .then((res) => {
         if (typeof res?.locked === 'boolean') {
@@ -1315,14 +1423,6 @@ export default function App() {
         }
       })
       .catch(() => {});
-
-    if (settingsRef.current.pocketDetectionEnabled) {
-      void nativeGetPocketDetectionState().then((st) => {
-        if (typeof st?.inPocket === 'boolean') {
-          setPocketPaused(st.inPocket);
-        }
-      });
-    }
 
     void nativeGetRecentNativeNotifications().then((recent) => {
       if (!recent || recent.length === 0) return;
@@ -1349,18 +1449,22 @@ export default function App() {
       .addListener('lockScreenWake', (payload) => {
         const locked = Boolean(payload?.isLocked || payload?.locked);
         setIsScreenLocked(locked);
-        const s = settingsRef.current;
-        const wakeSwitchOn = Boolean(s.backgroundAssistantEverywhere ?? s.wakeWordEnabled);
-        const allowWakeNow =
-          s.assistantEnabled &&
-          wakeSwitchOn &&
-          !micPausedRef.current &&
-          !pocketPausedRef.current &&
-          (!locked || s.lockScreenAssistantEnabled !== false);
-        if (payload?.wakeWordDetected && allowWakeNow) {
+        if (payload?.wakeWordDetected) {
           const rem = typeof payload?.remainder === 'string' ? payload.remainder.trim() : '';
-          setWakeTestRemainder(rem || undefined);
-          setWakeTestSignal((v) => v + 1);
+          if (!locked) {
+            handleSelectTab('assistant');
+            if (rem.length > 2) {
+              setPendingAssistantCommand(rem);
+            } else {
+              // Native AiForegroundService already played PCM Ting when detecting the wake word
+              setAssistantWakeSkipTing(true);
+              setAssistantWakeListenSignal((v) => v + 1);
+            }
+          } else {
+            setWakeTestSource('passive_wake');
+            setWakeTestRemainder(rem || undefined);
+            setWakeTestSignal((v) => v + 1);
+          }
         }
       })
       .then((h) => {
@@ -1410,7 +1514,7 @@ export default function App() {
 
         // Route directly into TabAssistant's live AI engine (Gemini, orders, calendar, maps, media)
         setPendingAssistantCommand(cmd);
-        setActiveTab('assistant');
+        handleSelectTab('assistant');
       })
       .then((h) => {
         voiceCmdHandle = h;
@@ -1506,50 +1610,38 @@ export default function App() {
       .catch(() => {});
 
     bridge
-      .addListener('pocketStateChanged', (payload) => {
-        const inPocket = Boolean(payload?.inPocket);
-        setPocketPaused(inPocket);
-        if (inPocket) {
-          audioTaskManager.endListening();
-          void bridge.stopNativeSpeechRecognition?.().catch(() => {});
+      .addListener('nativeOpenTab', (payload) => {
+        const rawTab = typeof payload?.tab === 'string' ? payload.tab.trim() : '';
+        const validTabs: TabId[] = [
+          'overview',
+          'orders',
+          'customers',
+          'inventory',
+          'assistant',
+          'web',
+          'notifications',
+          'history',
+          'settings',
+        ];
+        if (validTabs.includes(rawTab as TabId)) {
+          handleSelectTab(rawTab as TabId);
         }
       })
       .then((h) => {
-        pocketHandle = h;
-      })
-      .catch(() => {});
-
-    bridge
-      .addListener('mediaSessionAction', (payload) => {
-        const rawAction = String(payload?.action || '').trim().toLowerCase();
-        if (
-          rawAction === 'play' ||
-          rawAction === 'pause' ||
-          rawAction === 'next' ||
-          rawAction === 'previous' ||
-          rawAction === 'stop' ||
-          rawAction === 'seek'
-        ) {
-          handleNativeMediaSessionAction(
-            rawAction,
-            typeof payload?.positionMs === 'number' ? payload.positionMs : undefined
-          );
-        }
-      })
-      .then((h) => {
-        mediaSessionHandle = h;
+        openTabHandle = h;
       })
       .catch(() => {});
 
     return () => {
       wakeHandle?.remove().catch(() => {});
+      wakeStateHandle?.remove().catch(() => {});
+      appStateHandle?.remove().catch(() => {});
       voiceCmdHandle?.remove().catch(() => {});
       bubbleStateHandle?.remove().catch(() => {});
       permsHandle?.remove().catch(() => {});
       lockStateHandle?.remove().catch(() => {});
       notifHandle?.remove().catch(() => {});
-      pocketHandle?.remove().catch(() => {});
-      mediaSessionHandle?.remove().catch(() => {});
+      openTabHandle?.remove().catch(() => {});
     };
   }, [appReady]);
 
@@ -1589,13 +1681,15 @@ export default function App() {
     text: string,
     overridePersona?: AppSettings['voicePersona'],
     onEnd?: () => void,
-    isAlert?: boolean
+    isAlert?: boolean,
+    rateOverride?: number
   ) => {
     speakVietnamese(text, {
       volume: settings.assistantVolume,
       persona: overridePersona || settings.voicePersona,
       enabled: settings.assistantEnabled,
       isAlert,
+      rate: rateOverride,
       onEnd,
     });
   };
@@ -1664,12 +1758,6 @@ export default function App() {
     if (kind === 'mic_permission') {
       const msg = customMsg || 'Anh chưa cho em quyền nghe Mic, anh bấm Cho phép giùm em nhé';
       speakUrgent(msg);
-      recordErrorHistory({
-        severity: 'error',
-        title: 'Chưa cấp quyền Micro',
-        message: msg,
-        source: 'microphone',
-      });
       setGlobalAlert({
         id: `err-${Date.now()}`,
         kind,
@@ -1688,12 +1776,6 @@ export default function App() {
       const msg =
         customMsg || 'Anh chưa bật quyền Đọc thông báo, anh bấm Cho phép giùm em nhé';
       speakUrgent(msg);
-      recordErrorHistory({
-        severity: 'error',
-        title: 'Chưa bật quyền Đọc thông báo',
-        message: msg,
-        source: 'notifications',
-      });
       setGlobalAlert({
         id: `err-${Date.now()}`,
         kind,
@@ -1750,6 +1832,7 @@ export default function App() {
             severity: 'success',
             title: 'Đã có mạng trở lại',
             message: msg,
+            durationMs: 2500,
           });
         }
       }
@@ -1962,24 +2045,62 @@ export default function App() {
     if (nextVal) {
       setMicPaused(false);
     }
-    setSettings((prev) => ({
-      ...prev,
-      backgroundAssistantEverywhere: nextVal,
-      wakeWordEnabled: nextVal,
-    }));
 
-    if (nextVal) {
-      if (!isNativeAndroid()) {
-        await requestAecMicrophone();
-      }
+    if (isNativeAndroid()) {
       const bridge = getBridge();
-      if (bridge) {
+      if (nextVal && bridge) {
         try {
           const micRes = await bridge.isMicrophoneGranted?.();
           if (!micRes?.granted) {
             await bridge.requestMicrophonePermission?.();
           }
-          await bridge.startWakeWordService();
+        } catch {
+          // Checked right below via nativeSetWakeAssistantEnabled
+        }
+      }
+
+      const res = await nativeSetWakeAssistantEnabled(nextVal, 'ui');
+      if (res) {
+        setNativeWakeStatus(res);
+      }
+
+      if (nextVal) {
+        const actuallyOn =
+          Boolean(res?.ok) &&
+          Boolean(res?.wakeWordMasterEnabled) &&
+          res?.statusCode !== 'MIC_PERMISSION_LOST' &&
+          res?.statusCode !== 'CANNOT_START';
+        if (!actuallyOn) {
+          setSettings((prev) => ({
+            ...prev,
+            backgroundAssistantEverywhere: false,
+            wakeWordEnabled: false,
+          }));
+          const failReason =
+            res?.lastStartFailureReason ||
+            res?.audioRecordError ||
+            res?.statusLabel ||
+            'Chưa bật được trợ lý nền (thiếu quyền Micro hoặc hệ điều hành chặn).';
+          showFloatingToast({
+            severity: 'error',
+            title: res?.statusLabel || 'Không thể khởi động',
+            message: failReason,
+          });
+          speakAction(failReason);
+          return;
+        }
+      } else {
+        await bridge?.dismissFloatingBubble?.().catch(() => {});
+      }
+
+      setSettings((prev) => ({
+        ...prev,
+        backgroundAssistantEverywhere: nextVal,
+        wakeWordEnabled: nextVal,
+      }));
+
+      if (nextVal && bridge) {
+        try {
           const [ovRes, batRes] = await Promise.all([
             bridge.isOverlayPermissionGranted?.().catch(() => ({ granted: false })),
             bridge.isBatteryOptimizationIgnored?.().catch(() => ({ ignored: false })),
@@ -2016,35 +2137,31 @@ export default function App() {
             });
           }
         } catch {
-          // Ignore native bridge fallback errors
+          // Ignore non-fatal advisory checks
         }
+        speakAction('Đã bật chế độ chạy ngầm chờ OK Trợ lý ở mọi nơi.');
+      } else {
+        speakAction('Đã tắt Micro chạy ngầm. Đọc thông báo và giọng nói trợ lý vẫn hoạt động.');
       }
-      speakAction(
-        isNativeAndroid()
-          ? 'Đã bật chế độ chạy ngầm chờ OK Trợ lý ở mọi nơi.'
-          : 'Đã bật chế độ OK Trợ lý trong ứng dụng.'
-      );
+      return;
+    }
+
+    setSettings((prev) => ({
+      ...prev,
+      backgroundAssistantEverywhere: nextVal,
+      wakeWordEnabled: nextVal,
+    }));
+
+    if (nextVal) {
+      await requestAecMicrophone();
+      speakAction('Đã bật chế độ OK Trợ lý trong ứng dụng.');
     } else {
-      setWakeTestRemainder(undefined);
-      audioTaskManager.endListening();
-      const bridge = getBridge();
-      if (bridge) {
-        try {
-          await bridge.stopNativeSpeechRecognition?.();
-          await bridge.dismissFloatingBubble?.();
-          await bridge.stopWakeWordService();
-        } catch {
-          // Ignore
-        }
-      }
       speakAction('Đã tắt Micro chạy ngầm. Đọc thông báo và giọng nói trợ lý vẫn hoạt động.');
     }
   };
 
   const handleTurnOffAllMic = async () => {
     setMicPaused(false);
-    setWakeTestRemainder(undefined);
-    audioTaskManager.endListening();
     setSettings((prev) => ({
       ...prev,
       backgroundAssistantEverywhere: false,
@@ -2054,7 +2171,10 @@ export default function App() {
     if (bridge) {
       await bridge.stopNativeSpeechRecognition?.().catch(() => {});
       await bridge.dismissFloatingBubble?.().catch(() => {});
-      await bridge.stopWakeWordService?.().catch(() => {});
+    }
+    if (isNativeAndroid()) {
+      const res = await nativeSetWakeAssistantEnabled(false, 'ui_turn_off_all');
+      if (res) setNativeWakeStatus(res);
     }
     speakAction('Đã tắt toàn bộ Micro. Đọc thông báo và giọng nói trợ lý vẫn hoạt động bình thường.');
   };
@@ -2115,7 +2235,7 @@ export default function App() {
         speakVietnamese(errMsg, {
           volume: settings.assistantVolume,
           persona: settings.voicePersona,
-          enabled: settings.assistantEnabled && settings.assistantReadAloud !== false,
+          enabled: true,
           interrupt: true,
         });
         setWeather({
@@ -2178,9 +2298,16 @@ export default function App() {
           speakVietnamese(forecast.speechMessage, {
             volume: settings.assistantVolume,
             persona: settings.voicePersona,
-            enabled: settings.assistantEnabled && settings.assistantReadAloud !== false,
+            enabled: true,
             interrupt: true,
             isAlert: true,
+          });
+          void nativeShowNotification({
+            title: `Cảnh báo thời tiết · ${forecast.city}`,
+            body: forecast.speechMessage,
+            category: 'weather',
+            targetTab: 'overview',
+            key: `storm:${alertSig}`,
           });
         }
       }
@@ -2195,7 +2322,7 @@ export default function App() {
         speakVietnamese(safeSummaryLine, {
           volume: settings.assistantVolume,
           persona: settings.voicePersona,
-          enabled: settings.assistantEnabled && settings.assistantReadAloud !== false,
+          enabled: true,
           interrupt: true,
         });
       }
@@ -2215,7 +2342,15 @@ export default function App() {
         lastHourAnnouncedRef.current !== hour
       ) {
         lastHourAnnouncedRef.current = hour;
-        speak(`Bây giờ là ${hour} giờ đúng.`);
+        const msg = `Bây giờ là ${hour} giờ đúng.`;
+        speak(msg);
+        void nativeShowNotification({
+          title: `Báo giờ · ${hour}:00`,
+          body: msg,
+          category: 'general',
+          targetTab: 'overview',
+          key: `hourly:${now.toISOString().slice(0, 10)}:${hour}`,
+        });
       }
     }, 20000);
     return () => window.clearInterval(id);
@@ -2267,6 +2402,13 @@ export default function App() {
       const first = expiring[0];
       const msg = `Hôm nay / sắp tới có ${expiring.length} máy đến hạn bảo hành (gần nhất: ${first.order.customerName} - ${first.order.productName}, hết hạn ${first.expiryDisplay}).`;
       setCalendarToast(msg);
+      void nativeShowNotification({
+        title: `Nhắc bảo hành (${expiring.length} máy)`,
+        body: msg,
+        category: 'general',
+        targetTab: 'customers',
+        key: `warranty:${new Date().toISOString().slice(0, 10)}`,
+      });
       window.setTimeout(() => {
         if (settings.assistantEnabled) speak(msg);
       }, 3200);
@@ -2944,17 +3086,22 @@ export default function App() {
     setActiveProactiveBanner((cur) => (cur?.id === sug.id ? null : cur));
     setViewingProactiveOriginal((cur) => (cur?.id === sug.id ? null : cur));
 
+    const isVerifiedBank = Boolean(sug.paymentVerified && sug.group === 'bank_transfer');
     setOrderPrefill({
       customerName: sug.extracted.customerName || '',
       phone: sug.extracted.phone || '',
       productName: sug.extracted.productName || '',
       depositAmount:
-        sug.group === 'bank_transfer' && sug.extracted.amount ? sug.extracted.amount : undefined,
-      depositMethod: sug.group === 'bank_transfer' ? 'transfer' : undefined,
-      bankName: sug.extracted.bankName,
+        isVerifiedBank && sug.extracted.amount ? sug.extracted.amount : undefined,
+      depositMethod: isVerifiedBank ? 'transfer' : undefined,
+      bankName: isVerifiedBank ? sug.extracted.bankName : undefined,
       deliveryDate: sug.extracted.deliveryDate,
       notes: sug.extracted.notes,
-      autoFillNotice: `Gợi ý từ thông báo ${sug.appName} — anh kiểm tra lại trước khi xác nhận lưu đơn.`,
+      sourceLabel: sug.appName,
+      paymentVerified: isVerifiedBank,
+      autoFillNotice: isVerifiedBank
+        ? `Thông báo Ngân hàng (${sug.appName}) — anh kiểm tra lại trước khi bấm Lưu đơn.`
+        : `Từ ${sug.appName} (chưa xác nhận tiền vào Ngân hàng) — các ô chưa rõ được để trống để anh điền & kiểm tra trước khi lưu.`,
     });
     handleSelectTab('orders');
   };
@@ -3002,7 +3149,7 @@ export default function App() {
       type: 'delivery',
       targetDateIso: targetIso,
       targetDateDisplay: targetDisplay,
-      title: `[Nhắc việc] ${displayName || sug.appName}${
+      title: `[Việc cần làm] ${displayName || sug.appName}${
         sug.extracted.productName ? ` — ${sug.extracted.productName}` : ''
       }`,
       description: sug.rawMessage,
@@ -3020,7 +3167,13 @@ export default function App() {
     setCalendarReminders(updatedReminders);
 
     const nextSuggestions = proactiveSuggestionsRef.current.map((s) =>
-      s.id === sug.id ? { ...s, status: 'reminded' as const } : s
+      s.id === sug.id
+        ? {
+            ...s,
+            status: 'saved_for_later' as const,
+            deferReason: 'Đã lưu vào Lịch sử việc cần làm — sẽ nhắc khi mở app.',
+          }
+        : s
     );
     proactiveSuggestionsRef.current = nextSuggestions;
     setProactiveSuggestions(nextSuggestions);
@@ -3029,7 +3182,7 @@ export default function App() {
 
     showFloatingToast({
       severity: 'success',
-      message: 'Đã lưu khách & tạo nhắc nhở theo dõi.',
+      message: 'Đã lưu vào Lịch sử công việc cần làm — sẽ nhắc lại khi mở app.',
     });
   };
 
@@ -3143,6 +3296,13 @@ export default function App() {
       setProactiveSuggestions(nextList);
       if (!inQuiet) {
         setActiveProactiveBanner(savedSuggestion);
+        void nativeShowNotification({
+          title: `Gợi ý ${proactiveCandidate.appName}`,
+          body: proactiveCandidate.shortSummary,
+          category: proactiveCandidate.group === 'bank_transfer' ? 'transfer' : 'general',
+          targetTab: 'history',
+          key: `proactive:${proactiveCandidate.fingerprint}`,
+        });
       }
     }
 
@@ -3168,13 +3328,32 @@ export default function App() {
         (readMode === 'selected' && isSelectedApp()) ||
         (readMode === 'important' && isImportantNotif()));
 
+    if (!shouldSpeak && !proactiveSpokenHandled) {
+      const skipReason = opts?.skipJsTts
+        ? 'Native Android NotificationReader đã xử lý đọc trực tiếp'
+        : !settings.assistantEnabled
+          ? 'Trợ lý đang tắt'
+          : readMode === 'off'
+            ? 'Chế độ đọc thông báo đang TẮT'
+            : readMode === 'selected'
+              ? `App "${item.appName}" chưa được tích chọn theo dõi`
+              : `Không thuộc nhóm Quan trọng (Chế độ: ${readMode})`;
+      recordDiagnosticEvent({
+        module: 'notification_tts',
+        severity: 'debug',
+        code: opts?.skipJsTts ? 'NOTIF_HANDLED_BY_NATIVE' : 'NOTIF_SKIPPED_JS',
+        message: `Thông báo từ ${item.appName}: ${skipReason}`,
+        detail: `${item.sender}: ${item.message}`.slice(0, 100),
+      });
+    }
+
     const queueNotificationSpeech = (speechText: string) => {
       if (!shouldSpeak || proactiveSpokenHandled) return;
       const signature = stripAccentsLower(`${item.packageName || item.appName}|${item.sender}|${item.message}`).slice(
         0,
         140
       );
-      audioTaskManager.enqueueOrSpeakNotification({
+      const status = audioTaskManager.enqueueOrSpeakNotification({
         id: item.id,
         signature,
         text: speechText,
@@ -3188,6 +3367,13 @@ export default function App() {
           });
         },
       });
+      recordDiagnosticEvent({
+        module: 'notification_tts',
+        severity: status === 'spoken' || status === 'queued' ? 'info' : 'warn',
+        code: `NOTIF_TTS_${status.toUpperCase()}`,
+        message: `Đọc thông báo (${item.appName}) -> ${status}`,
+        detail: speechText.slice(0, 90),
+      });
     };
 
     if (settings.autoOrderFromBankEnabled !== false) {
@@ -3195,7 +3381,15 @@ export default function App() {
       if (parsed) {
         setNotifications((prev) => [{ ...item, readAloud: shouldSpeak }, ...prev]);
         setIncomingTransferAlert(parsed);
+        setLatestTransferAlert(parsed);
         setShowExistingOrderPicker(false);
+        void nativeShowNotification({
+          title: parsed.source === 'bank' ? 'Tiền vào Ngân hàng' : 'Tin nhắn Zalo đặt cọc',
+          body: `${parsed.customerName} — ${formatVND(parsed.amount)}`,
+          category: 'transfer',
+          targetTab: 'orders',
+          key: `transfer:${item.id}`,
+        });
         const amountSpeech = formatVNMoneySpeech(parsed.amount);
         queueNotificationSpeech(
           parsed.source === 'bank'
@@ -3302,66 +3496,19 @@ export default function App() {
     <div
       className={`app-canvas theme-${settings.theme} h-[100dvh] lg:h-auto lg:min-h-[100dvh] flex flex-col overflow-hidden lg:overflow-visible lg:pb-10`}
     >
-      {/* Privacy Lock-Screen Scrim: completely shields business orders, customers, revenue & notifications while locked */}
-      {isScreenLocked && (
-        <div
-          className="fixed inset-0 z-[60] bg-slate-950/95 backdrop-blur-2xl flex flex-col items-center justify-center p-6 text-center text-white"
-          aria-hidden="false"
-        >
-          <div className="app-card max-w-sm w-full p-6 bg-white/10 border border-white/30 space-y-4 shadow-2xl">
-            <div className="flex justify-center">
-              <Icon3D name="shield" size={48} />
-            </div>
-            <p className="text-base font-extrabold">Trợ lý Vĩ Lương · Chế độ Màn hình khóa</p>
-            <p className="text-xs text-white/80 leading-relaxed">
-              Dữ liệu đơn hàng, khách hàng và doanh thu đang được bảo vệ hoàn toàn cho tới khi anh mở khóa thiết bị.
-            </p>
-            <div className="flex flex-wrap gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setWakeTestRemainder(undefined);
-                  setWakeTestSignal((v) => v + 1);
-                }}
-                className="btn-glass-3d flex-1 min-h-[42px] px-3 text-xs font-extrabold cursor-pointer"
-              >
-                Gọi Trợ lý nhanh
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const unlocked = await requestUnlockFromLockScreen();
-                  if (!unlocked && isNativeAndroid()) {
-                    getBridge()?.showLockScreenOverlay?.({ visible: false }).catch(() => {});
-                  }
-                }}
-                className="btn-glass-secondary flex-1 min-h-[42px] px-3 text-xs font-bold text-white border-white/45 cursor-pointer"
-              >
-                Mở khóa máy
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Top-Center Dynamic Island Weather Pill (never pushes layout down or covers controls) */}
       <DynamicWeatherIsland
         enabled={Boolean(settings.weatherAlertEnabled)}
         stormBadge={stormBadge}
         weather={weather}
         rainAlertMessage={rainAlertMessage}
-        hidden={isScreenLocked}
         onRefreshWeather={() => {
           void runAutoStormCheck(false, false).catch(() => {});
         }}
       />
 
       {/* Liquid Glass Top Header (Desktop 9-Tab Nav; hidden on mobile/tablet where bottom tab bar handles navigation) */}
-      <header
-        className={`hidden lg:block shrink-0 z-30 px-2.5 sm:px-4 md:px-6 pt-safe ${
-          isScreenLocked ? 'opacity-0 pointer-events-none select-none' : ''
-        }`}
-      >
+      <header className="hidden lg:block shrink-0 z-30 px-2.5 sm:px-4 md:px-6 pt-safe">
         <div className="hidden lg:flex max-w-7xl mx-auto app-card px-4 md:px-5 min-h-[60px] py-1.5 items-center justify-between gap-3">
           <button
             type="button"
@@ -3473,19 +3620,19 @@ export default function App() {
             ? { transform: `translate3d(${swipeDragX}px, 0, 0)`, transition: 'none' }
             : undefined
         }
-        className={`flex-1 min-h-0 overflow-y-auto overscroll-y-contain touch-pan-y lg:overflow-visible max-w-7xl w-full mx-auto px-3 md:px-6 ${
-          settings.weatherAlertEnabled
-            ? 'pt-[max(40px,calc(env(safe-area-inset-top)+34px))]'
+        className={`flex-1 min-h-0 overflow-y-auto overscroll-y-contain touch-pan-y lg:overflow-visible max-w-7xl w-full mx-auto ${
+          activeTab === 'web'
+            ? 'px-1.5 sm:px-2 pt-1'
             : activeTab === 'assistant'
-              ? 'pt-2 sm:pt-3'
-              : 'pt-2.5 sm:pt-3.5'
+              ? 'px-3 md:px-6 pt-[max(14px,calc(env(safe-area-inset-top)+8px))]'
+              : 'px-3 md:px-6 pt-[max(16px,calc(env(safe-area-inset-top)+10px))]'
         } lg:py-7 ${
           tabSlideDir === 'left'
             ? 'tab-slide-left'
             : tabSlideDir === 'right'
               ? 'tab-slide-right'
               : ''
-        } ${isScreenLocked ? 'opacity-0 pointer-events-none select-none' : ''}`}
+        }`}
       >
         {/* Part 2: Non-intrusive Top Customer Habit Suggestion */}
         {activeTab === 'overview' &&
@@ -3504,10 +3651,17 @@ export default function App() {
                 <button
                   type="button"
                   onClick={async () => {
-                    await nativeCallPhone(
-                      learnedHabits.topCustomer!.name,
-                      learnedHabits.topCustomer!.phone
-                    );
+                    const dial = sanitizePhoneForDial(learnedHabits.topCustomer!.phone);
+                    if (!dial) {
+                      showFloatingToast({
+                        severity: 'warning',
+                        title: 'Chưa có số điện thoại hợp lệ',
+                        message: `Khách "${learnedHabits.topCustomer!.name}" chưa có số điện thoại hợp lệ để gọi.`,
+                      });
+                      speakAction(`Khách ${learnedHabits.topCustomer!.name} chưa có số điện thoại hợp lệ`);
+                      return;
+                    }
+                    await nativeCallPhone(dial, learnedHabits.topCustomer!.name);
                     speakAction(`Đang gọi cho ${learnedHabits.topCustomer!.name}`);
                   }}
                   className="btn-glass-3d min-h-[34px] px-3 text-xs font-bold cursor-pointer"
@@ -3583,6 +3737,7 @@ export default function App() {
               onAfterSaveOrder={handleAfterSaveOrder}
               onReportAppError={reportAppError}
               onOpenShopSettings={handleOpenShopSettings}
+              recentTransferAlert={latestTransferAlert}
             />
           </div>
         )}
@@ -3629,6 +3784,7 @@ export default function App() {
           <div className={activeTab === 'customers' ? 'block' : 'hidden'} aria-hidden={activeTab !== 'customers'}>
             <TabCustomers
             customers={customers}
+            isActive={activeTab === 'customers'}
             orders={orders}
             calendarReminders={calendarReminders}
             googleProfile={googleProfile}
@@ -3807,7 +3963,6 @@ export default function App() {
               isTabActive={activeTab === 'assistant'}
               bgAssistantActive={bgAssistantActive}
               micPaused={micPaused}
-              pocketPaused={pocketPaused}
               onToggleBackgroundAssistant={handleToggleBackgroundAssistant}
               onTogglePauseMic={() => setMicPaused((v) => !v)}
               onResumeMic={() => setMicPaused(false)}
@@ -3820,7 +3975,9 @@ export default function App() {
               onAddMessage={(msg) => setMessages((prev) => [...prev, msg])}
               onClearChat={() => setMessages([])}
               onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
-              onSpeakText={(t, onEnd) => speak(t, undefined, onEnd)}
+              onSpeakText={(t, onEnd, opts) =>
+                speak(t, undefined, onEnd, opts?.isAlert, opts?.rateOverride)
+              }
               onReadNotifications={handleReadAllUnreadNotifications}
               onSaveVoiceOrder={(payload) => {
                 const created = createOrderRecord(payload);
@@ -3842,6 +3999,11 @@ export default function App() {
               learnedHabits={learnedHabits}
               externalCommand={pendingAssistantCommand}
               onConsumeExternalCommand={() => setPendingAssistantCommand(null)}
+              externalWakeListenSignal={assistantWakeListenSignal}
+              externalWakeSkipTing={assistantWakeSkipTing}
+              onConsumeWakeSkipTing={() => setAssistantWakeSkipTing(false)}
+              nativeWakeStatus={nativeWakeStatus}
+              onBeforeOpenWebCommand={handleBeforeOpenWebCommand}
               onReportAppError={reportAppError}
               onOpenSettingsApiKeyGuide={() => {
                 setOpenKeyGuideTrigger((v) => v + 1);
@@ -3857,6 +4019,7 @@ export default function App() {
               isTabActive={activeTab === 'web'}
               showMiniBrowser={showMiniBrowser}
               onOpenMiniBrowser={(q) => {
+                handleBeforeOpenWebCommand('browser');
                 setShowMiniBrowser(true);
                 if (q) {
                   miniBrowserRef.current?.dispatchAction({
@@ -3872,6 +4035,14 @@ export default function App() {
               miniBrowserRef={miniBrowserRef}
               activeEmbed={activeEmbed}
               onSetActiveEmbed={setActiveEmbed}
+              onWakeWordToAssistant={(rem) => {
+                handleSelectTab('assistant');
+                if (rem && rem.trim().length > 2) {
+                  setPendingAssistantCommand(rem.trim());
+                } else {
+                  setAssistantWakeListenSignal((v) => v + 1);
+                }
+              }}
             />
           </div>
         )}
@@ -3982,13 +4153,37 @@ export default function App() {
             onRunSmartBackupNow={() => handleRunSmartBackup(true)}
             onOpenRestoreModal={(step) => setLoginRestoreModal({ step })}
             onOpenLockPermissionsWizard={() => setShowLockPermissionsModal(true)}
-            onTestLockScreenMode={() => setIsScreenLocked(true)}
-            onOpenAssistantTab={() => handleSelectTab('assistant')}
-            onTestOkAssistant={() => {
+            onTestLockScreenMode={async () => {
+              const bridge = getBridge();
+              if (isNativeAndroid() && bridge?.showFloatingBubble) {
+                try {
+                  const res = await bridge.showFloatingBubble({
+                    visible: true,
+                    trigger: 'lock_test',
+                    label: 'Nghe đây anh Lương',
+                  });
+                  if (res?.shown) {
+                    return;
+                  }
+                } catch {
+                  // Fallback to unified 3D bubble
+                }
+              }
+              setLockTestMode(true);
+              setWakeTestSource('lock_test');
               setWakeTestRemainder(undefined);
               setWakeTestSignal((v) => v + 1);
-              speak('Em nghe đây anh Lương');
             }}
+            onOpenAssistantTab={() => handleSelectTab('assistant')}
+            onTestOkAssistant={() => {
+              setLockTestMode(false);
+              setWakeTestSource('manual_test');
+              setWakeTestRemainder(undefined);
+              setWakeTestSignal((v) => v + 1);
+            }}
+            nativeWakeStatus={nativeWakeStatus}
+            bgAssistantActive={bgAssistantActive}
+            onToggleBackgroundAssistant={handleToggleBackgroundAssistant}
             />
           </div>
         )}
@@ -4000,12 +4195,12 @@ export default function App() {
         />
       </main>
 
-      {/* Mobile / Tablet 9-Tab Liquid Glass Bottom Bar — aligned horizontal baseline, 32px icons, 55px center circle +12px */}
+      {/* Mobile / Tablet 9-Tab Liquid Glass Bottom Bar — aligned horizontal baseline, zero label clipping */}
       <nav
         ref={bottomNavRef}
         style={{ position: 'fixed', left: 0, right: 0, bottom: 0 }}
         aria-hidden={keyboardOffset > 100}
-        className={`lg:hidden z-40 min-h-[78px] bg-white/80 text-slate-900 backdrop-blur-2xl border-t border-white/85 rounded-t-[24px] shadow-[0_-8px_32px_rgba(79,70,229,0.16),inset_0_1.5px_1px_rgba(255,255,255,0.9)] px-[2px] pt-[5px] pb-[max(5px,env(safe-area-inset-bottom))] transition-transform duration-150 overflow-visible ${
+        className={`lg:hidden z-40 min-h-[82px] bg-white/84 text-slate-900 backdrop-blur-2xl border-t border-white/85 rounded-t-[24px] shadow-[0_-8px_32px_rgba(79,70,229,0.16),inset_0_1.5px_1px_rgba(255,255,255,0.9)] px-[3px] pt-[4px] pb-[max(6px,env(safe-area-inset-bottom))] transition-transform duration-150 overflow-visible ${
           keyboardOffset > 100 ? 'translate-y-full pointer-events-none' : 'translate-y-0'
         }`}
       >
@@ -4015,7 +4210,7 @@ export default function App() {
             const isCenterAssistant = tab.id === 'assistant';
             const flexWeightClass =
               tab.id === 'notifications'
-                ? 'flex-[1.42_1_0%]'
+                ? 'flex-[1.46_1_0%]'
                 : tab.id === 'customers'
                   ? 'flex-[1.08_1_0%]'
                   : isCenterAssistant
@@ -4028,15 +4223,15 @@ export default function App() {
                   key={tab.id}
                   type="button"
                   onClick={() => handleSelectTab(tab.id)}
-                  className={`${flexWeightClass} min-w-0 h-[70px] relative flex flex-col items-center justify-start pt-[6px] gap-[3px] px-[2px] rounded-2xl cursor-pointer transition-all duration-300 ${
+                  className={`${flexWeightClass} min-w-0 h-[74px] relative flex flex-col items-center justify-start pt-[4px] gap-[3px] px-[2px] rounded-2xl cursor-pointer transition-all duration-300 ${
                     active
                       ? 'bg-gradient-to-b from-purple-500/18 via-violet-500/12 to-fuchsia-400/18 border border-purple-400/75 shadow-[0_0_14px_rgba(126,34,206,0.34)]'
                       : 'border border-transparent hover:bg-white/40'
                   }`}
                 >
-                  <span className="relative h-[32px] w-[55px] flex items-end justify-center shrink-0">
+                  <span className="relative h-[30px] w-[54px] flex items-end justify-center shrink-0">
                     <span
-                      className={`absolute bottom-0 left-1/2 -translate-x-1/2 w-[55px] h-[55px] rounded-full flex items-center justify-center transition-all duration-300 bg-gradient-to-br from-indigo-600 via-purple-600 to-fuchsia-600 border-2 border-purple-200/95 shadow-[0_0_20px_rgba(147,51,234,0.82),0_8px_18px_rgba(88,28,135,0.48)] ${
+                      className={`absolute bottom-0 left-1/2 -translate-x-1/2 w-[54px] h-[54px] rounded-full flex items-center justify-center transition-all duration-300 bg-gradient-to-br from-indigo-600 via-purple-600 to-fuchsia-600 border-2 border-purple-200/95 shadow-[0_0_20px_rgba(147,51,234,0.82),0_8px_18px_rgba(88,28,135,0.48)] ${
                         active
                           ? 'ring-2 ring-purple-300 shadow-[0_0_26px_rgba(126,34,206,0.95),0_10px_22px_rgba(88,28,135,0.55)]'
                           : ''
@@ -4050,7 +4245,7 @@ export default function App() {
                     </span>
                   </span>
                   <span
-                    className={`text-[11px] leading-[1.06] tracking-[-0.03em] text-center whitespace-nowrap ${
+                    className={`text-[10.5px] leading-[1.08] tracking-[-0.03em] text-center whitespace-nowrap ${
                       active
                         ? 'font-bold text-[#581c87]'
                         : 'font-semibold text-slate-800'
@@ -4067,14 +4262,14 @@ export default function App() {
                 key={tab.id}
                 type="button"
                 onClick={() => handleSelectTab(tab.id)}
-                className={`${flexWeightClass} min-w-0 h-[70px] flex flex-col items-center justify-start pt-[6px] gap-[3px] px-[2px] rounded-2xl cursor-pointer transition-all duration-300 ${
+                className={`${flexWeightClass} min-w-0 h-[74px] flex flex-col items-center justify-start pt-[4px] gap-[3px] px-[2px] rounded-2xl cursor-pointer transition-all duration-300 ${
                   active
                     ? 'bg-gradient-to-b from-purple-500/20 via-violet-500/15 to-fuchsia-400/20 backdrop-blur-md border border-purple-400/80 shadow-[0_0_16px_rgba(126,34,206,0.42),inset_0_1px_1px_rgba(255,255,255,0.85)]'
                     : 'border border-transparent hover:bg-white/40'
                 }`}
               >
                 <span
-                  className={`h-[32px] w-[32px] rounded-xl flex items-center justify-center shrink-0 transition-all duration-300 ${
+                  className={`h-[30px] w-[30px] rounded-xl flex items-center justify-center shrink-0 transition-all duration-300 ${
                     active
                       ? 'ring-2 ring-purple-700/85 shadow-[0_0_12px_rgba(126,34,206,0.58)]'
                       : ''
@@ -4087,7 +4282,7 @@ export default function App() {
                   />
                 </span>
                 <span
-                  className={`text-[11px] tracking-[-0.035em] leading-[1.06] text-center whitespace-normal break-words max-w-full ${
+                  className={`text-[10.5px] tracking-[-0.035em] leading-[1.08] text-center whitespace-normal break-words max-w-full ${
                     active
                       ? 'font-bold text-[#581c87]'
                       : 'font-semibold text-slate-800'
@@ -4315,7 +4510,12 @@ export default function App() {
                 </div>
                 <div className="min-w-0">
                   <p className="text-[11px] font-extrabold text-indigo-700 dark:text-indigo-300 truncate">
-                    {activeProactiveBanner.appName} · {PROACTIVE_GROUP_LABELS[activeProactiveBanner.group]}
+                    {activeProactiveBanner.appName} ·{' '}
+                    {activeProactiveBanner.paymentVerified
+                      ? 'Đã xác nhận tiền vào TK'
+                      : activeProactiveBanner.sourceType === 'zalo'
+                        ? 'Tin Zalo (Chưa xác nhận CK ngân hàng)'
+                        : PROACTIVE_GROUP_LABELS[activeProactiveBanner.group]}
                   </p>
                   <p className="text-xs sm:text-sm font-extrabold break-words">
                     {activeProactiveBanner.shortSummary}
@@ -4343,7 +4543,7 @@ export default function App() {
                 className="btn-glass-3d min-h-[38px] px-3 text-xs font-extrabold flex items-center gap-1 cursor-pointer"
               >
                 <ShoppingBag className="w-3.5 h-3.5" />
-                <span>Tạo đơn hàng ngay</span>
+                <span>CÓ — Tạo đơn</span>
               </button>
               <button
                 type="button"
@@ -4351,7 +4551,7 @@ export default function App() {
                 className="btn-glass-secondary min-h-[38px] px-2.5 text-xs font-bold flex items-center gap-1 cursor-pointer"
               >
                 <CalendarPlus className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-300" />
-                <span>Lưu khách &amp; Nhắc</span>
+                <span>LƯU VÀO LỊCH SỬ</span>
               </button>
               <button
                 type="button"
@@ -4502,6 +4702,9 @@ export default function App() {
                     depositMethod: ord.depositMethod,
                     remainingMethod: ord.remainingMethod,
                     shippingFee: ord.shippingFee,
+                    shippingPayer: ord.shippingPayer,
+                    shippingPaymentMethod: ord.shippingPaymentMethod,
+                    paymentShipping: ord.paymentShipping,
                     deliveryDate: ord.deliveryDate,
                     bankId: ord.bankId,
                     bankName: ord.bankName,
@@ -4789,7 +4992,6 @@ export default function App() {
         assistantEnabled={settings.assistantEnabled}
         backgroundEnabled={bgAssistantActive}
         micPaused={micPaused}
-        pocketPaused={pocketPaused}
         lockScreenEnabled={settings.lockScreenAssistantEnabled !== false}
         isScreenLocked={isScreenLocked}
         micSensitivityBoostPercent={settings.micSensitivityBoostPercent ?? 0}
@@ -4811,8 +5013,17 @@ export default function App() {
           handleSelectTab('assistant');
         }}
         onOpenAssistantTab={() => handleSelectTab('assistant')}
+        onWakeWordTriggeredToAssistant={(rem) => {
+          handleSelectTab('assistant');
+          if (rem && rem.trim().length > 2) {
+            setPendingAssistantCommand(rem.trim());
+          } else {
+            setAssistantWakeListenSignal((v) => v + 1);
+          }
+        }}
         onRequestUnlockFromLockScreen={requestUnlockFromLockScreen}
         onDismissLockScreen={() => {
+          setLockTestMode(false);
           getBridge()?.showLockScreenOverlay?.({ visible: false }).catch(() => {});
           if (!isNativeAndroid()) {
             setIsScreenLocked(false);
@@ -4835,6 +5046,9 @@ export default function App() {
         onMicDenied={() => reportAppError('mic_permission')}
         triggerWakeTestSignal={wakeTestSignal}
         triggerWakeRemainder={wakeTestRemainder}
+        triggerWakeSource={wakeTestSource}
+        lockTestMode={lockTestMode}
+        onDismissLockTest={() => setLockTestMode(false)}
       />
 
       {exitToastVisible && (

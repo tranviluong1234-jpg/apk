@@ -30,6 +30,7 @@ public class MainActivity extends BridgeActivity {
     public static final String EXTRA_PENDING_VOICE_COMMAND = "vl_pending_voice_command";
     public static final String EXTRA_WAKE_SESSION_ID = "vl_wake_session_id";
     public static final String EXTRA_OPEN_TAB = "vl_open_tab";
+    public static final String EXTRA_REQUEST_MIC_PERMISSION = "vl_request_mic_permission";
 
     public void setLockScreenOverlayActive(boolean active) {
         runOnUiThread(() -> {
@@ -125,6 +126,7 @@ public class MainActivity extends BridgeActivity {
 
                 View contentView = findViewById(android.R.id.content);
                 if (contentView != null) {
+                    // Keep contentView transparent so decorView gradient paints cleanly behind system bar insets
                     contentView.setBackgroundColor(Color.TRANSPARENT);
                 }
             } catch (Exception ignored) {
@@ -143,6 +145,39 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private int lastImeBottomPx = -1;
+    private static volatile int lastStatusBarTopPx = 0;
+    private static volatile int lastCutoutTopPx = 0;
+    private static volatile float lastDisplayDensity = 3.0f;
+
+    public static int getLastStatusBarTopPx() {
+        return lastStatusBarTopPx;
+    }
+
+    public static int getLastCutoutTopPx() {
+        return lastCutoutTopPx;
+    }
+
+    public static float getLastDisplayDensity() {
+        return lastDisplayDensity > 0f ? lastDisplayDensity : 3.0f;
+    }
+
+    private void syncCssSafeTopVar(int topPx, float density) {
+        try {
+            if (getBridge() != null && getBridge().getWebView() != null && density > 0f) {
+                int cssPx = Math.round(topPx / density);
+                String js = "try{document.documentElement.style.setProperty('--vl-safe-top','" + cssPx + "px');}catch(e){}";
+                getBridge().getWebView().post(() -> {
+                    try {
+                        getBridge().getWebView().evaluateJavascript(js, null);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     private void configureRealSystemBars() {
         try {
             Window window = getWindow();
@@ -153,12 +188,28 @@ public class MainActivity extends BridgeActivity {
             if (contentView != null) {
                 contentView.setBackgroundColor(Color.TRANSPARENT);
                 ViewCompat.setOnApplyWindowInsetsListener(contentView, (view, windowInsets) -> {
+                    Insets sysBars = windowInsets.getInsets(WindowInsetsCompat.Type.statusBars());
+                    Insets cutout = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout());
                     Insets sysInsets = windowInsets.getInsets(
                         WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
                     );
                     Insets imeInsets = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+                    float density = getResources().getDisplayMetrics().density;
+                    if (density > 0f) {
+                        lastDisplayDensity = density;
+                    }
+                    lastStatusBarTopPx = Math.max(sysBars.top, sysInsets.top);
+                    lastCutoutTopPx = Math.max(cutout.top, sysBars.top);
+                    syncCssSafeTopVar(Math.max(lastStatusBarTopPx, lastCutoutTopPx), getLastDisplayDensity());
+
                     int bottom = Math.max(sysInsets.bottom, imeInsets.bottom);
                     view.setPadding(sysInsets.left, sysInsets.top, sysInsets.right, bottom);
+                    boolean imeVisible = imeInsets.bottom > Math.max(sysInsets.bottom + 48, 100);
+                    if (imeInsets.bottom != lastImeBottomPx) {
+                        lastImeBottomPx = imeInsets.bottom;
+                        int heightDp = density > 0f ? Math.round(imeInsets.bottom / density) : imeInsets.bottom;
+                        ViLuongBridgePlugin.emitNativeKeyboardChange(imeVisible, heightDp);
+                    }
                     return WindowInsetsCompat.CONSUMED;
                 });
                 ViewCompat.requestApplyInsets(contentView);
@@ -196,7 +247,7 @@ public class MainActivity extends BridgeActivity {
                     }
                 }
 
-                if (isLocked && (!AiForegroundService.assistantMasterEnabled || !AiForegroundService.lockScreenAssistantEnabled)) {
+                if (isLocked && !AiForegroundService.lockScreenAssistantEnabled) {
                     setLockScreenOverlayActive(false);
                     ViLuongBridgePlugin.emitLockScreenWakeEvent(true, false, "", triggerSource);
                     return;
@@ -207,7 +258,8 @@ public class MainActivity extends BridgeActivity {
                 boolean skipAutoListen = intent.getBooleanExtra(EXTRA_SKIP_AUTO_LISTEN, false)
                     || AudioCoordinator.getInstance(this).isBackgroundBubbleMicOwned();
 
-                setLockScreenOverlayActive(isLocked);
+                // Keep MainActivity safely behind OS keyguard; only FloatingBubbleService 3D orb renders over lock screen.
+                setLockScreenOverlayActive(false);
 
                 if (pendingVoiceCmd != null && !pendingVoiceCmd.trim().isEmpty()) {
                     ViLuongBridgePlugin.emitDeviceLockStateChanged(isLocked);
@@ -237,6 +289,23 @@ public class MainActivity extends BridgeActivity {
                 setLockScreenOverlayActive(false);
                 ViLuongBridgePlugin.emitDeviceLockStateChanged(isLocked);
             }
+            if (intent != null && intent.getBooleanExtra(EXTRA_REQUEST_MIC_PERMISSION, false)) {
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    androidx.core.app.ActivityCompat.requestPermissions(
+                        this,
+                        new String[] { Manifest.permission.RECORD_AUDIO },
+                        4109
+                    );
+                }
+            }
+            String triggerExtra = intent != null ? intent.getStringExtra(EXTRA_ASSISTANT_TRIGGER) : null;
+            if ("quick_tile_enable".equals(triggerExtra)) {
+                AiForegroundService.refreshAfterPermissionGrant(this);
+            }
+            String openTab = intent != null ? intent.getStringExtra(EXTRA_OPEN_TAB) : null;
+            if (openTab != null && !openTab.trim().isEmpty()) {
+                ViLuongBridgePlugin.emitNativeOpenTab(openTab.trim());
+            }
         } catch (Exception ignored) {
         }
     }
@@ -244,21 +313,29 @@ public class MainActivity extends BridgeActivity {
     private void startForegroundServiceOnlyIfMicGranted() {
         try {
             AiForegroundService.loadConfig(this);
-            boolean needService = AiForegroundService.shouldRunForegroundServiceOnBoot(this);
-            if (!needService) {
+            if (!AiForegroundService.wakeWordMasterEnabled) {
+                ViLuongBridgePlugin.emitWakeAssistantStateChanged(this);
+                QuickAssistantTileService.requestTileSync(this);
                 return;
             }
             boolean hasMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
-            if (!hasMic && !NotificationReaderService.isNotificationAccessGranted(this)) {
+            if (!hasMic) {
+                ViLuongBridgePlugin.emitWakeAssistantStateChanged(this);
+                QuickAssistantTileService.requestTileSync(this);
                 return;
             }
             Intent serviceIntent = new Intent(this, AiForegroundService.class);
+            serviceIntent.setAction(AiForegroundService.ACTION_PROMOTE_MIC_FGS);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(serviceIntent);
             } else {
                 startService(serviceIntent);
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            AdaptiveVoiceDiagnosticProbe.recordServiceStartFailure(
+                e.getMessage() != null ? e.getMessage() : "FGS_START_BLOCKED"
+            );
+            ViLuongBridgePlugin.emitWakeAssistantStateChanged(this);
         }
     }
 
@@ -280,40 +357,7 @@ public class MainActivity extends BridgeActivity {
             Object initialized = firebaseAppCls
                 .getMethod("initializeApp", android.content.Context.class)
                 .invoke(null, this);
-            if (initialized != null) {
-                return true;
-            }
-            android.content.SharedPreferences capPrefs = getSharedPreferences("CapacitorStorage", MODE_PRIVATE);
-            String rawWebCfg = capPrefs.getString("vl_firebase_web_config_v1", null);
-            String apiKey = "";
-            String appId = "";
-            String projectId = "";
-            if (rawWebCfg != null && !rawWebCfg.trim().isEmpty()) {
-                try {
-                    org.json.JSONObject obj = new org.json.JSONObject(rawWebCfg);
-                    apiKey = obj.optString("apiKey", "").trim();
-                    appId = obj.optString("appId", "").trim();
-                    projectId = obj.optString("projectId", "").trim();
-                } catch (Exception ignored) {
-                }
-            }
-            if (apiKey.isEmpty()) apiKey = getString(R.string.vl_fallback_firebase_api_key);
-            if (appId.isEmpty()) appId = getString(R.string.vl_fallback_firebase_app_id);
-            if (projectId.isEmpty()) projectId = getString(R.string.vl_fallback_firebase_project_id);
-            if (!apiKey.isEmpty() && !appId.isEmpty() && !projectId.isEmpty()) {
-                Class<?> builderCls = Class.forName("com.google.firebase.FirebaseOptions$Builder");
-                Object builder = builderCls.getDeclaredConstructor().newInstance();
-                builderCls.getMethod("setApiKey", String.class).invoke(builder, apiKey);
-                builderCls.getMethod("setApplicationId", String.class).invoke(builder, appId);
-                builderCls.getMethod("setProjectId", String.class).invoke(builder, projectId);
-                Object opts = builderCls.getMethod("build").invoke(builder);
-                Class<?> optsCls = Class.forName("com.google.firebase.FirebaseOptions");
-                Object optInit = firebaseAppCls
-                    .getMethod("initializeApp", android.content.Context.class, optsCls)
-                    .invoke(null, this, opts);
-                return optInit != null;
-            }
-            return false;
+            return initialized != null;
         } catch (Throwable ignored) {
             return false;
         }
@@ -322,20 +366,19 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         try {
-            AiForegroundService.loadConfig(this);
-        } catch (Exception ignored) {
-        }
-        try {
-            boolean firebaseReady = ensureFirebaseInitializedSafely();
             registerPlugin(ViLuongBridgePlugin.class);
-            registerOptionalPluginByName("com.capacitorjs.plugins.filesystem.FilesystemPlugin");
             registerOptionalPluginByName("io.capawesome.capacitorjs.plugins.firebase.authentication.FirebaseAuthenticationPlugin");
+            boolean firebaseReady = ensureFirebaseInitializedSafely();
             android.util.Log.i(
                 "ViLuongMainActivity",
                 "FirebaseApp initialized: " + firebaseReady + " (package=" + getPackageName() + ")"
             );
         } catch (Exception e) {
             android.util.Log.w("ViLuongMainActivity", "Plugin init warning: " + e.getMessage());
+        }
+        try {
+            AiForegroundService.loadConfig(this);
+        } catch (Exception ignored) {
         }
         super.onCreate(savedInstanceState);
         try {
@@ -385,6 +428,20 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onPause() {
+        boolean keepMediaAlive = false;
+        try {
+            keepMediaAlive = MediaPlaybackManager.getInstance(this).shouldKeepWebViewAliveInBackground();
+            if (keepMediaAlive && !AiForegroundService.isServiceRunning()) {
+                Intent svc = new Intent(this, AiForegroundService.class);
+                svc.setAction(AiForegroundService.ACTION_MEDIA_PLAYBACK_ACTIVE);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svc);
+                } else {
+                    startService(svc);
+                }
+            }
+        } catch (Exception ignored) {
+        }
         try {
             EmbeddedBrowserManager.getInstance().onActivityPause();
         } catch (Exception ignored) {
@@ -395,6 +452,49 @@ public class MainActivity extends BridgeActivity {
         } catch (Exception ignored) {
         }
         super.onPause();
+        if (keepMediaAlive) {
+            keepWebViewMediaTimersAlive();
+        }
+    }
+
+    private void keepWebViewMediaTimersAlive() {
+        try {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                android.webkit.WebView wv = getBridge().getWebView();
+                wv.onResume();
+                wv.resumeTimers();
+                wv.postDelayed(() -> {
+                    try {
+                        if (MediaPlaybackManager.getInstance(this).shouldKeepWebViewAliveInBackground()) {
+                            wv.onResume();
+                            wv.resumeTimers();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }, 150L);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
+    public void onStop() {
+        super.onStop();
+        try {
+            if (MediaPlaybackManager.getInstance(this).shouldKeepWebViewAliveInBackground()) {
+                keepWebViewMediaTimersAlive();
+                NativeDiagnostics.record(
+                    this,
+                    "media_background",
+                    "MainActivity.onStop",
+                    "media_keepalive",
+                    "INFO",
+                    "App backgrounded while media playing — kept WebView timers & ForegroundService active.",
+                    ""
+                );
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -423,6 +523,17 @@ public class MainActivity extends BridgeActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleWakeIntent(intent);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        ViLuongBridgePlugin.emitPermissionsMayHaveChanged();
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            AiForegroundService.refreshAfterPermissionGrant(this);
+        }
+        ViLuongBridgePlugin.emitWakeAssistantStateChanged(this);
+        QuickAssistantTileService.requestTileSync(this);
     }
 
     @Override

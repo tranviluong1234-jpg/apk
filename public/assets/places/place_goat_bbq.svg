@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160">
+  <defs>
+    <linearGradient id="bgGrill" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#b91c1c"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+    <linearGradient id="flameGrad" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="60%" stop-color="#facc15"/>
+      <stop offset="100%" stop-color="#fef9c3"/>
+    </linearGradient>
+  </defs>
+  <rect width="160" height="160" rx="28" fill="url(#bgGrill)"/>
+  <circle cx="34" cy="34" r="22" fill="#ffffff" opacity="0.12"/>
+  <path d="M80 28 C98 48,108 66,100 84 C112 76,118 86,114 102 C108 120,94 130,80 130 C60 130,44 114,46 92 C48 72,62 60,64 46 C72 52,74 42,80 28 Z" fill="url(#flameGrad)"/>
+  <path d="M80 62 C90 74,94 88,88 102 C84 110,76 112,70 104 C64 96,68 78,80 62 Z" fill="#ffffff" opacity="0.72"/>
+  <rect x="34" y="124" width="92" height="10" rx="5" fill="#7c2d12" stroke="#fed7aa" stroke-width="2.5"/>
+  <line x1="52" y1="124" x2="52" y2="134" stroke="#fed7aa" stroke-width="2.5"/>
+  <line x1="80" y1="124" x2="80" y2="134" stroke="#fed7aa" stroke-width="2.5"/>
+  <line x1="108" y1="124" x2="108" y2="134" stroke="#fed7aa" stroke-width="2.5"/>
+</svg>

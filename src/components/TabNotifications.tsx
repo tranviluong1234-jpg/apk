@@ -26,6 +26,34 @@ import { dispatchActionTtsEvent } from '../utils/tts';
 import { Icon3D, Icon3DName } from './Icon3D';
 import { LiquidCheckbox, LiquidToggle } from './LiquidControls';
 
+const AppIconBadge: React.FC<{ app: MonitoredApp; size: 28 | 32 }> = ({ app, size }) => {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [app.iconBase64, app.packageName]);
+
+  if (app.iconBase64 && !imgFailed) {
+    return (
+      <img
+        src={app.iconBase64}
+        alt={app.name}
+        onError={() => setImgFailed(true)}
+        className={`${size === 32 ? 'w-8 h-8 rounded-xl' : 'w-7 h-7 rounded-lg'} object-cover shrink-0 border border-white/70 bg-white/80 dark:bg-slate-800`}
+      />
+    );
+  }
+
+  const pkgLower = app.packageName.toLowerCase();
+  const fallbackIcon: Icon3DName =
+    app.category === 'bank'
+      ? 'bank'
+      : pkgLower.includes('zalo')
+        ? 'zalo'
+        : 'notifications';
+  return <Icon3D name={fallbackIcon} size={28} />;
+};
+
 interface TabNotificationsProps {
   settings: AppSettings;
   apps: MonitoredApp[];
@@ -121,10 +149,14 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
           const prevSelectedMap = new Map(
             latestAppsRef.current.map((a) => [a.packageName, a.selected])
           );
+          const prevIconMap = new Map(
+            latestAppsRef.current.map((a) => [a.packageName, a.iconBase64])
+          );
           const reconciled: MonitoredApp[] = res.apps
             .filter((a) => a.installed !== false)
             .map((a) => ({
               ...a,
+              iconBase64: a.iconBase64 || prevIconMap.get(a.packageName) || undefined,
               installed: true,
               selected:
                 prevSelectedMap.has(a.packageName)
@@ -398,10 +430,12 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
         const res = await bridge.getInstalledApps();
         if (res.apps && res.apps.length > 0) {
           const prevSelected = new Set(apps.filter((a) => a.selected).map((a) => a.packageName));
+          const prevIcons = new Map(apps.map((a) => [a.packageName, a.iconBase64]));
           const realApps = res.apps
             .filter((app) => app.installed !== false)
             .map((app) => ({
               ...app,
+              iconBase64: app.iconBase64 || prevIcons.get(app.packageName) || undefined,
               installed: true,
               selected: prevSelected.size > 0 ? prevSelected.has(app.packageName) : Boolean(app.selected),
             }));
@@ -659,18 +693,7 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
                 className="app-card-muted px-3.5 py-2.5 flex items-center justify-between gap-2"
               >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  {app.iconBase64 ? (
-                    <img
-                      src={app.iconBase64}
-                      alt={app.name}
-                      className="w-7 h-7 rounded-lg object-cover shrink-0 border border-white/60"
-                    />
-                  ) : (
-                    <Icon3D
-                      name={app.category === 'bank' ? 'bank' : app.packageName.includes('zalo') ? 'zalo' : 'notifications'}
-                      size={28}
-                    />
-                  )}
+                  <AppIconBadge app={app} size={28} />
                   <div className="min-w-0">
                     <p className="text-sm font-bold truncate">{app.name}</p>
                     <p className="text-[11px] font-mono app-text-muted truncate">{app.packageName}</p>
@@ -962,18 +985,7 @@ export const TabNotifications: React.FC<TabNotificationsProps> = ({
                   })
                   .map((app) => (
                     <div key={app.packageName} className="app-card-muted p-3 flex items-center gap-3">
-                      {app.iconBase64 ? (
-                        <img
-                          src={app.iconBase64}
-                          alt={app.name}
-                          className="w-8 h-8 rounded-xl object-cover shrink-0 border border-white/70"
-                        />
-                      ) : (
-                        <Icon3D
-                          name={app.category === 'bank' ? 'bank' : app.packageName.includes('zalo') ? 'zalo' : 'notifications'}
-                          size={28}
-                        />
-                      )}
+                      <AppIconBadge app={app} size={32} />
                       <div className="flex-1 min-w-0">
                         <LiquidCheckbox
                           checked={app.selected}

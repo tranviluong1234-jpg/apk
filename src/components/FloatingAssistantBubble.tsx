@@ -19,9 +19,10 @@ import {
   getBrowserSpeechRecCtor,
   getBridge,
   isNativeAndroid,
+  nativeDismissFloatingBubble,
 } from '../utils/capacitorBridge';
 import { audioTaskManager } from '../services/audioTaskManager';
-import { Icon3D } from './Icon3D';
+import { speakVietnamese } from '../utils/tts';
 
 interface FloatingAssistantBubbleProps {
   appReady?: boolean;
@@ -29,7 +30,6 @@ interface FloatingAssistantBubbleProps {
   assistantEnabled: boolean;
   backgroundEnabled: boolean;
   micPaused?: boolean;
-  pocketPaused?: boolean;
   lockScreenEnabled: boolean;
   isScreenLocked: boolean;
   micSensitivityBoostPercent: number;
@@ -43,6 +43,7 @@ interface FloatingAssistantBubbleProps {
   onDismissRainAlert: () => void;
   onCommandDetected: (commandText: string) => void;
   onOpenAssistantTab: () => void;
+  onWakeWordTriggeredToAssistant?: (remainder?: string) => void;
   onRequestUnlockFromLockScreen: () => Promise<boolean> | boolean;
   onDismissLockScreen?: () => void;
   onSensitivityChanged?: (nextPercent: number, reason: 'false_trigger' | 'miss_boost') => void;
@@ -50,6 +51,9 @@ interface FloatingAssistantBubbleProps {
   onMicDenied?: () => void;
   triggerWakeTestSignal?: number;
   triggerWakeRemainder?: string;
+  triggerWakeSource?: 'passive_wake' | 'manual_test' | 'lock_test';
+  lockTestMode?: boolean;
+  onDismissLockTest?: () => void;
 }
 
 interface BrowserSpeechRec {
@@ -132,7 +136,6 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
   assistantEnabled,
   backgroundEnabled,
   micPaused = false,
-  pocketPaused = false,
   lockScreenEnabled,
   isScreenLocked,
   micSensitivityBoostPercent,
@@ -146,6 +149,7 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
   onDismissRainAlert,
   onCommandDetected,
   onOpenAssistantTab,
+  onWakeWordTriggeredToAssistant,
   onRequestUnlockFromLockScreen,
   onDismissLockScreen,
   onSensitivityChanged,
@@ -153,6 +157,9 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
   onMicDenied,
   triggerWakeTestSignal,
   triggerWakeRemainder,
+  triggerWakeSource = 'manual_test',
+  lockTestMode = false,
+  onDismissLockTest,
 }) => {
   const [pos, setPos] = useState<{ x: number; y: number }>(() => {
     const w = typeof window !== 'undefined' ? window.innerWidth : 390;
@@ -188,6 +195,8 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
   const cmdRestartTimerRef = useRef<number | null>(null);
   const silenceTimerRef = useRef<number | null>(null);
   const holdTimerRef = useRef<number | null>(null);
+  const greetingTimerRef = useRef<number | null>(null);
+  const greetingSeqRef = useRef(0);
 
   // Strict single-ting, 40dB ambient filter, false trigger / miss counters & 2-step media verify
   const sessionActiveRef = useRef(false);
@@ -241,6 +250,11 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     if (holdTimerRef.current) {
       window.clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
+    }
+    greetingSeqRef.current += 1;
+    if (greetingTimerRef.current) {
+      window.clearTimeout(greetingTimerRef.current);
+      greetingTimerRef.current = null;
     }
     isActivelyListeningRef.current = false;
     hasPlayedStartTingRef.current = false;
@@ -300,24 +314,30 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
 
   // Double-shake hardware backup wake
   useEffect(() => {
-    if (!assistantEnabled || !shakeAndPowerFallbackEnabled || micPaused || pocketPaused) return;
+    if (!assistantEnabled || !shakeAndPowerFallbackEnabled) return;
     return attachDoubleShakeListener(() => {
-      if (!isActivelyListeningRef.current && !micPaused && !pocketPaused) {
+      if (!isActivelyListeningRef.current) {
         startQuickListen({ wakeWordDetected: true });
       }
     });
-  }, [assistantEnabled, shakeAndPowerFallbackEnabled, isScreenLocked, micPaused, pocketPaused]);
+  }, [assistantEnabled, shakeAndPowerFallbackEnabled, isScreenLocked]);
 
-  // External "Thử OK Trợ lý" or native lock-screen "ok trợ lý" wake signal
+  // External "Thử OK Trợ lý" / "Thử màn hình khóa ngay" or native lock-screen "ok trợ lý" wake signal
   useEffect(() => {
     if (!triggerWakeTestSignal || triggerWakeTestSignal <= 0) return;
-    if (micPaused || pocketPaused) return;
     if (triggerWakeRemainder && triggerWakeRemainder.trim().length > 2) {
-      startQuickListen({ prefilled: triggerWakeRemainder.trim(), wakeWordDetected: true });
+      startQuickListen({
+        prefilled: triggerWakeRemainder.trim(),
+        wakeWordDetected: true,
+        source: triggerWakeSource,
+      });
     } else {
-      startQuickListen({ wakeWordDetected: true });
+      startQuickListen({
+        wakeWordDetected: true,
+        source: triggerWakeSource,
+      });
     }
-  }, [triggerWakeTestSignal, triggerWakeRemainder, micPaused, pocketPaused]);
+  }, [triggerWakeTestSignal, triggerWakeRemainder, triggerWakeSource]);
 
   const getSpeechRecCtor = () => createUnifiedSpeechRecCtor();
 
@@ -329,6 +349,11 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     if (cmdRestartTimerRef.current) {
       window.clearTimeout(cmdRestartTimerRef.current);
       cmdRestartTimerRef.current = null;
+    }
+    greetingSeqRef.current += 1;
+    if (greetingTimerRef.current) {
+      window.clearTimeout(greetingTimerRef.current);
+      greetingTimerRef.current = null;
     }
     isActivelyListeningRef.current = false;
     hasPlayedStartTingRef.current = false;
@@ -342,6 +367,8 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     audioTaskManager.endListening();
   };
 
+  const effectiveScreenLocked = isScreenLocked || lockTestMode;
+
   const endAssistantSession = (options?: { dismissLock?: boolean }) => {
     stopListening(false);
     sessionActiveRef.current = false;
@@ -352,7 +379,11 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     setLockPrivacyNote(null);
     setBackupHint(null);
     setSpeechUnavailable(false);
+    onDismissLockTest?.();
 
+    if (isNativeAndroid()) {
+      nativeDismissFloatingBubble();
+    }
     if (options?.dismissLock ?? isScreenLocked) {
       getBridge()?.showLockScreenOverlay?.({ visible: false }).catch(() => {});
       onDismissLockScreen?.();
@@ -362,19 +393,19 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
   // Auto-hide active session if assistant is disabled or lock screen is dismissed externally
   useEffect(() => {
     if (!assistantEnabled && sessionActiveRef.current) {
-      endAssistantSession({ dismissLock: isScreenLocked });
+      endAssistantSession({ dismissLock: effectiveScreenLocked });
     }
   }, [assistantEnabled]);
 
   useEffect(() => {
     if (prevScreenLockedRef.current && !isScreenLocked) {
-      if (sessionActiveRef.current && !quickOpen) {
+      if (sessionActiveRef.current && !quickOpen && !lockTestMode) {
         endAssistantSession({ dismissLock: false });
       }
       getBridge()?.showLockScreenOverlay?.({ visible: false }).catch(() => {});
     }
     prevScreenLockedRef.current = isScreenLocked;
-  }, [isScreenLocked, quickOpen]);
+  }, [isScreenLocked, quickOpen, lockTestMode]);
 
   const resetSilenceTimer = () => {
     if (silenceTimerRef.current) {
@@ -382,7 +413,7 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     }
     silenceTimerRef.current = window.setTimeout(() => {
       const missed = !receivedSpeechRef.current;
-      endAssistantSession({ dismissLock: isScreenLocked });
+      endAssistantSession({ dismissLock: effectiveScreenLocked });
       if (missed) {
         const nextMiss = missCountRef.current + 1;
         missCountRef.current = nextMiss;
@@ -399,11 +430,11 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
 
   const routeCommandWithLockPrivacy = async (cmd: string) => {
     if (isEndConversationCommand(cmd)) {
-      endAssistantSession({ dismissLock: isScreenLocked });
+      endAssistantSession({ dismissLock: effectiveScreenLocked });
       return;
     }
 
-    if (isScreenLocked) {
+    if (effectiveScreenLocked) {
       if (!isSensitiveBusinessQuery(cmd)) {
         const safeReply = getSafeLockScreenAnswer(cmd);
         if (safeReply) {
@@ -433,8 +464,13 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     onCommandDetected(cmd);
   };
 
-  const startQuickListen = async (opts?: { prefilled?: string; wakeWordDetected?: boolean }) => {
-    if (!assistantEnabled || micPaused || pocketPaused) return;
+  const startQuickListen = async (opts?: {
+    prefilled?: string;
+    wakeWordDetected?: boolean;
+    skipGreeting?: boolean;
+    source?: 'passive_wake' | 'manual_test' | 'lock_test' | 'bubble_tap';
+  }) => {
+    if (!assistantEnabled) return;
     if (!isForegroundRef.current || document.hidden) return;
     if (isActivelyListeningRef.current) return;
     // Bubble & overlay MUST only activate on an explicit wake trigger ("ok trợ lý") or within an already active session
@@ -442,34 +478,41 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
       return;
     }
 
+    // When unlocked on Tab Web or any non-Assistant tab, passive "ok trợ lý" returns to Tab Trợ lý AI
+    if (
+      opts?.wakeWordDetected &&
+      opts?.source === 'passive_wake' &&
+      !effectiveScreenLocked &&
+      activeTab !== 'assistant' &&
+      onWakeWordTriggeredToAssistant
+    ) {
+      endAssistantSession({ dismissLock: false });
+      onWakeWordTriggeredToAssistant(opts.prefilled);
+      return;
+    }
+
     sessionActiveRef.current = true;
     setSessionActive(true);
-    if (!(isScreenLocked && lockScreenEnabled)) {
-      setQuickOpen(true);
-    } else {
-      getBridge()?.showLockScreenOverlay?.({ visible: true }).catch(() => {});
-    }
+    setQuickOpen(true);
     setSpeechUnavailable(false);
     setLockPrivacyNote(null);
 
     if (opts?.prefilled && isEndConversationCommand(opts.prefilled)) {
-      endAssistantSession({ dismissLock: isScreenLocked });
+      endAssistantSession({ dismissLock: effectiveScreenLocked });
       return;
     }
 
-    // ONLY play 1 ting + 1 vibration when starting listen while app is in foreground & AudioTaskManager allows
-    const canPlayStartTing = isForegroundRef.current && !document.hidden;
-    if (
-      !hasPlayedStartTingRef.current &&
-      canPlayStartTing &&
-      audioTaskManager.canPlayListeningTing('bubble_mic')
-    ) {
-      hasPlayedStartTingRef.current = true;
-      navigator.vibrate?.(30);
-      playTingSound(tingSoundEnabled, assistantVolume, 'bắt đầu nghe');
-    }
-
     if (opts?.prefilled && opts.prefilled.trim().length > 2) {
+      const canPlayStartTing = isForegroundRef.current && !document.hidden;
+      if (
+        !hasPlayedStartTingRef.current &&
+        canPlayStartTing &&
+        audioTaskManager.canPlayListeningTing('bubble_mic')
+      ) {
+        hasPlayedStartTingRef.current = true;
+        navigator.vibrate?.(30);
+        playTingSound(tingSoundEnabled, assistantVolume, 'bắt đầu nghe');
+      }
       const cmd = opts.prefilled.trim();
       setTranscript(cmd);
       window.setTimeout(() => {
@@ -493,122 +536,185 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
       // Ignore
     }
 
-    if (!isNativeAndroid()) {
-      await requestAecMicrophone();
-    }
-    if (!isForegroundRef.current || document.hidden) return;
-    audioTaskManager.beginListening(true);
+    const openMicAndRecognize = async () => {
+      if (!sessionActiveRef.current || !isForegroundRef.current || document.hidden) return;
 
-    isActivelyListeningRef.current = true;
-    receivedSpeechRef.current = false;
-    setListening(true);
-    setTranscript(isScreenLocked ? 'Nghe đây anh Lương' : 'Đang lắng nghe lệnh tiếng Việt...');
-    resetSilenceTimer();
-
-    const launchQuickRecognizer = () => {
-      if (!isActivelyListeningRef.current || !isForegroundRef.current || document.hidden) {
-        return;
+      const canPlayStartTing = isForegroundRef.current && !document.hidden;
+      if (
+        !hasPlayedStartTingRef.current &&
+        canPlayStartTing &&
+        audioTaskManager.canPlayListeningTing('bubble_mic')
+      ) {
+        hasPlayedStartTingRef.current = true;
+        navigator.vibrate?.(30);
+        playTingSound(tingSoundEnabled, assistantVolume, 'bắt đầu nghe');
       }
-      try {
-        const rec = new SpeechRec();
-        rec.lang = 'vi-VN';
-        rec.continuous = false;
-        rec.interimResults = true;
-        cmdRecRef.current = rec;
 
-        let finalCaptured = '';
-        rec.onresult = (event) => {
-          const selfState = getGlobalSelfAudioState();
-          let interim = '';
-          let validSpeech = false;
+      if (!isNativeAndroid()) {
+        await requestAecMicrophone();
+      }
+      if (!sessionActiveRef.current || !isForegroundRef.current || document.hidden) return;
+      audioTaskManager.beginListening(true);
 
-          for (let i = event.resultIndex; i < event.results.length; i++) {
-            const piece = event.results[i][0]?.transcript || '';
+      isActivelyListeningRef.current = true;
+      receivedSpeechRef.current = false;
+      setListening(true);
+      setTranscript(effectiveScreenLocked ? 'Nghe đây anh Lương' : 'Đang lắng nghe lệnh tiếng Việt...');
+      resetSilenceTimer();
 
-            if (
-              antiSelfAudioEnabled &&
-              (selfState.isMusicPlaying || selfState.isSpeakingOutput) &&
-              isSelfAudio(piece, { title: selfState.songTitle, artist: selfState.songArtist })
-            ) {
-              continue;
+      const launchQuickRecognizer = () => {
+        if (!isActivelyListeningRef.current || !isForegroundRef.current || document.hidden) {
+          return;
+        }
+        try {
+          const rec = new SpeechRec();
+          rec.lang = 'vi-VN';
+          rec.continuous = false;
+          rec.interimResults = true;
+          cmdRecRef.current = rec;
+
+          let finalCaptured = '';
+          rec.onresult = (event) => {
+            const selfState = getGlobalSelfAudioState();
+            let interim = '';
+            let validSpeech = false;
+
+            for (let i = event.resultIndex; i < event.results.length; i++) {
+              const piece = event.results[i][0]?.transcript || '';
+
+              if (
+                antiSelfAudioEnabled &&
+                (selfState.isMusicPlaying || selfState.isSpeakingOutput) &&
+                isSelfAudio(piece, { title: selfState.songTitle, artist: selfState.songArtist })
+              ) {
+                continue;
+              }
+
+              validSpeech = true;
+              if (event.results[i].isFinal) {
+                finalCaptured += ` ${piece}`;
+              } else {
+                interim += piece;
+              }
             }
 
-            validSpeech = true;
-            if (event.results[i].isFinal) {
-              finalCaptured += ` ${piece}`;
-            } else {
-              interim += piece;
+            if (validSpeech) {
+              receivedSpeechRef.current = true;
+              missCountRef.current = 0;
+              setBackupHint(null);
+              resetSilenceTimer();
             }
-          }
 
-          if (validSpeech) {
-            receivedSpeechRef.current = true;
-            missCountRef.current = 0;
-            setBackupHint(null);
-            resetSilenceTimer();
-          }
+            const live = (finalCaptured || interim).trim();
+            if (live && !effectiveScreenLocked) {
+              setTranscript(live);
+            }
 
-          const live = (finalCaptured || interim).trim();
-          if (live && !isScreenLocked) {
-            setTranscript(live);
-          }
+            if (finalCaptured.trim()) {
+              const rawFinal = finalCaptured.trim();
+              const cmd = extractAfterWakeWord(rawFinal) || rawFinal;
+              if (isEndConversationCommand(rawFinal) || isEndConversationCommand(cmd)) {
+                endAssistantSession({ dismissLock: effectiveScreenLocked });
+                return;
+              }
+              stopListening();
+              routeCommandWithLockPrivacy(cmd);
+            }
+          };
 
-          if (finalCaptured.trim()) {
-            const rawFinal = finalCaptured.trim();
-            const cmd = extractAfterWakeWord(rawFinal) || rawFinal;
-            if (isEndConversationCommand(rawFinal) || isEndConversationCommand(cmd)) {
-              endAssistantSession({ dismissLock: isScreenLocked });
+          rec.onerror = (ev?: { error?: string; message?: string }) => {
+            stopListening(true);
+            if (ev?.error === 'unavailable') {
+              setSpeechUnavailable(true);
+              setTranscript(ev.message || 'Thiết bị chưa bật dịch vụ nhận diện giọng nói Google.');
+              resetSilenceTimer();
               return;
             }
-            stopListening();
-            routeCommandWithLockPrivacy(cmd);
-          }
-        };
+            if (ev?.error !== 'no-speech' && ev?.error !== 'aborted') {
+              setSpeechUnavailable(true);
+            }
+            resetSilenceTimer();
+            if (ev?.error === 'not-allowed' || ev?.error === 'service-not-allowed') {
+              onMicDenied?.();
+            }
+          };
 
-        rec.onerror = (ev?: { error?: string; message?: string }) => {
+          rec.onend = () => {
+            if (isNativeAndroid()) {
+              stopListening(true);
+              resetSilenceTimer();
+              return;
+            }
+            if (isActivelyListeningRef.current && isForegroundRef.current && !document.hidden) {
+              cmdRestartTimerRef.current = window.setTimeout(() => {
+                if (isActivelyListeningRef.current && isForegroundRef.current && !document.hidden) {
+                  launchQuickRecognizer();
+                }
+              }, 500);
+            } else {
+              isActivelyListeningRef.current = false;
+              setListening(false);
+            }
+          };
+
+          rec.start();
+        } catch {
           stopListening(true);
-          if (ev?.error === 'unavailable') {
-            setSpeechUnavailable(true);
-            setTranscript(ev.message || 'Thiết bị chưa bật dịch vụ nhận diện giọng nói Google.');
-            resetSilenceTimer();
-            return;
-          }
-          if (ev?.error !== 'no-speech' && ev?.error !== 'aborted') {
-            setSpeechUnavailable(true);
-          }
+          setSpeechUnavailable(true);
           resetSilenceTimer();
-          if (ev?.error === 'not-allowed' || ev?.error === 'service-not-allowed') {
-            onMicDenied?.();
-          }
-        };
+        }
+      };
 
-        rec.onend = () => {
-          if (isNativeAndroid()) {
-            stopListening(true);
-            resetSilenceTimer();
-            return;
-          }
-          if (isActivelyListeningRef.current && isForegroundRef.current && !document.hidden) {
-            cmdRestartTimerRef.current = window.setTimeout(() => {
-              if (isActivelyListeningRef.current && isForegroundRef.current && !document.hidden) {
-                launchQuickRecognizer();
-              }
-            }, 500);
-          } else {
-            isActivelyListeningRef.current = false;
-            setListening(false);
-          }
-        };
-
-        rec.start();
-      } catch {
-        stopListening(true);
-        setSpeechUnavailable(true);
-        resetSilenceTimer();
-      }
+      launchQuickRecognizer();
     };
 
-    launchQuickRecognizer();
+    if (opts?.wakeWordDetected && !opts?.skipGreeting) {
+      const seq = ++greetingSeqRef.current;
+      if (greetingTimerRef.current) {
+        window.clearTimeout(greetingTimerRef.current);
+        greetingTimerRef.current = null;
+      }
+      const greetingText = 'Có tôi đây, bạn cần tôi giúp gì?';
+      setTranscript(greetingText);
+
+      let settled = false;
+      let safetyTimer: number | null = null;
+      const finishGreeting = () => {
+        if (settled || greetingSeqRef.current !== seq) return;
+        settled = true;
+        if (safetyTimer !== null) {
+          window.clearTimeout(safetyTimer);
+          safetyTimer = null;
+        }
+        if (greetingTimerRef.current) {
+          window.clearTimeout(greetingTimerRef.current);
+        }
+        greetingTimerRef.current = window.setTimeout(() => {
+          greetingTimerRef.current = null;
+          if (
+            greetingSeqRef.current !== seq ||
+            !sessionActiveRef.current ||
+            !isForegroundRef.current ||
+            document.hidden
+          ) {
+            return;
+          }
+          void openMicAndRecognize();
+        }, 250);
+      };
+
+      safetyTimer = window.setTimeout(finishGreeting, 4500);
+      speakVietnamese(greetingText, {
+        volume: assistantVolume,
+        enabled: true,
+        interrupt: true,
+        channel: 'assistant',
+        onEnd: finishGreeting,
+      });
+      return;
+    }
+
+    await openMicAndRecognize();
   };
 
   // Global foreground Wake Word listener ("ok trợ lý") ONLY on Web browsers (Native Android uses AiForegroundService)
@@ -616,7 +722,6 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     const shouldListenGlobally =
       !isNativeAndroid() &&
       !micPaused &&
-      !pocketPaused &&
       appReady &&
       microphoneGranted &&
       appIsForeground &&
@@ -729,7 +834,7 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
                   } catch {
                     // Ignore
                   }
-                  startQuickListen({ prefilled: candidate, wakeWordDetected: true });
+                  startQuickListen({ prefilled: candidate, wakeWordDetected: true, source: 'passive_wake' });
                   break;
                 }
                 continue;
@@ -776,13 +881,13 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
             }
             const remainder = extractAfterWakeWord(phrase);
             if (remainder && isEndConversationCommand(remainder)) {
-              endAssistantSession({ dismissLock: isScreenLocked });
+              endAssistantSession({ dismissLock: effectiveScreenLocked });
               break;
             }
             if (remainder.length > 3 && event.results[i].isFinal) {
-              startQuickListen({ prefilled: remainder, wakeWordDetected: true });
+              startQuickListen({ prefilled: remainder, wakeWordDetected: true, source: 'passive_wake' });
             } else {
-              startQuickListen({ wakeWordDetected: true });
+              startQuickListen({ wakeWordDetected: true, source: 'passive_wake' });
             }
             break;
           }
@@ -844,7 +949,6 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     assistantEnabled,
     backgroundEnabled,
     micPaused,
-    pocketPaused,
     lockScreenEnabled,
     isScreenLocked,
     micSensitivityBoostPercent,
@@ -911,232 +1015,199 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
     dragRef.current.active = false;
     setDragging(false);
     if (!wasMoved) {
-      startQuickListen({ wakeWordDetected: true });
+      if (listening) {
+        stopListening(true);
+        resetSilenceTimer();
+      } else {
+        startQuickListen({ wakeWordDetected: true, skipGreeting: true, source: 'bubble_tap' });
+      }
     }
   };
 
-  // Rule 1 & 2: Bubble is COMPLETELY HIDDEN in IDLE; visible ONLY during an active "ok trợ lý" session
-  const showBubble = assistantEnabled && sessionActive && !isScreenLocked;
+  // Single unified 3D Liquid Glass Floating Bubble (never fullscreen dark overlay)
+  const showBubble = assistantEnabled && sessionActive;
+  const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 390;
+  const placePillOnLeft = pos.x > viewportWidth * 0.45;
+  const pillCaption =
+    lockPrivacyNote ||
+    backupHint ||
+    transcript ||
+    (effectiveScreenLocked
+      ? 'Nghe đây anh Lương'
+      : listening
+        ? 'Đang nghe lệnh...'
+        : 'Chạm bong bóng để nói lệnh');
 
   return (
     <>
-      {/* Lock-Screen Privacy Bubble Mode: hidden in IDLE, shown ONLY when sessionActive is true */}
-      {isScreenLocked && lockScreenEnabled && sessionActive && (
-        <div className="fixed inset-0 z-[70] bg-slate-950/90 backdrop-blur-2xl flex flex-col items-center justify-between px-6 pb-6 pt-safe-screen text-white">
-          <div className="w-full max-w-md flex items-center justify-between text-xs font-bold opacity-85 pt-2">
-            <span>🔒 Màn hình khóa · Bảo mật đơn hàng &amp; tiền</span>
-            {!isNativeAndroid() && (
-              <span>
-                {new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}
-              </span>
-            )}
-          </div>
-
-          <div className="w-full max-w-sm app-card p-6 text-center space-y-5 bg-white/15 border border-white/40 text-white shadow-2xl">
-            <div className="relative mx-auto w-28 h-28 flex items-center justify-center">
-              {listening && (
-                <>
-                  <span className="absolute -inset-3 rounded-full border-2 border-cyan-300/60 animate-ping pointer-events-none" />
-                  <span className="absolute -inset-1 rounded-full border-2 border-purple-400/70 animate-pulse pointer-events-none" />
-                </>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  if (listening) {
-                    stopListening(true);
-                    resetSilenceTimer();
-                  } else {
-                    startQuickListen({ wakeWordDetected: true });
-                  }
-                }}
-                className="relative z-10 w-24 h-24 rounded-full bubble-3d-purple text-white flex flex-col items-center justify-center shadow-2xl cursor-pointer"
-              >
-                <Icon3D name="mic" size={36} />
-              </button>
-            </div>
-
-            <div className="space-y-1.5">
-              <p className="text-xl font-extrabold tracking-tight">Nghe đây anh Lương</p>
-              {lockPrivacyNote && (
-                <p className="text-xs font-bold text-amber-200 leading-relaxed">{lockPrivacyNote}</p>
-              )}
-              {backupHint && (
-                <p className="text-xs font-bold text-cyan-200 leading-relaxed">{backupHint}</p>
-              )}
-            </div>
-
-            <div className="flex items-center justify-center gap-3">
-              <button
-                type="button"
-                onClick={() => startQuickListen({ wakeWordDetected: true })}
-                className="btn-glass-3d min-h-[44px] flex-1 px-4 text-sm font-extrabold cursor-pointer"
-              >
-                Nói
-              </button>
-              <button
-                type="button"
-                onClick={() => endAssistantSession({ dismissLock: true })}
-                className="btn-glass-secondary min-h-[44px] flex-1 px-4 text-sm font-extrabold text-white border-white/50 cursor-pointer"
-              >
-                Hủy
-              </button>
-            </div>
-
-            {shakeAndPowerFallbackEnabled && (
-              <p className="text-[11px] text-white/75 font-semibold">
-                Gọi &ldquo;OK Trợ lý&rdquo;, lắc máy 2 lần hoặc giữ nút nguồn 2 giây để mở trợ lý.
-              </p>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={async () => {
-              stopListening(true);
-              const unlocked = await onRequestUnlockFromLockScreen();
-              if (unlocked) {
-                endAssistantSession({ dismissLock: true });
-              } else {
-                resetSilenceTimer();
-              }
-            }}
-            className="btn-glass-secondary min-h-[44px] px-5 text-xs font-extrabold text-white border-white/50 cursor-pointer"
-          >
-            Mở khóa vân tay / mật khẩu để xem đơn hàng
-          </button>
-        </div>
-      )}
-
-      {/* Rain alerts are rendered by DynamicWeatherIsland at top-center */}
-
-      {/* Draggable 3D Liquid Glass Floating Bubble */}
       {showBubble && (
-        <button
-          type="button"
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={() => {
-            if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
-            setHoldProgress(false);
-            dragRef.current.active = false;
-            setDragging(false);
-          }}
+        <div
           style={{
             left: `${pos.x}px`,
             top: `${pos.y}px`,
-            touchAction: 'none',
           }}
-          title='Kéo thả tự do • Chạm, giữ 2s, lắc 2 cái hoặc nói "OK Trợ lý"'
-          className={`fixed z-40 w-16 h-16 rounded-full bubble-3d-purple text-white flex flex-col items-center justify-center select-none ${
-            dragging ? 'scale-110 cursor-grabbing shadow-2xl' : 'hover:scale-105 cursor-grab'
-          } ${backgroundEnabled ? 'ring-2 ring-cyan-200/90' : ''} ${
-            holdProgress ? 'ring-4 ring-amber-300 scale-110' : ''
-          }`}
+          className="fixed z-[75] flex items-center select-none pointer-events-none"
         >
-          {backgroundEnabled && (
-            <span className="absolute -inset-1.5 rounded-full border border-cyan-300/60 animate-ping pointer-events-none" />
-          )}
-
-          <div className="flex items-end justify-center gap-[3px] h-5">
-            <span className={`w-1 rounded-full bg-white/95 ${backgroundEnabled || listening ? 'h-3.5 animate-pulse' : 'h-2'}`} />
-            <span className={`w-1 rounded-full bg-cyan-200 ${backgroundEnabled || listening ? 'h-5 animate-bounce' : 'h-3.5'}`} />
-            <span className={`w-1 rounded-full bg-pink-200 ${backgroundEnabled || listening ? 'h-4 animate-pulse' : 'h-2.5'}`} />
-            <span className={`w-1 rounded-full bg-white/95 ${backgroundEnabled || listening ? 'h-2.5 animate-bounce' : 'h-1.5'}`} />
-          </div>
-          <span className="text-[9px] font-extrabold tracking-tight mt-0.5 leading-none">
-            {backgroundEnabled ? 'OK AI' : 'Trợ lý'}
-          </span>
-        </button>
-      )}
-
-      {/* Quick Liquid Glass Voice Command Overlay */}
-      {quickOpen && sessionActive && !isScreenLocked && (
-        <div className="fixed inset-0 z-50 bg-slate-950/45 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="w-full max-w-md app-card p-5 space-y-4 text-center relative overflow-hidden">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-extrabold px-2.5 py-1 rounded-xl bg-violet-500/20 border border-white/60">
-                {backgroundEnabled ? 'Chế độ OK Trợ lý nền đang bật' : 'Nghe lệnh nhanh'}
+          {/* Floating Liquid Glass Orb + Close badge */}
+          <div className="relative w-16 h-16 shrink-0 pointer-events-auto">
+            {(backgroundEnabled || listening) && (
+              <span
+                className={`absolute -inset-1.5 rounded-full border pointer-events-none ${
+                  listening
+                    ? 'border-cyan-300/80 animate-ping'
+                    : 'border-violet-300/55 animate-pulse'
+                }`}
+              />
+            )}
+            <button
+              type="button"
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={() => {
+                if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
+                setHoldProgress(false);
+                dragRef.current.active = false;
+                setDragging(false);
+              }}
+              style={{ touchAction: 'none' }}
+              title='Kéo thả tự do • Chạm để nghe/dừng • Bấm × để đóng'
+              className={`w-16 h-16 rounded-full bubble-3d-purple text-white flex flex-col items-center justify-center shadow-2xl ${
+                dragging ? 'scale-110 cursor-grabbing' : 'hover:scale-105 cursor-grab'
+              } ${listening ? 'ring-2 ring-cyan-200/95' : ''} ${
+                holdProgress ? 'ring-4 ring-amber-300 scale-110' : ''
+              }`}
+            >
+              <div className="flex items-end justify-center gap-[3px] h-5">
+                <span
+                  className={`w-1 rounded-full bg-white/95 ${
+                    listening || backgroundEnabled ? 'h-3.5 animate-pulse' : 'h-2'
+                  }`}
+                />
+                <span
+                  className={`w-1 rounded-full bg-cyan-200 ${
+                    listening || backgroundEnabled ? 'h-5 animate-bounce' : 'h-3.5'
+                  }`}
+                />
+                <span
+                  className={`w-1 rounded-full bg-pink-200 ${
+                    listening || backgroundEnabled ? 'h-4 animate-pulse' : 'h-2.5'
+                  }`}
+                />
+                <span
+                  className={`w-1 rounded-full bg-white/95 ${
+                    listening || backgroundEnabled ? 'h-2.5 animate-bounce' : 'h-1.5'
+                  }`}
+                />
+              </div>
+              <span className="text-[9px] font-extrabold tracking-tight mt-0.5 leading-none">
+                {listening ? 'Đang nghe' : effectiveScreenLocked ? 'Khóa' : 'OK AI'}
               </span>
-              <div className="flex items-center gap-1.5">
+            </button>
+
+            <button
+              type="button"
+              aria-label="Đóng bong bóng trợ lý"
+              onClick={(e) => {
+                e.stopPropagation();
+                endAssistantSession({ dismissLock: effectiveScreenLocked });
+              }}
+              className="absolute -top-1.5 -right-1.5 w-6 h-6 rounded-full bg-slate-900/90 border border-white/80 text-white text-xs font-extrabold flex items-center justify-center shadow-lg cursor-pointer hover:bg-rose-600 transition-colors"
+            >
+              ×
+            </button>
+          </div>
+
+          {/* Attached Compact Floating Glass Caption Pill (never blocks screen) */}
+          <div
+            style={{
+              position: 'absolute',
+              top: '50%',
+              transform: 'translateY(-50%)',
+              ...(placePillOnLeft ? { right: '72px' } : { left: '72px' }),
+            }}
+            className={`pointer-events-auto w-max max-w-[230px] sm:max-w-[260px] rounded-2xl px-3 py-2 bg-slate-900/90 backdrop-blur-xl text-white shadow-2xl border space-y-1.5 ${
+              lockPrivacyNote
+                ? 'border-amber-300/75'
+                : listening
+                  ? 'border-cyan-300/75'
+                  : 'border-violet-300/70'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 text-[10px] font-extrabold text-cyan-200">
+              <span className="truncate">
+                {effectiveScreenLocked
+                  ? '🔒 Riêng tư · Ẩn đơn & tiền'
+                  : listening
+                    ? '🎙️ Đang nghe lệnh'
+                    : '✨ Trợ lý Vĩ Lương'}
+              </span>
+              {!effectiveScreenLocked && (
                 <button
                   type="button"
                   onClick={() => {
-                    endAssistantSession();
+                    endAssistantSession({ dismissLock: false });
                     onOpenAssistantTab();
                   }}
-                  className="btn-glass-secondary px-2.5 py-1 text-[11px] font-bold cursor-pointer"
+                  className="text-[10px] font-bold text-white/80 hover:text-white underline shrink-0 cursor-pointer"
                 >
-                  Mở tab Trợ lý
+                  Mở tab
+                </button>
+              )}
+            </div>
+
+            <p className="text-xs font-bold leading-snug text-white break-words">
+              {pillCaption}
+            </p>
+
+            {effectiveScreenLocked && (
+              <div className="flex items-center gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (listening) {
+                      stopListening(true);
+                      resetSilenceTimer();
+                    } else {
+                      startQuickListen({ wakeWordDetected: true, skipGreeting: true, source: 'bubble_tap' });
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-xl bg-violet-500/80 hover:bg-violet-500 text-[11px] font-extrabold text-white cursor-pointer"
+                >
+                  {listening ? 'Dừng' : 'Nói'}
                 </button>
                 <button
                   type="button"
-                  onClick={() => endAssistantSession()}
-                  className="btn-glass-secondary px-2.5 py-1 text-[11px] font-bold cursor-pointer"
-                >
-                  Đóng
-                </button>
-              </div>
-            </div>
-
-            <div className="relative flex items-center justify-center py-6">
-              {listening && (
-                <>
-                  <span className="absolute w-36 h-36 rounded-full border-2 border-cyan-300/45 animate-ping pointer-events-none" />
-                  <span className="absolute w-28 h-28 rounded-full border-2 border-purple-400/55 animate-pulse pointer-events-none" />
-                </>
-              )}
-              <span className="absolute -top-0.5 left-1/4 text-base animate-bounce pointer-events-none">🎵</span>
-              <span className="absolute bottom-1 right-1/4 text-sm animate-pulse pointer-events-none">✨</span>
-
-              <button
-                type="button"
-                onClick={() => {
-                  if (listening) {
+                  onClick={async () => {
                     stopListening(true);
-                    resetSilenceTimer();
-                  } else {
-                    startQuickListen({ wakeWordDetected: true });
-                  }
-                }}
-                className={`relative z-10 w-24 h-24 rounded-full bubble-3d-purple text-white flex flex-col items-center justify-center shadow-2xl cursor-pointer transition-transform ${
-                  listening ? 'scale-105 ring-4 ring-white/80' : ''
-                }`}
-              >
-                <Icon3D name="mic" size={36} />
-                <span className="text-[10px] font-extrabold mt-0.5">
-                  {listening ? 'Dừng nghe' : 'Chạm nói'}
-                </span>
-              </button>
-            </div>
-
-            <div className="app-card-muted p-3 min-h-[54px] flex items-center justify-center">
-              <p className="text-xs font-bold leading-relaxed">
-                {transcript || 'Hãy nói: "Mở bài Anh Nhớ Em", "Tối nay có mưa không", "Tìm mua giày"...'}
-              </p>
-            </div>
-
-            {backupHint && (
-              <div className="p-2.5 rounded-2xl bg-violet-500/20 border border-violet-300/70 text-xs font-extrabold">
-                {backupHint}
+                    const unlocked = await onRequestUnlockFromLockScreen();
+                    if (unlocked) {
+                      endAssistantSession({ dismissLock: true });
+                    } else {
+                      resetSilenceTimer();
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-xl bg-white/15 hover:bg-white/25 border border-white/30 text-[11px] font-bold text-white cursor-pointer"
+                >
+                  Mở khóa
+                </button>
               </div>
             )}
 
-            {(speechUnavailable || !listening) && (
+            {!effectiveScreenLocked && (speechUnavailable || !listening) && (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
                   if (!manualText.trim()) return;
                   const cmd = manualText.trim();
                   if (isEndConversationCommand(cmd)) {
-                    endAssistantSession();
+                    endAssistantSession({ dismissLock: false });
                     return;
                   }
-                  endAssistantSession();
+                  endAssistantSession({ dismissLock: false });
                   onCommandDetected(cmd);
                 }}
-                className="flex items-center gap-2"
+                className="flex items-center gap-1.5 pt-0.5"
               >
                 <input
                   type="text"
@@ -1145,41 +1216,17 @@ export const FloatingAssistantBubble: React.FC<FloatingAssistantBubbleProps> = (
                     setManualText(e.target.value);
                     resetSilenceTimer();
                   }}
-                  placeholder="Hoặc gõ lệnh nhanh tại đây..."
-                  className="flex-1 min-h-[42px] px-3 text-xs app-input"
+                  placeholder="Gõ lệnh nhanh..."
+                  className="min-w-0 flex-1 px-2.5 py-1 rounded-xl bg-white/15 border border-white/25 text-[11px] text-white placeholder:text-white/60 outline-none focus:border-cyan-300"
                 />
-                <button type="submit" className="btn-glass-3d min-h-[42px] px-3.5 text-xs font-bold cursor-pointer">
-                  Chạy
+                <button
+                  type="submit"
+                  className="px-2.5 py-1 rounded-xl bg-violet-500 hover:bg-violet-400 text-[11px] font-extrabold text-white shrink-0 cursor-pointer"
+                >
+                  Gửi
                 </button>
               </form>
             )}
-
-            {!isNativeAndroid() && (
-              <div className="text-[11px] app-text-muted text-left bg-white/30 dark:bg-white/5 rounded-2xl p-2.5 border border-white/50">
-                <strong>Lọc ồn 40dB &amp; Màn hình khóa:</strong> Chỉ nghe đúng &ldquo;OK Trợ lý&rdquo;, tự kiểm tra 2 bước khi đang có nhạc/TV và bảo mật ẩn đơn hàng trên màn hình khóa.
-              </div>
-            )}
-
-            <div className="flex items-center justify-between pt-1">
-              <span className="text-[11px] font-bold app-text-muted">
-                Micro:{' '}
-                {micPaused
-                  ? 'Đang tạm dừng'
-                  : backgroundEnabled
-                    ? 'Đang chờ OK Trợ lý'
-                    : 'Đang tắt'}
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  endAssistantSession({ dismissLock: false });
-                  onOpenAssistantTab();
-                }}
-                className="btn-glass-secondary px-3 py-1.5 rounded-xl text-[11px] font-extrabold cursor-pointer"
-              >
-                Điều khiển Micro ở Tab Trợ lý →
-              </button>
-            </div>
           </div>
         </div>
       )}

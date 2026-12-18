@@ -1,9 +1,12 @@
-import React, { useEffect, useState } from 'react';
-import { Order, SavedWifiPrinter } from '../types/app';
+import React, { useEffect, useRef, useState } from 'react';
+import mammoth from 'mammoth';
+import * as XLSX from 'xlsx';
+import { Order } from '../types/app';
 import {
   buildOrderLinesForEscPos,
   checkBluetoothAvailability,
   clearSavedBluetoothPrinter,
+  clearSavedWifiPrinter,
   connectToBluetoothPrinter,
   DEFAULT_PRINT_FIELDS,
   getSavedBluetoothPrinter,
@@ -13,11 +16,13 @@ import {
   isWebBluetoothSupported,
   openSystemBluetoothSettings,
   printOrderViaBluetooth,
+  printOrderViaWifi,
   PrintFieldsSelection,
   PrintOptionsConfig,
   PrintPaperSize,
   requestEnableSystemBluetooth,
   SavedBluetoothPrinter,
+  SavedWifiPrinter,
   saveInvoiceTemplateId,
   savePrintFields,
   saveWifiPrinter,
@@ -30,9 +35,7 @@ import { audioTaskManager } from '../services/audioTaskManager';
 import {
   createUnifiedSpeechRecCtor,
   isNativeAndroid,
-  nativePrintOverWifi,
-  nativeScanWifiPrinters,
-  nativeTestWifiPrinter,
+  nativePrintDocumentWithAndroid,
 } from '../utils/capacitorBridge';
 
 interface BluetoothPrintModalProps {
@@ -40,17 +43,26 @@ interface BluetoothPrintModalProps {
   order: Order;
   ownerName: string;
   printOptions: PrintOptionsConfig;
-  defaultWifiPrinter?: SavedWifiPrinter | null;
   speakPrompts?: boolean;
   onChangePrintOptions: (next: PrintOptionsConfig) => void;
   onSavePdf: () => void;
   onSaveJpg: () => void;
-  onOpenFilePrint?: () => void;
   onClose: () => void;
   onSpeakAction: (text: string) => void;
 }
 
 type PrintStep = 1 | 2 | 3;
+type PrintConnectionMode = 'bluetooth' | 'wifi' | 'file';
+
+interface PickedLocalPrintDoc {
+  name: string;
+  mimeType: string;
+  kind: 'image' | 'pdf' | 'docx' | 'xlsx' | 'text' | 'binary';
+  dataUrl?: string;
+  base64?: string;
+  textContent?: string;
+  tableRows?: string[][];
+}
 
 const PAPER_CHOICES: Array<{
   id: PrintPaperSize;
@@ -101,37 +113,33 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
   order,
   ownerName,
   printOptions,
-  defaultWifiPrinter,
   speakPrompts = true,
   onChangePrintOptions,
   onSavePdf,
   onSaveJpg,
-  onOpenFilePrint,
   onClose,
   onSpeakAction,
 }) => {
-  const [transportTab, setTransportTab] = useState<'bluetooth' | 'wifi'>('bluetooth');
+  const [printMode, setPrintMode] = useState<PrintConnectionMode>('bluetooth');
   const [step, setStep] = useState<PrintStep>(1);
   const [btEnabled, setBtEnabled] = useState(false);
   const [btSupported, setBtSupported] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [devices, setDevices] = useState<SavedBluetoothPrinter[]>([]);
   const [connectedPrinter, setConnectedPrinter] = useState<SavedBluetoothPrinter | null>(null);
+  const [wifiHost, setWifiHost] = useState<string>(() => getSavedWifiPrinter()?.host || '192.168.1.200');
+  const [wifiPort, setWifiPort] = useState<string>(() => String(getSavedWifiPrinter()?.port || 9100));
+  const [wifiName, setWifiName] = useState<string>(() => getSavedWifiPrinter()?.name || 'Máy in Wi-Fi / LAN');
+  const [savedWifi, setSavedWifi] = useState<SavedWifiPrinter | null>(() => getSavedWifiPrinter());
+  const [pickedDoc, setPickedDoc] = useState<PickedLocalPrintDoc | null>(null);
+  const [docLoading, setDocLoading] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [printing, setPrinting] = useState(false);
   const [listeningBtAnswer, setListeningBtAnswer] = useState(false);
-  const [templateCatFilter, setTemplateCatFilter] = useState<string>('all');
-
-  // Wi-Fi / LAN ESC/POS RAW TCP (Port 9100) state
-  const [wifiIp, setWifiIp] = useState(() => defaultWifiPrinter?.ip || getSavedWifiPrinter()?.ip || '');
-  const [wifiPort, setWifiPort] = useState(() => defaultWifiPrinter?.port || getSavedWifiPrinter()?.port || 9100);
-  const [wifiName, setWifiName] = useState(() => defaultWifiPrinter?.name || getSavedWifiPrinter()?.name || 'Máy in Wi-Fi / LAN');
-  const [wifiScanning, setWifiScanning] = useState(false);
-  const [wifiDevices, setWifiDevices] = useState<Array<{ name: string; ip: string; port: number }>>([]);
-  const [wifiTesting, setWifiTesting] = useState(false);
 
   const btRecRef = React.useRef<{ stop: () => void } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!isOpen) {
@@ -170,8 +178,9 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
             ? 'Ứng dụng cần quyền Thiết bị ở gần (Bluetooth) để kiểm tra và bật Bluetooth.'
             : 'Bluetooth đang tắt.'
         );
-        if (speakPrompts !== false && transportTab === 'bluetooth') {
+        if (speakPrompts !== false) {
           onSpeakAction('Anh chưa bật Bluetooth. Anh có muốn bật Bluetooth không?');
+          // Wait briefly for the prompt to finish before opening single-shot Vietnamese voice confirmation
           autoListenTimer = window.setTimeout(() => {
             handleListenBtYesNo();
           }, 2600);
@@ -186,91 +195,6 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
   }, [isOpen]);
 
   if (!isOpen) return null;
-
-  const handleScanWifi = async () => {
-    setWifiScanning(true);
-    setErrorMsg('');
-    setStatusMsg('Đang quét máy in Wi-Fi / LAN trên mạng nội bộ...');
-    const res = await nativeScanWifiPrinters();
-    setWifiScanning(false);
-    if (res.printers && res.printers.length > 0) {
-      setWifiDevices(res.printers);
-      const first = res.printers[0];
-      setWifiIp(first.ip);
-      setWifiPort(first.port || 9100);
-      setWifiName(first.name);
-      setStatusMsg(`Tìm thấy ${res.printers.length} máy in Wi-Fi / LAN.`);
-    } else {
-      setStatusMsg('');
-      setErrorMsg(
-        res.error ||
-          'Chưa tìm thấy máy in Wi-Fi tự động. Anh có thể nhập IP máy in (VD: 192.168.1.200) và cổng 9100.'
-      );
-    }
-  };
-
-  const handleTestWifi = async () => {
-    const cleanIp = wifiIp.trim();
-    if (!cleanIp) {
-      setErrorMsg('Vui lòng nhập địa chỉ IP máy in Wi-Fi.');
-      return;
-    }
-    setWifiTesting(true);
-    setErrorMsg('');
-    setStatusMsg(`Đang kiểm tra kết nối TCP tới ${cleanIp}:${wifiPort}...`);
-    const res = await nativeTestWifiPrinter(cleanIp, wifiPort);
-    setWifiTesting(false);
-    if (res.reachable) {
-      const saved: SavedWifiPrinter = {
-        id: `wifi-${cleanIp}-${wifiPort}`,
-        name: wifiName.trim() || `Máy in ${cleanIp}`,
-        ip: cleanIp,
-        port: wifiPort || 9100,
-        lastConnectedAt: new Date().toISOString(),
-      };
-      saveWifiPrinter(saved);
-      setStatusMsg(`Kết nối thành công tới ${saved.name} (${cleanIp}:${wifiPort}) ✓`);
-    } else {
-      setStatusMsg('');
-      setErrorMsg(res.error || `Không kết nối được tới ${cleanIp}:${wifiPort}. Kiểm tra cùng mạng Wi-Fi và bật máy in.`);
-    }
-  };
-
-  const handlePrintViaWifi = async () => {
-    const cleanIp = wifiIp.trim();
-    if (!cleanIp) {
-      setErrorMsg('Vui lòng nhập IP máy in Wi-Fi hoặc chọn máy in từ danh sách quét.');
-      return;
-    }
-    setPrinting(true);
-    setErrorMsg('');
-    const lines = buildOrderLinesForEscPos(order, ownerName, printOptions);
-    const singleCopy = lines.join('\n');
-    const payload =
-      printOptions.copies === 2 ? `${singleCopy}\n--- LIEN 2 ---\n${singleCopy}` : singleCopy;
-    const res = await nativePrintOverWifi({
-      ip: cleanIp,
-      port: wifiPort || 9100,
-      text: payload,
-      copies: printOptions.copies,
-    });
-    setPrinting(false);
-    if (res.printed) {
-      const saved: SavedWifiPrinter = {
-        id: `wifi-${cleanIp}-${wifiPort}`,
-        name: wifiName.trim() || `Máy in ${cleanIp}`,
-        ip: cleanIp,
-        port: wifiPort || 9100,
-        lastConnectedAt: new Date().toISOString(),
-      };
-      saveWifiPrinter(saved);
-      setStatusMsg(`Đã gửi lệnh in qua Wi-Fi (${cleanIp}:${wifiPort}) ✓`);
-      if (speakPrompts) onSpeakAction('Đã gửi lệnh in qua Wi-Fi thành công rồi anh');
-    } else {
-      setStatusMsg('');
-      setErrorMsg(res.error || 'Chưa gửi được lệnh in qua Wi-Fi. Kiểm tra IP và cổng 9100.');
-    }
-  };
 
   const runScan = async () => {
     setScanning(true);
@@ -449,90 +373,295 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
     }
   };
 
+  const handleSaveWifi = () => {
+    const cleanHost = wifiHost.trim();
+    if (!cleanHost) {
+      setErrorMsg('Anh nhập địa chỉ IP máy in Wi-Fi (ví dụ 192.168.1.200).');
+      return;
+    }
+    const next: SavedWifiPrinter = {
+      name: wifiName.trim() || `Máy in Wi-Fi (${cleanHost})`,
+      host: cleanHost,
+      port: Math.max(1, Math.min(65535, Number(wifiPort) || 9100)),
+      connectedAt: new Date().toISOString(),
+    };
+    saveWifiPrinter(next);
+    setSavedWifi(next);
+    setErrorMsg('');
+    setStatusMsg(`Đã lưu cấu hình máy in Wi-Fi ${next.host}:${next.port} ✓`);
+  };
+
+  const handlePrintWifiNow = async () => {
+    setErrorMsg('');
+    const next: SavedWifiPrinter = {
+      name: wifiName.trim() || `Máy in Wi-Fi (${wifiHost.trim()})`,
+      host: wifiHost.trim(),
+      port: Math.max(1, Math.min(65535, Number(wifiPort) || 9100)),
+      connectedAt: new Date().toISOString(),
+    };
+    setPrinting(true);
+    const res = await printOrderViaWifi({
+      printer: next,
+      order,
+      ownerName,
+      options: printOptions,
+    });
+    setPrinting(false);
+    if (!res.ok) {
+      setErrorMsg(res.message);
+      return;
+    }
+    setSavedWifi(next);
+    setStatusMsg(`${res.message} ✓`);
+    if (speakPrompts) {
+      onSpeakAction('Đã gửi lệnh in qua Wi-Fi');
+    }
+  };
+
+  const handleSystemPrintCurrentOrder = async () => {
+    setErrorMsg('');
+    if (isNativeAndroid()) {
+      const lines = buildOrderLinesForEscPos(order, ownerName, printOptions);
+      setPrinting(true);
+      const escapedLines = lines
+        .join('\n')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      const res = await nativePrintDocumentWithAndroid({
+        title: `Phieu_${order.orderCode || 'DonHang'}`,
+        mimeType: 'text/html',
+        htmlContent: `<pre style="font-family:monospace;font-size:13px;line-height:1.45;white-space:pre-wrap;">${escapedLines}</pre>`,
+      });
+      setPrinting(false);
+      if (res?.started) {
+        setStatusMsg('Đã mở hộp thoại máy in hệ thống Android ✓');
+      } else {
+        setErrorMsg(res?.error || 'Không mở được trình in Android.');
+      }
+      return;
+    }
+    window.print();
+  };
+
+  const handlePickLocalFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    setDocLoading(true);
+    try {
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png') || file.type.startsWith('image/')) {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('Không đọc được ảnh.'));
+          reader.readAsDataURL(file);
+        });
+        const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
+        setPickedDoc({
+          name: file.name,
+          mimeType: file.type || 'image/jpeg',
+          kind: 'image',
+          dataUrl,
+          base64,
+        });
+      } else if (lower.endsWith('.pdf') || file.type === 'application/pdf') {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('Không đọc được tệp PDF.'));
+          reader.readAsDataURL(file);
+        });
+        const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
+        setPickedDoc({
+          name: file.name,
+          mimeType: 'application/pdf',
+          kind: 'pdf',
+          dataUrl,
+          base64,
+        });
+      } else if (lower.endsWith('.docx')) {
+        const buf = await file.arrayBuffer();
+        const res = await mammoth.extractRawText({ arrayBuffer: buf });
+        setPickedDoc({
+          name: file.name,
+          mimeType: 'text/plain',
+          kind: 'docx',
+          textContent: res.value?.trim() || '(Tệp Word trống)',
+        });
+      } else if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
+        const buf = await file.arrayBuffer();
+        const wb = XLSX.read(buf, { type: 'array' });
+        const firstSheet = wb.SheetNames[0];
+        const rows = firstSheet
+          ? (XLSX.utils.sheet_to_json(wb.Sheets[firstSheet], { header: 1 }) as unknown[][])
+              .slice(0, 60)
+              .map((row) => row.map((cell) => String(cell ?? '')))
+          : [];
+        const textLines = rows.map((r) => r.join(' | ')).join('\n');
+        setPickedDoc({
+          name: file.name,
+          mimeType: 'text/plain',
+          kind: 'xlsx',
+          tableRows: rows,
+          textContent: textLines || '(Bảng tính trống)',
+        });
+      } else if (lower.endsWith('.txt') || file.type.startsWith('text/')) {
+        const text = await file.text();
+        setPickedDoc({
+          name: file.name,
+          mimeType: 'text/plain',
+          kind: 'text',
+          textContent: text,
+        });
+      } else {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('Không đọc được tệp.'));
+          reader.readAsDataURL(file);
+        });
+        setPickedDoc({
+          name: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          kind: 'binary',
+          dataUrl,
+          base64: dataUrl.includes(',') ? dataUrl.split(',')[1] : '',
+        });
+      }
+      setStatusMsg(`Đã tải tệp "${file.name}" ✓`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Không đọc được tệp đã chọn.');
+    } finally {
+      setDocLoading(false);
+    }
+  };
+
+  const handlePrintPickedDoc = async () => {
+    if (!pickedDoc) return;
+    setErrorMsg('');
+    if (isNativeAndroid()) {
+      setPrinting(true);
+      const isBase64 = pickedDoc.kind === 'image' || pickedDoc.kind === 'pdf' || pickedDoc.kind === 'binary';
+      const escapedDocText = (pickedDoc.textContent || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      const res = await nativePrintDocumentWithAndroid({
+        title: pickedDoc.name,
+        mimeType: isBase64 ? pickedDoc.mimeType : 'text/html',
+        ...(isBase64
+          ? { base64Data: pickedDoc.base64 || '' }
+          : {
+              htmlContent: `<pre style="font-family:sans-serif;font-size:13px;line-height:1.5;white-space:pre-wrap;">${escapedDocText}</pre>`,
+            }),
+      });
+      setPrinting(false);
+      if (res?.started) {
+        setStatusMsg(`Đã chuyển "${pickedDoc.name}" sang trình in Android ✓`);
+      } else {
+        setErrorMsg(res?.error || 'Không mở được trình in cho tệp này.');
+      }
+      return;
+    }
+
+    if (pickedDoc.kind === 'pdf' && pickedDoc.dataUrl) {
+      const iframe = document.createElement('iframe');
+      iframe.style.display = 'none';
+      iframe.src = pickedDoc.dataUrl;
+      document.body.appendChild(iframe);
+      iframe.onload = () => {
+        iframe.contentWindow?.print();
+        setTimeout(() => iframe.remove(), 2000);
+      };
+      return;
+    }
+    window.print();
+  };
+
   return (
     <div
-      className="no-print fixed inset-0 z-[60] bg-slate-900/55 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className="no-print fixed inset-0 z-[70] bg-slate-900/65 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-hidden"
       onClick={onClose}
     >
       <div
-        className="app-card w-full sm:max-w-xl rounded-t-[28px] sm:rounded-[28px] p-5 sm:p-6 space-y-4 max-h-[90vh] flex flex-col shadow-2xl"
+        className="app-card w-full sm:max-w-xl rounded-t-[28px] sm:rounded-[28px] p-4 sm:p-6 space-y-3.5 max-h-[90dvh] flex flex-col overflow-hidden shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header + 3 Step Progress */}
+        {/* Header + Mode Switcher */}
         <div className="space-y-3 shrink-0">
           <div className="w-12 h-1.5 rounded-full bg-white/70 mx-auto sm:hidden" />
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">
-              <Icon3D name={transportTab === 'wifi' ? 'print' : 'bluetooth'} size={48} />
+              <Icon3D
+                name={printMode === 'bluetooth' ? 'bluetooth' : printMode === 'wifi' ? 'print' : 'pdf'}
+                size={48}
+              />
               <div>
                 <h3 className="text-base font-extrabold">
-                  {transportTab === 'wifi' ? 'In phiếu qua Wi-Fi / LAN' : 'In phiếu qua Bluetooth'}
+                  {printMode === 'bluetooth'
+                    ? 'In phiếu qua Bluetooth'
+                    : printMode === 'wifi'
+                      ? 'In qua Wi-Fi / LAN & Hệ thống'
+                      : 'Chọn tệp từ máy & In'}
                 </h3>
                 <p className="text-xs app-text-muted">
-                  {transportTab === 'wifi'
-                    ? 'Kết nối IP / mDNS cổng RAW 9100 · Hỗ trợ 20 mẫu'
-                    : step === 1
+                  {printMode === 'bluetooth'
+                    ? step === 1
                       ? 'Bước IN 1 — Bật Bluetooth'
                       : step === 2
                         ? 'Bước IN 2 — Quét tìm máy in'
-                        : 'Bước IN 3 — Chọn mẫu, khổ in & Tùy chọn'}
+                        : 'Bước IN 3 — Chọn khổ in & Mẫu phiếu'
+                    : printMode === 'wifi'
+                      ? 'Nhập IP máy in Wi-Fi (TCP 9100) hoặc In hệ thống'
+                      : 'Hỗ trợ PDF, Word (.docx), Excel (.xlsx), Ảnh, TXT'}
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-1.5">
-              {onOpenFilePrint && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenFilePrint();
-                  }}
-                  className="btn-glass-secondary min-h-[36px] px-2.5 text-[11px] font-bold cursor-pointer"
-                >
-                  In từ File
-                </button>
-              )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="btn-glass-secondary min-h-[36px] px-3 text-xs font-bold cursor-pointer"
+            >
+              Đóng
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-1.5">
+            {(
+              [
+                { id: 'bluetooth' as PrintConnectionMode, label: 'Bluetooth' },
+                { id: 'wifi' as PrintConnectionMode, label: 'Wi-Fi / LAN' },
+                { id: 'file' as PrintConnectionMode, label: 'Tệp từ máy' },
+              ]
+            ).map((m) => (
               <button
+                key={m.id}
                 type="button"
-                onClick={onClose}
-                className="btn-glass-secondary min-h-[36px] px-3 text-xs font-bold cursor-pointer"
+                onClick={() => {
+                  setPrintMode(m.id);
+                  setErrorMsg('');
+                  setStatusMsg('');
+                }}
+                className={`min-h-[38px] px-2 rounded-xl text-xs font-extrabold border transition-all cursor-pointer ${
+                  printMode === m.id
+                    ? 'btn-glass-3d shadow-sm'
+                    : 'app-card-muted opacity-80'
+                }`}
               >
-                Đóng
+                {m.label}
               </button>
-            </div>
+            ))}
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => setTransportTab('bluetooth')}
-              className={`py-2 px-3 rounded-xl text-xs font-extrabold border transition-all cursor-pointer ${
-                transportTab === 'bluetooth'
-                  ? 'bg-gradient-to-r from-indigo-500/25 via-purple-500/25 to-pink-500/25 border-white shadow-sm'
-                  : 'app-card-muted opacity-75'
-              }`}
-            >
-              Bluetooth ESC/POS
-            </button>
-            <button
-              type="button"
-              onClick={() => setTransportTab('wifi')}
-              className={`py-2 px-3 rounded-xl text-xs font-extrabold border transition-all cursor-pointer ${
-                transportTab === 'wifi'
-                  ? 'bg-gradient-to-r from-sky-500/25 via-indigo-500/25 to-violet-500/25 border-white shadow-sm'
-                  : 'app-card-muted opacity-75'
-              }`}
-            >
-              Wi-Fi / LAN (9100)
-            </button>
-          </div>
-
-          {transportTab === 'bluetooth' && (
+          {printMode === 'bluetooth' && (
             <div className="grid grid-cols-3 gap-2">
               {[
                 { n: 1 as PrintStep, label: '1. Bluetooth' },
                 { n: 2 as PrintStep, label: '2. Máy in' },
-                { n: 3 as PrintStep, label: '3. Mẫu & Khổ in' },
+                { n: 3 as PrintStep, label: '3. Khổ & Mẫu' },
               ].map((item) => (
                 <button
                   key={item.n}
@@ -596,99 +725,203 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
             </div>
           )}
 
-          {/* WI-FI / LAN PRINTER PANEL */}
-          {transportTab === 'wifi' && (
+          {/* STEP IN 1: ENABLE BLUETOOTH */}
+          {printMode === 'wifi' && (
             <div className="space-y-3">
               <div className="app-card-muted p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <p className="text-sm font-extrabold">Kết nối máy in Wi-Fi / LAN (RAW TCP)</p>
-                    <p className="text-[11px] app-text-muted">
-                      {isNativeAndroid()
-                        ? 'Hỗ trợ quét mDNS hoặc nhập IP cố định (cổng chuẩn 9100).'
-                        : 'Trên Android APK in thẳng TCP 9100; trên trình duyệt có thể dùng Lưu PDF / In hệ thống.'}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleScanWifi()}
-                    disabled={wifiScanning}
-                    className="btn-glass-3d min-h-[38px] px-3 text-xs font-extrabold cursor-pointer disabled:opacity-60"
-                  >
-                    {wifiScanning ? 'Đang quét Wi-Fi...' : 'Quét máy in Wi-Fi'}
-                  </button>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs sm:text-sm font-extrabold">Kết nối máy in Wi-Fi / LAN (ESC/POS)</p>
+                  {savedWifi && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearSavedWifiPrinter();
+                        setSavedWifi(null);
+                        setStatusMsg('Đã xóa cấu hình máy in Wi-Fi.');
+                      }}
+                      className="btn-glass-secondary px-2.5 py-1 text-[11px] font-bold cursor-pointer"
+                    >
+                      Xóa lưu
+                    </button>
+                  )}
                 </div>
-
-                {wifiDevices.length > 0 && (
-                  <div className="space-y-1.5 max-h-36 overflow-y-auto">
-                    {wifiDevices.map((d) => (
-                      <button
-                        key={`${d.ip}:${d.port}`}
-                        type="button"
-                        onClick={() => {
-                          setWifiName(d.name);
-                          setWifiIp(d.ip);
-                          setWifiPort(d.port || 9100);
-                        }}
-                        className="w-full p-2.5 rounded-xl border border-white/60 bg-white/50 dark:bg-white/10 flex items-center justify-between text-xs font-bold cursor-pointer"
-                      >
-                        <span className="truncate">{d.name}</span>
-                        <span className="font-mono text-[11px] opacity-80 shrink-0">
-                          {d.ip}:{d.port || 9100}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
-                  <div className="sm:col-span-2 space-y-1">
-                    <label className="font-bold">Địa chỉ IP máy in</label>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] font-bold app-text-muted mb-1">
+                      Địa chỉ IP máy in
+                    </label>
                     <input
                       type="text"
-                      value={wifiIp}
-                      onChange={(e) => setWifiIp(e.target.value)}
+                      value={wifiHost}
+                      onChange={(e) => setWifiHost(e.target.value)}
                       placeholder="192.168.1.200"
-                      className="w-full min-h-[40px] px-3 font-mono app-input"
+                      className="w-full min-h-[42px] px-3 text-sm font-mono font-bold app-input"
                     />
                   </div>
-                  <div className="space-y-1">
-                    <label className="font-bold">Cổng TCP</label>
+                  <div>
+                    <label className="block text-[11px] font-bold app-text-muted mb-1">Cổng (Port)</label>
                     <input
                       type="number"
-                      min={1}
-                      max={65535}
                       value={wifiPort}
-                      onChange={(e) => setWifiPort(Number(e.target.value) || 9100)}
-                      className="w-full min-h-[40px] px-3 font-mono app-input"
+                      onChange={(e) => setWifiPort(e.target.value)}
+                      placeholder="9100"
+                      className="w-full min-h-[42px] px-3 text-sm font-mono font-bold app-input"
                     />
                   </div>
                 </div>
-
-                <div className="flex flex-wrap gap-2">
+                <div>
+                  <label className="block text-[11px] font-bold app-text-muted mb-1">
+                    Tên gợi nhớ máy in
+                  </label>
+                  <input
+                    type="text"
+                    value={wifiName}
+                    onChange={(e) => setWifiName(e.target.value)}
+                    placeholder="Ví dụ: Xprinter Quầy Thu Ngân"
+                    className="w-full min-h-[40px] px-3 text-xs font-bold app-input"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() => void handleTestWifi()}
-                    disabled={wifiTesting}
-                    className="btn-glass-secondary min-h-[38px] px-3 text-xs font-bold cursor-pointer disabled:opacity-60"
+                    onClick={handleSaveWifi}
+                    className="btn-glass-secondary min-h-[42px] px-3.5 text-xs font-bold cursor-pointer"
                   >
-                    {wifiTesting ? 'Đang thử kết nối...' : 'Kiểm tra kết nối IP'}
+                    Lưu IP máy in
                   </button>
                   <button
                     type="button"
-                    onClick={() => void handlePrintViaWifi()}
+                    onClick={handlePrintWifiNow}
                     disabled={printing}
-                    className="btn-glass-3d flex-1 min-h-[38px] px-4 text-xs font-extrabold cursor-pointer disabled:opacity-60"
+                    className="btn-glass-3d flex-1 min-h-[42px] px-4 text-xs sm:text-sm font-extrabold cursor-pointer disabled:opacity-60"
                   >
-                    {printing ? 'Đang gửi qua Wi-Fi...' : 'In phiếu ngay qua Wi-Fi'}
+                    {printing ? 'Đang gửi lệnh in Wi-Fi...' : 'In qua Wi-Fi ngay'}
                   </button>
                 </div>
+              </div>
+
+              <div className="app-card-muted p-4 space-y-2.5">
+                <p className="text-xs font-extrabold">Hoặc in qua dịch vụ In hệ thống (Wi-Fi Mopria / AirPrint / PDF)</p>
+                <p className="text-[11px] app-text-muted leading-snug">
+                  Phù hợp với máy in văn phòng HP, Canon, Epson, Brother kết nối chung Wi-Fi không dùng cổng ESC/POS 9100.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleSystemPrintCurrentOrder}
+                  disabled={printing}
+                  className="btn-glass-secondary w-full min-h-[44px] px-4 text-xs sm:text-sm font-extrabold cursor-pointer"
+                >
+                  Mở trình in hệ thống (In đơn này)
+                </button>
               </div>
             </div>
           )}
 
-          {/* STEP IN 1: ENABLE BLUETOOTH */}
-          {transportTab === 'bluetooth' && step === 1 && (
+          {printMode === 'file' && (
+            <div className="space-y-3">
+              <div className="app-card-muted p-4 space-y-3">
+                <p className="text-xs sm:text-sm font-extrabold">Chọn tệp từ bộ nhớ điện thoại để xem &amp; in</p>
+                <p className="text-[11px] app-text-muted">
+                  Hỗ trợ: PDF (.pdf), Word (.doc, .docx), Excel (.xls, .xlsx), Ảnh (.jpg, .png), Văn bản (.txt)
+                </p>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png,.txt,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,image/*,text/plain"
+                  onChange={handlePickLocalFile}
+                  className="hidden"
+                />
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={docLoading}
+                    className="btn-glass-3d flex-1 min-h-[46px] px-4 text-xs sm:text-sm font-extrabold cursor-pointer"
+                  >
+                    {docLoading ? 'Đang đọc tệp...' : pickedDoc ? `Đổi tệp khác (${pickedDoc.name})` : 'Chọn tệp từ điện thoại'}
+                  </button>
+                  {pickedDoc && (
+                    <button
+                      type="button"
+                      onClick={() => setPickedDoc(null)}
+                      className="btn-glass-secondary min-h-[46px] px-3 text-xs font-bold cursor-pointer"
+                    >
+                      Bỏ chọn
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {pickedDoc && (
+                <div className="app-card-muted p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold truncate">{pickedDoc.name}</span>
+                    <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-lg bg-white/60">
+                      {pickedDoc.kind}
+                    </span>
+                  </div>
+
+                  {pickedDoc.kind === 'image' && pickedDoc.dataUrl && (
+                    <img
+                      src={pickedDoc.dataUrl}
+                      alt={pickedDoc.name}
+                      className="w-full max-h-60 object-contain rounded-xl bg-white border border-white/80"
+                    />
+                  )}
+
+                  {pickedDoc.kind === 'pdf' && (
+                    <div className="p-3 rounded-xl bg-white/75 text-slate-900 text-xs font-semibold space-y-1">
+                      <p>Tệp PDF đã sẵn sàng ({pickedDoc.name}).</p>
+                      <p className="text-[11px] text-slate-600">
+                        Bấm nút &quot;In tệp này&quot; bên dưới để gửi sang máy in hệ thống hoặc máy in Wi-Fi.
+                      </p>
+                    </div>
+                  )}
+
+                  {(pickedDoc.kind === 'docx' || pickedDoc.kind === 'text') && (
+                    <pre className="max-h-52 overflow-y-auto whitespace-pre-wrap text-xs font-sans bg-white/80 text-slate-900 p-3 rounded-xl border border-white">
+                      {pickedDoc.textContent}
+                    </pre>
+                  )}
+
+                  {pickedDoc.kind === 'xlsx' && pickedDoc.tableRows && (
+                    <div className="max-h-52 overflow-auto rounded-xl border border-white bg-white/85 text-slate-900">
+                      <table className="w-full text-[11px] border-collapse">
+                        <tbody>
+                          {pickedDoc.tableRows.map((row, rIdx) => (
+                            <tr key={rIdx} className="border-b border-slate-200">
+                              {row.map((cell, cIdx) => (
+                                <td key={cIdx} className="px-2 py-1 border-r border-slate-200">
+                                  {cell}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {pickedDoc.kind === 'binary' && (
+                    <p className="text-xs text-amber-800 bg-amber-100/80 p-2.5 rounded-xl font-semibold">
+                      Định dạng .doc cũ không xem trước trực tiếp được trên webview, nhưng anh vẫn có thể gửi sang trình in Android.
+                    </p>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handlePrintPickedDoc}
+                    disabled={printing}
+                    className="btn-glass-3d w-full min-h-[46px] px-4 text-sm font-extrabold cursor-pointer"
+                  >
+                    {printing ? 'Đang gửi lệnh in...' : `In tệp "${pickedDoc.name}" ngay`}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {printMode === 'bluetooth' && step === 1 && (
             <div className="app-card-muted p-4 space-y-4">
               <div className="flex items-center justify-between gap-3">
                 <div className="space-y-1">
@@ -771,7 +1004,7 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
           )}
 
           {/* STEP IN 2: SCAN & CONNECT PRINTERS */}
-          {transportTab === 'bluetooth' && step === 2 && (
+          {printMode === 'bluetooth' && step === 2 && (
             <div className="space-y-3">
               <div className="app-card-muted p-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -861,88 +1094,61 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
           )}
 
           {/* STEP IN 3: PAPER SIZE & PRINT OPTIONS */}
-          {(transportTab === 'wifi' || step === 3) && (
+          {printMode === 'bluetooth' && step === 3 && (
             <div className="space-y-4">
-              {/* Connected Printer Status Banner (Bluetooth mode) */}
-              {transportTab === 'bluetooth' && (
-                <div className="app-card-muted p-3 flex flex-wrap items-center justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-extrabold truncate">
-                      {connectedPrinter
-                        ? `Đã kết nối với ${connectedPrinter.name} ✓`
-                        : 'Chưa kết nối máy in Bluetooth'}
+              {/* Connected Printer Status Banner */}
+              <div className="app-card-muted p-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-extrabold truncate">
+                    {connectedPrinter
+                      ? `Đã kết nối với ${connectedPrinter.name} ✓`
+                      : 'Chưa kết nối máy in Bluetooth'}
+                  </p>
+                  {connectedPrinter && (
+                    <p className="text-[11px] font-mono app-text-muted truncate">
+                      {connectedPrinter.address} (tự lưu cho lần sau)
                     </p>
-                    {connectedPrinter && (
-                      <p className="text-[11px] font-mono app-text-muted truncate">
-                        {connectedPrinter.address} (tự lưu cho lần sau)
-                      </p>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {connectedPrinter ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          clearSavedBluetoothPrinter();
-                          setConnectedPrinter(null);
-                          setStatusMsg('');
-                          setStep(2);
-                        }}
-                        className="btn-glass-secondary min-h-[34px] px-2.5 text-[11px] font-bold cursor-pointer"
-                      >
-                        Đổi máy
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setStep(2)}
-                        className="btn-glass-secondary min-h-[34px] px-2.5 text-[11px] font-bold cursor-pointer"
-                      >
-                        Quét máy in
-                      </button>
-                    )}
-                  </div>
+                  )}
                 </div>
-              )}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {connectedPrinter && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearSavedBluetoothPrinter();
+                        setConnectedPrinter(null);
+                        setStatusMsg('');
+                        setStep(2);
+                      }}
+                      className="btn-glass-secondary min-h-[34px] px-2.5 text-[11px] font-bold cursor-pointer"
+                    >
+                      Đổi máy
+                    </button>
+                  )}
+                  {!connectedPrinter && (
+                    <button
+                      type="button"
+                      onClick={() => setStep(2)}
+                      className="btn-glass-secondary min-h-[34px] px-2.5 text-[11px] font-bold cursor-pointer"
+                    >
+                      Quét máy in
+                    </button>
+                  )}
+                </div>
+              </div>
 
-              {/* Selectable 20 Invoice Templates */}
-              <div className="app-card-muted p-3 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-extrabold">
-                    Mẫu phiếu in ({INVOICE_TEMPLATES.length} mẫu):
-                  </span>
+              {/* Selectable Invoice Templates */}
+              <div className="app-card-muted p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold">Mẫu phiếu in:</span>
                   <span className="text-[11px] font-bold app-text-muted">
                     {INVOICE_TEMPLATES.find(
                       (t) => t.id === (printOptions.templateId || 'standard')
                     )?.shortLabel || 'Chuẩn Vĩ Lương'}
                   </span>
                 </div>
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-                  {[
-                    { id: 'all', label: 'Tất cả (20)' },
-                    { id: 'Phổ thông', label: 'Phổ thông' },
-                    { id: 'Nhiệt K58/K80', label: 'Nhiệt K58/K80' },
-                    { id: 'Vận chuyển & Cọc', label: 'Vận chuyển & Cọc' },
-                    { id: 'Doanh nghiệp & VIP', label: 'Doanh nghiệp & VIP' },
-                  ].map((cat) => (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      onClick={() => setTemplateCatFilter(cat.id)}
-                      className={`px-2.5 py-1 rounded-xl text-[11px] font-bold whitespace-nowrap border cursor-pointer ${
-                        templateCatFilter === cat.id
-                          ? 'bg-violet-600 text-white border-violet-500'
-                          : 'bg-white/50 dark:bg-white/10 border-white/60'
-                      }`}
-                    >
-                      {cat.label}
-                    </button>
-                  ))}
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-60 overflow-y-auto pr-1">
-                  {INVOICE_TEMPLATES.filter(
-                    (tpl) => templateCatFilter === 'all' || tpl.category === templateCatFilter
-                  ).map((tpl) => {
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {INVOICE_TEMPLATES.map((tpl) => {
                     const activeTpl = (printOptions.templateId || 'standard') === tpl.id;
                     return (
                       <button
@@ -958,17 +1164,12 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
                             : 'bg-white/45 dark:bg-white/10 border-white/60 hover:bg-white/65'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span
-                              className="w-2.5 h-2.5 rounded-full shrink-0"
-                              style={{ backgroundColor: tpl.accentHex }}
-                            />
-                            <p className="text-xs font-extrabold truncate">{tpl.name}</p>
-                          </div>
-                          <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-black/10 dark:bg-white/15 shrink-0">
-                            {tpl.paperBadge}
-                          </span>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: tpl.accentHex }}
+                          />
+                          <p className="text-xs font-extrabold truncate">{tpl.name}</p>
                         </div>
                         <p className="text-[11px] app-text-muted leading-snug mt-0.5 line-clamp-2">
                           {tpl.description}
@@ -1218,27 +1419,16 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
         </div>
 
         {/* Footer Actions in Step 3 (and quick fallback) */}
-        <div className="pt-2 border-t border-white/40 flex flex-wrap items-center gap-2 shrink-0">
-          {transportTab === 'bluetooth' && step === 3 && (
+        <div className="pt-2.5 border-t border-white/40 grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 shrink-0">
+          {printMode === 'bluetooth' && step === 3 && (
             <button
               type="button"
               onClick={handlePrintNow}
               disabled={printing}
-              className="btn-glass-3d flex-1 min-h-[46px] px-4 text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer"
+              className="btn-glass-3d col-span-2 sm:flex-1 min-h-[44px] px-4 text-sm font-extrabold flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
             >
               <Icon3D name="print" size={28} />
-              <span>{printing ? 'Đang gửi lệnh in...' : 'In Bluetooth ngay'}</span>
-            </button>
-          )}
-          {transportTab === 'wifi' && (
-            <button
-              type="button"
-              onClick={() => void handlePrintViaWifi()}
-              disabled={printing}
-              className="btn-glass-3d flex-1 min-h-[46px] px-4 text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <Icon3D name="print" size={28} />
-              <span>{printing ? 'Đang gửi lệnh in...' : 'In Wi-Fi ngay'}</span>
+              <span>{printing ? 'Đang gửi lệnh in...' : 'In ngay'}</span>
             </button>
           )}
           <button
@@ -1247,7 +1437,7 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
               onClose();
               onSavePdf();
             }}
-            className="btn-glass-secondary min-h-[44px] px-3.5 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            className="btn-glass-secondary min-h-[42px] px-3 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <Icon3D name="pdf" size={28} />
             <span>Lưu PDF</span>
@@ -1258,7 +1448,7 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
               onClose();
               onSaveJpg();
             }}
-            className="btn-glass-secondary min-h-[44px] px-3.5 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            className="btn-glass-secondary min-h-[42px] px-3 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
           >
             <Icon3D name="camera" size={28} />
             <span>Lưu đơn JPG</span>
@@ -1266,7 +1456,7 @@ export const BluetoothPrintModal: React.FC<BluetoothPrintModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="btn-glass-secondary min-h-[44px] px-3.5 text-xs font-bold cursor-pointer"
+            className="btn-glass-secondary col-span-2 sm:col-span-1 min-h-[42px] px-4 text-xs font-bold whitespace-nowrap cursor-pointer"
           >
             Đóng
           </button>

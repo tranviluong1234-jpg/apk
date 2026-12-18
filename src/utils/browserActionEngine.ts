@@ -777,11 +777,14 @@ const BUSINESS_EXCLUSION_KEYWORDS = [
   'tao don',
   'len don',
   'xoa don',
+  'sua don',
   'doanh thu',
   'loi nhuan',
   'so quy',
   'cong no',
+  'ai con no',
   'ton kho',
+  'kho con',
   'khach hang',
   'thong bao',
   'chuyen khoan',
@@ -790,6 +793,11 @@ const BUSINESS_EXCLUSION_KEYWORDS = [
   'dan duong',
   'duong di',
   'gan day',
+  'quan an',
+  'quan nhau',
+  'nha hang',
+  'ca phe',
+  'tra sua',
   'thoi tiet',
   'nhac nho',
   'lich hen',
@@ -803,7 +811,86 @@ const BUSINESS_EXCLUSION_KEYWORDS = [
   'hat bai',
   'tat nhac',
   'dung nhac',
+  'mo phim',
+  'xem phim',
 ];
+
+const NON_WEB_QA_EXCLUSION_KEYWORDS = [
+  'giai thich',
+  'cach tinh',
+  'tinh toan',
+  'tinh giup',
+  'tinh dum',
+  'cong thuc',
+  'viet bai',
+  'viet doan',
+  'viet quang cao',
+  'dich sang',
+  'tu van',
+  'y nghia',
+  'khai niem',
+  'dinh nghia',
+  'tai sao',
+  'vi sao',
+  'nhu the nao',
+  'may gio',
+  'ngay may',
+  'thu may',
+  'cai dat',
+  'giong doc',
+  'toc do doc',
+  'am luong',
+  'ngung doc',
+  'dung doc',
+  'chao ',
+  'xin chao',
+];
+
+function isInternalShopMachineQuestion(norm: string): boolean {
+  const hasShopMachine =
+    norm.includes('may chat') ||
+    norm.includes('may dap') ||
+    norm.includes('may ep') ||
+    norm.includes('may in nhiet') ||
+    norm.includes('may lam giay') ||
+    norm.includes('may lam tui') ||
+    norm.includes('may cat da') ||
+    norm.includes('bang gia may');
+  if (!hasShopMachine) return false;
+  const hasExplicitExternalWebOrMarketplace =
+    norm.includes('shopee') ||
+    norm.includes('lazada') ||
+    norm.includes('tiktok') ||
+    norm.includes('tiki') ||
+    norm.includes('sendo') ||
+    norm.includes('noi ban') ||
+    norm.includes('cho ban') ||
+    norm.includes('mua o dau') ||
+    norm.includes('tim mua') ||
+    norm.includes('tren web') ||
+    norm.includes('google');
+  return !hasExplicitExternalWebOrMarketplace;
+}
+
+function isStandaloneProductShoppingPhrase(norm: string): boolean {
+  if (norm.length < 5 || norm.length > 90) return false;
+  if (
+    /\b(la gi|tai sao|vi sao|nhu the nao|cach |huong dan|sua loi|bao tri|ben khong|tot khong|co nen|gia bao nhieu)\b/.test(
+      norm
+    )
+  ) {
+    return false;
+  }
+  const hasProductNoun =
+    /\b(giay|dep|ao|quan|tui xach|ba lo|balo|vi da|that lung|day nit|may may|may khoan|may cat|may mai|noi chien|quat|tai nghe|dien thoai|laptop|ban phim|chuot|dong ho|kinh|non|mu)\b/.test(
+      norm
+    );
+  const hasShoppingModifier =
+    /\b(cu|thanh ly|moi|nam|nu|chinh hang|gia re|cong nghiep|the thao|chay bo|da bo|sneaker)\b/.test(
+      norm
+    );
+  return hasProductNoun && hasShoppingModifier;
+}
 
 function extractResultIndex(norm: string): number | null {
   if (norm.includes('dau tien') || norm.includes('thu nhat') || norm.includes('thu 1') || norm.includes('so 1')) {
@@ -821,24 +908,25 @@ function extractResultIndex(norm: string): number | null {
   return null;
 }
 
-function cleanSearchQuery(raw: string): string {
+export function cleanSearchQuery(raw: string): string {
   let q = raw.trim();
   q = q.replace(
     /^(?:ok\s+trợ\s+lý|ok\s+tro\s+ly|hey\s+vĩ\s+lương|hey\s+vi\s+luong|trợ\s+lý\s+ơi|tro\s+ly\s+oi|em\s+ơi|vĩ\s+lương)[,\s]*/i,
     ''
   );
   q = q.replace(
-    /^(?:hãy|hay|vui lòng|vui long|làm ơn|lam on)?\s*(?:tìm kiếm|tim kiem|tìm giúp anh|tim giup anh|tìm giùm anh|tim gium anh|tìm giúp em|tim giup em|tìm giúp tôi|tim giup toi|tìm giúp|tim giup|tìm giùm|tim gium|tìm hiểu|tim hieu|tra cứu|tra cuu|so sánh giá|so sanh gia|tìm xem|tim xem|tìm|tim|search|kiếm|kiem)\s+/i,
+    /^(?:hãy|hay|vui lòng|vui long|làm ơn|lam on|cho anh|cho em|cho tôi|giúp anh|giúp tôi)?\s*(?:gợi ý giúp anh|goi y giup anh|gợi ý giúp em|goi y giup em|gợi ý giúp tôi|goi y giup toi|gợi ý giùm|goi y gium|gợi ý tìm|goi y tim|gợi ý|goi y|tìm kiếm|tim kiem|tìm giúp anh|tim giup anh|tìm giùm anh|tim gium anh|tìm giúp em|tim giup em|tìm giúp tôi|tim giup toi|tìm giúp|tim giup|tìm giùm|tim gium|tra cứu|tra cuu|so sánh giá|so sanh gia|tìm xem|tim xem|tìm|tim|search|kiếm|kiem)\s+/i,
     ''
   );
   q = q.replace(
-    /^(?:những nơi bán|nhung noi ban|nơi bán|noi ban|chỗ bán|cho ban|cửa hàng bán|cua hang ban|shop bán|shop ban|website bán|website ban|trang web bán|trang web ban|web bán|web ban|mua|xem)\s+/i,
+    /^(?:những nơi bán|nhung noi ban|nơi bán|noi ban|chỗ nào bán|cho nao ban|chỗ bán|cho ban|cửa hàng bán|cua hang ban|shop bán|shop ban|website bán|website ban|trang web bán|trang web ban|web bán|web ban|nơi mua|noi mua|chỗ mua|cho mua|tìm mua|tim mua|cần mua|can mua|muốn mua|muon mua|mua|xem)\s+/i,
     ''
   );
   q = q.replace(
     /\s+(?:trên|tren|ở|o|tại|tai)\s+(?:shopee|lazada|tiktok\s*shop|tiktok|sendo|youtube|google|tiki|chợ\s*tốt|cho\s*tot|web|website|mạng|mang|các\s*sàn|cac\s*san)$/i,
     ''
   );
+  q = q.replace(/\s+(?:ở đâu|o dau|chỗ nào|cho nao|nơi nào|noi nao)$/i, '');
   q = q.replace(
     /\s+(?:cho anh lương|cho anh|cho em|cho tôi|cho mình|giúp anh|giúp em|giúp tôi|nhé|nha|đi|với)$/i,
     ''
@@ -854,12 +942,14 @@ export function parseAssistantBrowserAction(
     currentQuery: string;
     currentSource: BrowserSourceId;
     customSources?: CustomBrowserSource[];
+    isWebTabActive?: boolean;
   }
 ): BrowserAction | null {
   const trimmed = (rawText || '').trim();
   if (!trimmed) return null;
   const norm = stripAccentsLower(trimmed);
   const customSources = ctx.customSources || DEFAULT_CUSTOM_SOURCES;
+  const webFocused = Boolean(ctx.isWebTabActive);
 
   // 1. Direct URL typed or asked ("mở trang vnexpress.net", "https://...")
   const direct = looksLikeDirectUrl(trimmed);
@@ -890,7 +980,7 @@ export function parseAssistantBrowserAction(
     }
   }
 
-  // 2. Context-aware follow-up controls while Mini Browser is open
+  // 2. Context-aware follow-up controls while Mini Browser is open & focused (or explicit browser directives)
   if (ctx.browserOpen) {
     if (
       norm === 'dong trinh duyet' ||
@@ -905,10 +995,11 @@ export function parseAssistantBrowserAction(
       };
     }
     if (
-      norm === 'quay lai' ||
-      norm.includes('quay lai ket qua') ||
-      norm.includes('trang truoc') ||
-      norm === 'lui lai'
+      (webFocused || norm.includes('trinh duyet') || norm.includes('trang')) &&
+      (norm === 'quay lai' ||
+        norm.includes('quay lai ket qua') ||
+        norm.includes('trang truoc') ||
+        norm === 'lui lai')
     ) {
       return {
         type: 'go_back',
@@ -916,21 +1007,30 @@ export function parseAssistantBrowserAction(
         actionLabel: 'Quay lại',
       };
     }
-    if (norm === 'tien toi' || norm === 'trang sau' || norm === 'di tiep') {
+    if (
+      (webFocused || norm.includes('trinh duyet') || norm.includes('trang')) &&
+      (norm === 'tien toi' || norm === 'trang sau' || norm === 'di tiep')
+    ) {
       return {
         type: 'go_forward',
         speechReply: 'Đang tiến tới trang sau.',
         actionLabel: 'Tiến tới',
       };
     }
-    if (norm === 'tai lai' || norm.includes('tai lai trang') || norm === 'lam moi') {
+    if (
+      (webFocused || norm.includes('trinh duyet') || norm.includes('trang')) &&
+      (norm === 'tai lai' || norm.includes('tai lai trang') || norm === 'lam moi')
+    ) {
       return {
         type: 'reload',
         speechReply: 'Đang tải lại trang hiện tại.',
         actionLabel: 'Tải lại',
       };
     }
-    if (norm === 've trang chu' || norm === 'trang chu trinh duyet') {
+    if (
+      (webFocused || norm.includes('trinh duyet')) &&
+      (norm === 've trang chu' || norm === 'trang chu trinh duyet')
+    ) {
       return {
         type: 'go_home',
         speechReply: 'Đã đưa trình duyệt về trang chủ.',
@@ -940,6 +1040,7 @@ export function parseAssistantBrowserAction(
 
     // Open indexed result: "mở sản phẩm đầu tiên", "mở kết quả số 2"
     if (
+      (webFocused || norm.includes('ket qua') || norm.includes('trinh duyet')) &&
       (norm.startsWith('mo ') || norm.startsWith('xem ') || norm.startsWith('chon ')) &&
       (norm.includes('ket qua') ||
         norm.includes('san pham') ||
@@ -1009,8 +1110,9 @@ export function parseAssistantBrowserAction(
       }
     }
 
-    // Mall toggle alone
+    // Mall toggle alone (only when focused on Web tab or explicit Mall keyword)
     if (
+      (webFocused || /\bmall\b/.test(norm)) &&
       (norm.includes('chinh hang') || /\bmall\b/.test(norm)) &&
       trimmed.split(/\s+/).length <= 8 &&
       !norm.startsWith('tim ')
@@ -1026,12 +1128,15 @@ export function parseAssistantBrowserAction(
       };
     }
 
-    // Price / sort refinement without a brand new topic
+    // Price / sort refinement without a brand new topic (only when Web tab focused or explicit filter verb)
     const { filters } = extractPriceRangeAndSort(trimmed);
     const hasFilter =
       filters.sort !== undefined || filters.minPrice !== undefined || filters.maxPrice !== undefined;
     if (
       hasFilter &&
+      (webFocused ||
+        norm.startsWith('loc ') ||
+        norm.startsWith('sap xep')) &&
       (norm.startsWith('loc ') ||
         norm.startsWith('sap xep') ||
         norm.startsWith('gia ') ||
@@ -1058,8 +1163,8 @@ export function parseAssistantBrowserAction(
       };
     }
 
-    // Refinement phrases: "tìm sản phẩm đẹp hơn", "mẫu cao cấp hơn", "thêm từ khóa ..."
-    if (norm.includes('dep hon') || norm.includes('chat luong hon') || norm.includes('cao cap hon')) {
+    // Refinement phrases: only when focused on Web tab
+    if (webFocused && (norm.includes('dep hon') || norm.includes('chat luong hon') || norm.includes('cao cap hon'))) {
       const term = norm.includes('cao cap') ? 'cao cấp' : norm.includes('chat luong') ? 'chất lượng tốt' : 'đẹp cao cấp';
       return {
         type: 'refine_query',
@@ -1068,7 +1173,7 @@ export function parseAssistantBrowserAction(
         actionLabel: `Thêm "${term}"`,
       };
     }
-    const addKwMatch = trimmed.match(/^(?:thêm từ khóa|them tu khoa|bổ sung|bo sung)\s+(.+)$/i);
+    const addKwMatch = webFocused ? trimmed.match(/^(?:thêm từ khóa|them tu khoa|bổ sung|bo sung)\s+(.+)$/i) : null;
     if (addKwMatch?.[1]) {
       const term = addKwMatch[1].trim();
       return {
@@ -1080,8 +1185,25 @@ export function parseAssistantBrowserAction(
     }
   }
 
-  // 3. Respect existing business, call, map, weather & music intents
-  if (BUSINESS_EXCLUSION_KEYWORDS.some((kw) => norm.includes(kw))) {
+  // 3. Respect existing business, call, map, weather, music & general Q&A intents (never jump to Tab Web)
+  if (
+    BUSINESS_EXCLUSION_KEYWORDS.some((kw) => norm.includes(kw)) ||
+    isInternalShopMachineQuestion(norm)
+  ) {
+    return null;
+  }
+
+  const hasExplicitWebDirective =
+    /\b(mo web|mo trang web|vao trang web|vao web|truy cap|tren google|tren web|tra web|mo trinh duyet|trinh duyet web)\b/.test(
+      norm
+    );
+  const mentionedSource = detectMentionedSource(norm, customSources);
+
+  if (
+    !hasExplicitWebDirective &&
+    !mentionedSource &&
+    NON_WEB_QA_EXCLUSION_KEYWORDS.some((kw) => norm.includes(kw))
+  ) {
     return null;
   }
 
@@ -1090,12 +1212,14 @@ export function parseAssistantBrowserAction(
     norm === 'mo trinh duyet' ||
     norm === 'trinh duyet web' ||
     norm === 'mo trinh duyet web' ||
-    norm === 'trung tam tim kiem'
+    norm === 'trung tam tim kiem' ||
+    norm === 'mo web' ||
+    norm === 'mo trang web'
   ) {
     return {
       type: 'switch_source',
       source: 'all',
-      speechReply: 'Đã mở trình duyệt web thu nhỏ ngay trong tab Trợ lý.',
+      speechReply: 'Đang mở trình duyệt web tại tab Web.',
       actionLabel: 'Mở trình duyệt',
     };
   }
@@ -1110,45 +1234,68 @@ export function parseAssistantBrowserAction(
         query,
         source: 'all',
         filters,
-        speechReply: `Đang mở tìm kiếm đa sàn cho "${query}" để anh đối chiếu trực tiếp giữa Shopee, Lazada, TikTok Shop, Sendo và Web.`,
+        speechReply: `Đang mở tìm kiếm đa sàn cho "${query}" trên tab Web để anh đối chiếu giữa Shopee, TikTok Shop, Lazada, Tiki và Sendo.`,
         actionLabel: `Tìm đa sàn: ${query}`,
       };
     }
     return {
       type: 'compare_platforms',
       query: ctx.currentQuery,
-      speechReply: 'Đang mở trung tâm đối chiếu giá đa sàn. Anh nhập hoặc đọc tên sản phẩm muốn so sánh nhé.',
+      speechReply: 'Đang mở trung tâm đối chiếu giá đa sàn tại tab Web.',
       actionLabel: 'So sánh đa sàn',
     };
   }
 
-  // 6. Search product / store / website / informational voice & chat intents
-  const mentionedSource = detectMentionedSource(norm, customSources);
+  // 6. Explicit web lookup, shopping / product suggestions, or marketplace search
   const wantsReadResult =
     /^(?:ok\s+tro\s+ly[,\s]+|hey\s+vi\s+luong[,\s]+)?(?:hay\s+|vui long\s+)?doc\s+/.test(norm) &&
+    hasExplicitWebDirective &&
     isInformationalWebQuery(norm);
-  const startsWithSearch =
-    /^(?:ok\s+tro\s+ly[,\s]+|hey\s+vi\s+luong[,\s]+)?(?:hay\s+|vui long\s+)?(?:tim kiem|tim giup|tim gium|tim xem|tim\s+|tra cuu|tra\s+ket\s+qua|xem\s+ket\s+qua|ket\s+qua\s+xo\s+so|search\s+|kiem\s+)/.test(
+
+  const explicitWebSearch =
+    hasExplicitWebDirective ||
+    /^(?:ok\s+tro\s+ly[,\s]+|hey\s+vi\s+luong[,\s]+)?(?:hay\s+|vui long\s+)?(?:tim|tra cuu|mo|xem)\s+(?:tren\s+)?(?:web|google|youtube|trang web|website|mang)\b/.test(
+      norm
+    ) ||
+    /\b(?:tren web|tren google|tren youtube|trang web|website)\b/.test(norm);
+
+  const startsWithShoppingVerb =
+    /^(?:ok\s+tro\s+ly[,\s]+|hey\s+vi\s+luong[,\s]+)?(?:hay\s+|vui long\s+)?(?:tim mua|goi y noi ban|goi y mua|goi y cho ban|goi y san pham|can mua|muon mua|kiem mua|mua\s+)/.test(
       norm
     );
+
   const mentionsShoppingOrWeb =
+    startsWithShoppingVerb ||
     norm.includes('noi ban') ||
     norm.includes('cho ban') ||
+    norm.includes('cho nao ban') ||
     norm.includes('cua hang ban') ||
     norm.includes('shop ban') ||
     norm.includes('website ban') ||
     norm.includes('trang web ban') ||
     norm.includes('web ban') ||
     norm.includes('mua o dau') ||
-    Boolean(mentionedSource && (startsWithSearch || norm.includes('mua ') || norm.includes('xem ')));
+    norm.includes('ban o dau') ||
+    Boolean(
+      mentionedSource &&
+        mentionedSource !== 'all' &&
+        (norm.includes('tim') ||
+          norm.includes('mua') ||
+          norm.includes('xem') ||
+          norm.includes('goi y') ||
+          norm.includes('tra'))
+    ) ||
+    isStandaloneProductShoppingPhrase(norm);
 
-  if (startsWithSearch || mentionsShoppingOrWeb || wantsReadResult) {
+  if (explicitWebSearch || mentionsShoppingOrWeb || wantsReadResult) {
     const { filters, cleanedText } = extractPriceRangeAndSort(trimmed);
     const query = cleanSearchQuery(cleanedText).replace(/^đọc\s+/i, '').trim();
     if (!query || query.length < 2) return null;
 
-    const informational = !mentionedSource && !mentionsShoppingOrWeb && isInformationalWebQuery(query);
-    const targetSource: BrowserSourceId = mentionedSource || (informational ? 'web' : 'all');
+    const informational =
+      !mentionedSource && !mentionsShoppingOrWeb && isInformationalWebQuery(query);
+    const targetSource: BrowserSourceId =
+      mentionedSource || (informational || explicitWebSearch ? (mentionsShoppingOrWeb ? 'all' : 'web') : 'all');
     const sourceLabel = getSourceLabel(targetSource, customSources);
     const filterNotes = describeActiveFilters({
       sort: filters.sort || 'relevance',
@@ -1165,13 +1312,14 @@ export function parseAssistantBrowserAction(
       targetSource === 'sendo' ||
       targetSource.startsWith('custom:');
 
-    const speechReply = informational
-      ? wantsReadResult
-        ? `Đang tra cứu Google cho "${query}" để đọc kết quả thực tế cho anh.`
-        : `Đang tìm "${query}" trên Web (Google) ngay trong trình duyệt trợ lý.`
-      : isEcommerceTab
-        ? `Đang mở trang tìm kiếm công khai của ${sourceLabel} cho "${query}"${filterPhrase} ngay trong trình duyệt nội bộ.`
-        : `Đang tìm "${query}"${filterPhrase} trên ${sourceLabel} ngay trong trình duyệt trợ lý. Anh có thể chuyển từng tab Shopee, TikTok Shop, Lazada, Tiki, Sendo, Web hoặc YouTube để xem.`;
+    const speechReply =
+      informational || (explicitWebSearch && !mentionsShoppingOrWeb)
+        ? wantsReadResult
+          ? `Đang tra cứu Google cho "${query}" tại tab Web để đọc kết quả thực tế cho anh.`
+          : `Đang mở tìm kiếm "${query}" tại tab Web.`
+        : isEcommerceTab
+          ? `Đang mở trang tìm kiếm ${sourceLabel} cho "${query}"${filterPhrase} tại tab Web.`
+          : `Đang mở tìm kiếm "${query}"${filterPhrase} tại tab Web theo từng sàn Shopee, TikTok Shop, Lazada, Tiki, Sendo.`;
 
     return {
       type: 'search',
@@ -1180,7 +1328,10 @@ export function parseAssistantBrowserAction(
       filters,
       autoSpeak: wantsReadResult,
       speechReply,
-      actionLabel: informational ? `Tra Web: "${query}"` : `Tìm "${query}" · ${sourceLabel}`,
+      actionLabel:
+        informational || (explicitWebSearch && !mentionsShoppingOrWeb)
+          ? `Tra Web: "${query}"`
+          : `Tìm "${query}" · ${sourceLabel}`,
     };
   }
 

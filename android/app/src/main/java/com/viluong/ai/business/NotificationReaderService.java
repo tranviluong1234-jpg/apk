@@ -1,5 +1,6 @@
 package com.viluong.ai.business;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.app.Person;
@@ -8,11 +9,15 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.media.AudioManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Parcelable;
+import android.provider.ContactsContract;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
@@ -71,24 +76,12 @@ public class NotificationReaderService extends NotificationListenerService {
 
     // Deduplication cache: key = notifId + "|" + text -> timestamp. Expired after 3 seconds.
     private final ConcurrentHashMap<String, Long> recentMessageCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> activeIncomingCalls = new ConcurrentHashMap<>();
+    private final Set<String> activeCallNotifKeys = ConcurrentHashMap.newKeySet();
     private Handler mainHandler;
 
     public static boolean isListenerConnected() {
         return listenerConnected && activeInstance != null;
-    }
-
-    public static boolean isNotificationAccessGranted(Context context) {
-        if (context == null) return false;
-        try {
-            String flat = android.provider.Settings.Secure.getString(
-                context.getContentResolver(),
-                "enabled_notification_listeners"
-            );
-            ComponentName cn = new ComponentName(context, NotificationReaderService.class);
-            return flat != null && flat.contains(cn.flattenToString());
-        } catch (Exception ignored) {
-            return false;
-        }
     }
 
     public static void ensureRebindIfPermitted(Context context) {
@@ -156,6 +149,15 @@ public class NotificationReaderService extends NotificationListenerService {
         activeInstance = this;
         listenerConnected = true;
         Log.i(TAG, "NotificationListenerService connected");
+        NativeDiagnostics.record(
+            this,
+            "notification_reader",
+            "NotificationReaderService.onListenerConnected",
+            "listener_connected",
+            "INFO",
+            "NotificationListenerService connected and ready.",
+            ""
+        );
         ensureForegroundServiceAlive(this);
         AudioCoordinator coordinator = AudioCoordinator.getInstance(this);
         coordinator.refreshTtsConfigFromPrefs();
@@ -166,6 +168,15 @@ public class NotificationReaderService extends NotificationListenerService {
     public void onListenerDisconnected() {
         listenerConnected = false;
         Log.w(TAG, "NotificationListenerService disconnected - requesting rebind");
+        NativeDiagnostics.record(
+            this,
+            "notification_reader",
+            "NotificationReaderService.onListenerDisconnected",
+            "listener_disconnected",
+            "WARN",
+            "NotificationListenerService disconnected — requesting rebind.",
+            "NLS_DISCONNECTED"
+        );
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
                 requestRebind(new ComponentName(this, NotificationReaderService.class));
@@ -536,6 +547,230 @@ public class NotificationReaderService extends NotificationListenerService {
         return list;
     }
 
+    private boolean isCallNotification(String pkg, Notification notification) {
+        if (notification == null) return false;
+        if (Notification.CATEGORY_CALL.equals(notification.category)) {
+            return true;
+        }
+        String lower = pkg != null ? pkg.toLowerCase(Locale.ROOT) : "";
+        return lower.contains("incallui")
+            || lower.contains("dialer")
+            || "com.android.phone".equals(lower)
+            || "com.android.server.telecom".equals(lower);
+    }
+
+    private String resolveContactDisplayName(String phoneOrRaw) {
+        if (phoneOrRaw == null) return "";
+        String digits = phoneOrRaw.replaceAll("[^0-9+]", "");
+        if (digits.length() < 7) return "";
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return "";
+        }
+        Uri uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(digits));
+        try (Cursor cursor = getContentResolver().query(
+            uri,
+            new String[]{ContactsContract.PhoneLookup.DISPLAY_NAME},
+            null,
+            null,
+            null
+        )) {
+            if (cursor != null && cursor.moveToFirst()) {
+                String name = cursor.getString(0);
+                if (name != null && !name.trim().isEmpty()) {
+                    return name.trim();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    private boolean isPhoneNumberLike(String val) {
+        if (val == null) return false;
+        String stripped = val.replaceAll("[\\s\\-().+]", "");
+        return stripped.length() >= 7 && stripped.matches("\\d+");
+    }
+
+    private String formatPhoneDigitsForSpeech(String raw) {
+        String digits = raw != null ? raw.replaceAll("[^0-9]", "") : "";
+        if (digits.isEmpty()) return raw != null ? raw : "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < digits.length(); i++) {
+            if (i > 0) sb.append(' ');
+            sb.append(digits.charAt(i));
+        }
+        return sb.toString();
+    }
+
+    private void handleIncomingCallNotification(StatusBarNotification sbn, String pkg, Notification notification) {
+        AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        int audioMode = am != null ? am.getMode() : AudioManager.MODE_NORMAL;
+        if (audioMode == AudioManager.MODE_IN_CALL || audioMode == AudioManager.MODE_IN_COMMUNICATION) {
+            AudioCoordinator.getInstance(this).stopIncomingCallAnnouncement();
+            return;
+        }
+
+        Bundle extras = notification.extras;
+        if (extras != null && extras.getBoolean(Notification.EXTRA_USES_CHRONOMETER, false)) {
+            AudioCoordinator.getInstance(this).stopIncomingCallAnnouncement();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 31 && extras != null && extras.containsKey("android.callType")) {
+            int callType = extras.getInt("android.callType", -1);
+            // CallStyle.CALL_TYPE_INCOMING == 1, CALL_TYPE_ONGOING == 2, CALL_TYPE_SCREENING == 3
+            if (callType != -1 && callType != 1) {
+                if (callType == 2) {
+                    AudioCoordinator.getInstance(this).stopIncomingCallAnnouncement();
+                }
+                return;
+            }
+        }
+
+        ExtractedContent content = extractNotificationContent(notification);
+        String callerRaw = "";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && extras != null) {
+            try {
+                Person callPerson = extras.getParcelable("android.callPerson");
+                if (callPerson != null && callPerson.getName() != null) {
+                    callerRaw = callPerson.getName().toString().trim();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (callerRaw.isEmpty()) {
+            callerRaw = content.sender != null ? content.sender.trim() : "";
+        }
+        String body = content.message != null ? content.message.trim() : "";
+        String combinedNoAccent = stripAccentsLower(callerRaw + " " + body);
+
+        // Skip connected / outgoing / tap-to-return-to-call indicators
+        if (combinedNoAccent.contains("dang trong cuoc goi")
+            || combinedNoAccent.contains("ongoing call")
+            || combinedNoAccent.contains("quay lai cuoc goi")
+            || combinedNoAccent.contains("return to call")
+            || combinedNoAccent.contains("ket thuc cuoc goi")
+            || combinedNoAccent.contains("cuoc goi di")
+            || combinedNoAccent.contains("outgoing call")
+            || combinedNoAccent.contains("dang ket noi")
+            || combinedNoAccent.matches(".*\\b\\d{1,2}:\\d{2}\\b.*")) {
+            return;
+        }
+
+        boolean hasAnswerOrDeclineAction = false;
+        if (notification.actions != null && notification.actions.length >= 2) {
+            StringBuilder actBuf = new StringBuilder();
+            for (Notification.Action act : notification.actions) {
+                if (act != null && act.title != null) {
+                    actBuf.append(' ').append(act.title.toString());
+                }
+            }
+            String acts = stripAccentsLower(actBuf.toString());
+            if ((acts.contains("tra loi") || acts.contains("nghe") || acts.contains("nhan") || acts.contains("chap nhan")
+                || acts.contains("answer") || acts.contains("accept"))
+                && (acts.contains("tu choi") || acts.contains("huy") || acts.contains("decline") || acts.contains("reject"))) {
+                hasAnswerOrDeclineAction = true;
+            }
+        }
+
+        boolean hasIncomingKeyword = combinedNoAccent.contains("cuoc goi den")
+            || combinedNoAccent.contains("incoming call")
+            || combinedNoAccent.contains("dang goi cho ban")
+            || combinedNoAccent.contains("is calling")
+            || combinedNoAccent.contains("calling you");
+
+        boolean isRinging = (audioMode == AudioManager.MODE_RINGTONE) || hasAnswerOrDeclineAction || hasIncomingKeyword;
+        if (!isRinging) {
+            return;
+        }
+
+        Set<String> disabled = loadDisabledPackages();
+        if (disabled.contains(pkg)) return;
+
+        // Clean generic call status strings so we isolate the caller name/number
+        String candidateCaller = callerRaw;
+        if (candidateCaller.isEmpty() || "Thông báo".equals(candidateCaller)
+            || stripAccentsLower(candidateCaller).equals("cuoc goi den")
+            || stripAccentsLower(candidateCaller).equals("incoming call")) {
+            candidateCaller = body;
+        }
+        String resolvedName = "";
+        if (isPhoneNumberLike(candidateCaller)) {
+            resolvedName = resolveContactDisplayName(candidateCaller);
+        } else if (isPhoneNumberLike(body)) {
+            resolvedName = resolveContactDisplayName(body);
+        }
+
+        String callerDisplay;
+        String spokenCaller;
+        if (!resolvedName.isEmpty()) {
+            callerDisplay = resolvedName + " (" + candidateCaller + ")";
+            spokenCaller = resolvedName;
+        } else if (isPhoneNumberLike(candidateCaller)) {
+            callerDisplay = candidateCaller;
+            spokenCaller = "số " + formatPhoneDigitsForSpeech(candidateCaller);
+        } else if (!candidateCaller.isEmpty()
+            && !"Thông báo".equals(candidateCaller)
+            && !stripAccentsLower(candidateCaller).equals("cuoc goi den")
+            && !stripAccentsLower(candidateCaller).equals("incoming call")) {
+            callerDisplay = candidateCaller;
+            spokenCaller = candidateCaller;
+        } else {
+            callerDisplay = "Cuộc gọi đến";
+            spokenCaller = "";
+        }
+
+        long now = System.currentTimeMillis();
+        Iterator<Map.Entry<String, Long>> it = activeIncomingCalls.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Long> e = it.next();
+            if (e.getValue() == null || (now - e.getValue()) > 25000L) {
+                it.remove();
+            }
+        }
+        String callSig = pkg + "|" + stripAccentsLower(callerDisplay);
+        Long prevCallTs = activeIncomingCalls.get(callSig);
+        if (prevCallTs != null && (now - prevCallTs) < 25000L) {
+            if (sbn.getKey() != null) activeCallNotifKeys.add(sbn.getKey());
+            return;
+        }
+        activeIncomingCalls.put(callSig, now);
+        if (sbn.getKey() != null) activeCallNotifKeys.add(sbn.getKey());
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String readMode = prefs.getString(KEY_READ_MODE, "selected");
+        boolean ttsEnabled = prefs.getBoolean(KEY_TTS_ENABLED, true) && !"off".equals(readMode);
+        boolean willSpeakNative = ttsEnabled && !shouldSuppressSpeechForDnd(this);
+
+        String spoken = spokenCaller.isEmpty()
+            ? "Có cuộc gọi đến"
+            : ("Có cuộc gọi đến từ " + spokenCaller);
+
+        String appName = "Cuộc gọi đến";
+        int notifId = sbn.getId();
+        long postTime = sbn.getPostTime() > 0 ? sbn.getPostTime() : now;
+        String uniqueKey = pkg + "|call|" + notifId + "|" + postTime + "|" + callerDisplay;
+        String timeStr = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date(postTime));
+        String logLine = "Đã nhận thông báo: " + appName + " - " + callerDisplay + " - " + timeStr;
+        Log.i(TAG, logLine);
+
+        recordRecentNotification(uniqueKey, notifId, postTime, pkg, appName, callerDisplay, "Cuộc gọi đến", logLine, spoken);
+        ViLuongBridgePlugin.emitNotificationEvent(
+            uniqueKey,
+            notifId,
+            postTime,
+            pkg,
+            appName,
+            callerDisplay,
+            "Cuộc gọi đến",
+            logLine,
+            willSpeakNative
+        );
+
+        if (willSpeakNative) {
+            AudioCoordinator.getInstance(this).enqueueIncomingCallSpeech(spoken);
+        }
+    }
+
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         if (sbn == null || sbn.getNotification() == null) return;
@@ -543,7 +778,17 @@ public class NotificationReaderService extends NotificationListenerService {
         if (pkg == null || pkg.equals(getPackageName())) return;
 
         Notification notification = sbn.getNotification();
-        // Skip persistent ongoing foreground service / active call bars
+        if (Notification.CATEGORY_TRANSPORT.equals(notification.category)
+            || Notification.CATEGORY_SERVICE.equals(notification.category)) {
+            return;
+        }
+
+        if (isCallNotification(pkg, notification)) {
+            handleIncomingCallNotification(sbn, pkg, notification);
+            return;
+        }
+
+        // Skip persistent ongoing foreground service / non-call active bars
         if ((notification.flags & Notification.FLAG_ONGOING_EVENT) != 0) return;
         if ((notification.flags & Notification.FLAG_FOREGROUND_SERVICE) != 0) return;
 
@@ -581,7 +826,18 @@ public class NotificationReaderService extends NotificationListenerService {
         } else {
             matchesMode = isPackageMonitored(pkg, monitored, disabled);
         }
-        if (!matchesMode) return;
+        if (!matchesMode) {
+            NativeDiagnostics.record(
+                this,
+                "notification_reader",
+                "NotificationReaderService.onNotificationPosted",
+                "notification_skipped",
+                "INFO",
+                "Skipped notification from " + appName + " (" + pkg + "): readMode=" + readMode + " does not match.",
+                "SKIP_MODE_FILTER"
+            );
+            return;
+        }
 
         long now = System.currentTimeMillis();
         int notifId = sbn.getId();
@@ -614,11 +870,14 @@ public class NotificationReaderService extends NotificationListenerService {
         String logLine = "Đã nhận thông báo: " + appName + " - " + displayContent + " - " + timeStr;
         Log.i(TAG, logLine);
 
-        String spoken = "Thông báo từ " + appName + ". " + sender + ": " + message;
+        String spoken = (!sender.isEmpty() && !"Thông báo".equals(sender) && !sender.equals(appName))
+            ? ("Thông báo từ " + appName + ". " + sender + ": " + message)
+            : ("Thông báo từ " + appName + ". " + message);
         recordRecentNotification(uniqueKey, notifId, postTime, pkg, appName, sender, message, logLine, spoken);
 
         boolean ttsEnabled = prefs.getBoolean(KEY_TTS_ENABLED, true) && !"off".equals(readMode);
-        boolean willSpeakNative = ttsEnabled && !shouldSuppressSpeechForDnd(this);
+        boolean suppressedByDnd = shouldSuppressSpeechForDnd(this);
+        boolean willSpeakNative = ttsEnabled && !suppressedByDnd;
 
         // Emit to WebView/JS immediately in parallel whether app is foreground, background, or locked
         ViLuongBridgePlugin.emitNotificationEvent(
@@ -638,8 +897,44 @@ public class NotificationReaderService extends NotificationListenerService {
         if (willSpeakNative) {
             AudioCoordinator coordinator = AudioCoordinator.getInstance(this);
             coordinator.enqueueNotificationSpeech(spoken, coordinator.isReplayBatchActive());
-        } else if (ttsEnabled) {
+            NativeDiagnostics.record(
+                this,
+                "notification_reader",
+                "NotificationReaderService.enqueueNotificationSpeech",
+                "notification_tts_enqueued",
+                "INFO",
+                "Enqueued native TTS for " + appName + " (pkg=" + pkg + ", len=" + spoken.length() + ")",
+                ""
+            );
+        } else if (ttsEnabled && suppressedByDnd) {
             Log.i(TAG, "Skipped notification TTS because Android Do Not Disturb is active and override toggle is OFF.");
+            NativeDiagnostics.record(
+                this,
+                "notification_reader",
+                "NotificationReaderService.onNotificationPosted",
+                "notification_skipped_dnd",
+                "WARN",
+                "Skipped TTS for " + appName + ": Device DND is active & readDuringDnd=false.",
+                "SKIP_DND"
+            );
+        } else {
+            NativeDiagnostics.record(
+                this,
+                "notification_reader",
+                "NotificationReaderService.onNotificationPosted",
+                "notification_skipped_tts_off",
+                "INFO",
+                "Notification logged without TTS for " + appName + " (ttsEnabled=" + ttsEnabled + ", readMode=" + readMode + ").",
+                "SKIP_TTS_OFF"
+            );
+        }
+    }
+
+    @Override
+    public void onNotificationRemoved(StatusBarNotification sbn) {
+        super.onNotificationRemoved(sbn);
+        if (sbn != null && sbn.getKey() != null && activeCallNotifKeys.remove(sbn.getKey())) {
+            AudioCoordinator.getInstance(this).stopIncomingCallAnnouncement();
         }
     }
 
@@ -647,6 +942,9 @@ public class NotificationReaderService extends NotificationListenerService {
     public void onDestroy() {
         listenerConnected = false;
         activeInstance = null;
+        if (mainHandler != null) {
+            mainHandler.removeCallbacksAndMessages(null);
+        }
         super.onDestroy();
     }
 }

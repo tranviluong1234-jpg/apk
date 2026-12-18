@@ -379,10 +379,6 @@ class AudioTaskManager {
   private lastListeningTingAtMs = 0;
   private notificationPaused = false;
   private inExternalApp = false;
-  private tingEnabledPolicy = true;
-  private assistantEnabledPolicy = true;
-  private micPausedPolicy = false;
-  private pocketPausedPolicy = false;
 
   private activeMediaKind: MediaKind | null = null;
   private mediaPlaying = false;
@@ -595,25 +591,9 @@ class AudioTaskManager {
     });
   }
 
-  setTingPolicy(patch: {
-    tingEnabled?: boolean;
-    assistantEnabled?: boolean;
-    micPaused?: boolean;
-    pocketPaused?: boolean;
-  }): void {
-    if (typeof patch.tingEnabled === 'boolean') this.tingEnabledPolicy = patch.tingEnabled;
-    if (typeof patch.assistantEnabled === 'boolean') this.assistantEnabledPolicy = patch.assistantEnabled;
-    if (typeof patch.micPaused === 'boolean') this.micPausedPolicy = patch.micPaused;
-    if (typeof patch.pocketPaused === 'boolean') this.pocketPausedPolicy = patch.pocketPaused;
-  }
-
   canPlayListeningTing(reason = 'mic_activated'): boolean {
     if (
       !reason ||
-      !this.tingEnabledPolicy ||
-      !this.assistantEnabledPolicy ||
-      this.micPausedPolicy ||
-      this.pocketPausedPolicy ||
       this.isAlertTtsSpeaking ||
       this.isAssistantSpeaking ||
       this.isNotificationSpeaking ||

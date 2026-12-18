@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160">
+  <defs>
+    <linearGradient id="bgNoodle" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+  </defs>
+  <rect width="160" height="160" rx="28" fill="url(#bgNoodle)"/>
+  <line x1="94" y1="30" x2="128" y2="66" stroke="#fde68a" stroke-width="5" stroke-linecap="round"/>
+  <line x1="108" y1="26" x2="132" y2="58" stroke="#fef08a" stroke-width="4.5" stroke-linecap="round"/>
+  <ellipse cx="78" cy="76" rx="44" ry="14" fill="#ffffff"/>
+  <ellipse cx="78" cy="76" rx="36" ry="9" fill="#fef08a"/>
+  <path d="M34 78 C36 112,56 126,78 126 C100 126,120 112,122 78 Z" fill="#ffffff" stroke="#a7f3d0" stroke-width="3.5"/>
+  <path d="M56 76 Q68 62 82 76 T104 76" fill="none" stroke="#ea580c" stroke-width="4" stroke-linecap="round"/>
+  <rect x="60" y="126" width="36" height="8" rx="4" fill="#d1fae5"/>
+</svg>

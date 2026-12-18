@@ -44,8 +44,6 @@ public final class MediaPlaybackManager {
     public static final String ACTION_MEDIA_PREV = "com.viluong.ai.business.MEDIA_PREV";
     public static final String ACTION_MEDIA_STOP = "com.viluong.ai.business.MEDIA_STOP";
 
-    private static final long FOCUS_LOSS_GRACE_MS = 1200L;
-
     private static volatile MediaPlaybackManager instance;
 
     private final Context appContext;
@@ -65,37 +63,32 @@ public final class MediaPlaybackManager {
     private volatile long currentPositionMs = 0L;
     private volatile boolean canSkipPrev = false;
     private volatile boolean canSkipNext = false;
-    private volatile long lastPlaybackStartAtMs = 0L;
     private AudioFocusRequest mediaAudioFocusRequest;
     private PowerManager.WakeLock mediaWakeLock;
     private WifiManager.WifiLock mediaWifiLock;
     private volatile boolean hasMediaAudioFocus = false;
-    private AudioManager.OnAudioFocusChangeListener mediaFocusListener;
+    private final AudioManager.OnAudioFocusChangeListener mediaFocusListener = focusChange -> {
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+            hasMediaAudioFocus = false;
+            if (sessionActive && playing) {
+                NativeDiagnostics.record(
+                    appContext,
+                    "media_background",
+                    "MediaPlaybackManager.audioFocus",
+                    "audio_focus_loss",
+                    "WARN",
+                    "Received permanent AUDIOFOCUS_LOSS — pausing media playback.",
+                    "AUDIOFOCUS_LOSS"
+                );
+                dispatchActionToJs("pause", -1L);
+            }
+        } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+            hasMediaAudioFocus = true;
+        }
+    };
 
     private MediaPlaybackManager(Context context) {
         this.appContext = context.getApplicationContext();
-        this.mediaFocusListener = focusChange -> {
-            if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
-                hasMediaAudioFocus = false;
-                long sinceStart = SystemClock.elapsedRealtime() - lastPlaybackStartAtMs;
-                if (sessionActive && playing && sinceStart > FOCUS_LOSS_GRACE_MS) {
-                    NativeDiagnostics.record(
-                        appContext,
-                        "media_background",
-                        "MediaPlaybackManager.audioFocus",
-                        "audio_focus_loss",
-                        "WARN",
-                        "Received permanent AUDIOFOCUS_LOSS — pausing media playback.",
-                        "AUDIOFOCUS_LOSS"
-                    );
-                    dispatchActionToJs("pause", -1L);
-                } else if (sessionActive && playing) {
-                    mainHandler.postDelayed(this::requestMediaAudioFocusOnMain, 250L);
-                }
-            } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
-                hasMediaAudioFocus = true;
-            }
-        };
         mainHandler.post(this::ensureSessionAndChannelOnMain);
     }
 
@@ -197,7 +190,7 @@ public final class MediaPlaybackManager {
 
     public void dispatchActionToJs(String action, long seekMs) {
         if (action == null || action.isEmpty()) return;
-        ViLuongBridgePlugin.emitMediaSessionAction(action, currentChannelKind, seekMs);
+        ViLuongBridgePlugin.emitNativeMediaAction(action, currentChannelKind, seekMs);
     }
 
     public void handleNotificationAction(String action) {
@@ -277,9 +270,6 @@ public final class MediaPlaybackManager {
             }
 
             if (playing) {
-                if (!prevPlaying) {
-                    lastPlaybackStartAtMs = SystemClock.elapsedRealtime();
-                }
                 requestMediaAudioFocusOnMain();
                 acquireMediaLocksOnMain();
                 if (!prevPlaying) {
@@ -419,7 +409,6 @@ public final class MediaPlaybackManager {
         boolean wasActive = sessionActive;
         sessionActive = false;
         playing = false;
-        lastPlaybackStartAtMs = 0L;
         currentTitle = "";
         currentArtist = "";
         currentPositionMs = 0L;

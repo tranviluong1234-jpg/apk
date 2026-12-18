@@ -51,48 +51,54 @@ public class ViLuongVoiceInteractionSession extends VoiceInteractionSession {
             ? FloatingBubbleService.startWakeSession(ctx, prefilledQuery, locked, "system_assist")
             : 0L;
 
-        // If unlocked and overlay bubble is active over the user's current app, stay right there without forcing app switch.
-        if (locked || !hasOverlay) {
-            Intent wakeIntent = new Intent(ctx, MainActivity.class);
-            wakeIntent.putExtra(MainActivity.EXTRA_LOCK_SCREEN_WAKE, true);
-            wakeIntent.putExtra(MainActivity.EXTRA_WAKE_WORD_DETECTED, !hasOverlay);
-            wakeIntent.putExtra(MainActivity.EXTRA_SKIP_AUTO_LISTEN, hasOverlay);
-            wakeIntent.putExtra(MainActivity.EXTRA_WAKE_SESSION_ID, sessionId);
-            wakeIntent.putExtra(MainActivity.EXTRA_ASSISTANT_TRIGGER, "system_assist");
-            if (!prefilledQuery.isEmpty()) {
-                wakeIntent.putExtra(MainActivity.EXTRA_WAKE_REMAINDER, prefilledQuery);
-            }
-            wakeIntent.addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK
-                    | Intent.FLAG_ACTIVITY_SINGLE_TOP
-                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
-            );
-
-            boolean launched = false;
-            try {
-                if (locked) {
-                    startVoiceActivity(wakeIntent);
-                } else {
-                    startAssistantActivity(wakeIntent);
+        // Overlay 3D bubble handles both unlocked-over-app and lock-screen sessions cleanly without pushing MainActivity over keyguard.
+        if (!hasOverlay) {
+            if (locked) {
+                FloatingBubbleService.postWakeTapNotification(
+                    ctx,
+                    prefilledQuery,
+                    "Cấp quyền bong bóng nổi để dùng Trợ lý Vĩ Lương trên màn hình khóa"
+                );
+                AiForegroundService.setWakeListenerPaused(false);
+            } else {
+                Intent wakeIntent = new Intent(ctx, MainActivity.class);
+                wakeIntent.putExtra(MainActivity.EXTRA_LOCK_SCREEN_WAKE, false);
+                wakeIntent.putExtra(MainActivity.EXTRA_WAKE_WORD_DETECTED, true);
+                wakeIntent.putExtra(MainActivity.EXTRA_SKIP_AUTO_LISTEN, false);
+                wakeIntent.putExtra(MainActivity.EXTRA_WAKE_SESSION_ID, sessionId);
+                wakeIntent.putExtra(MainActivity.EXTRA_ASSISTANT_TRIGGER, "system_assist");
+                if (!prefilledQuery.isEmpty()) {
+                    wakeIntent.putExtra(MainActivity.EXTRA_WAKE_REMAINDER, prefilledQuery);
                 }
-                launched = true;
-            } catch (Throwable ignored) {
-                launched = false;
-            }
+                wakeIntent.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                );
 
-            if (!launched) {
+                boolean launched = false;
                 try {
-                    ctx.startActivity(wakeIntent);
-                } catch (Exception ignored) {
+                    startAssistantActivity(wakeIntent);
+                    launched = true;
+                } catch (Throwable ignored) {
+                    launched = false;
                 }
-            }
 
-            ViLuongBridgePlugin.emitLockScreenWakeEvent(
-                locked,
-                !hasOverlay,
-                prefilledQuery,
-                "system_assist"
-            );
+                if (!launched) {
+                    try {
+                        ctx.startActivity(wakeIntent);
+                    } catch (Exception ignored) {
+                        AiForegroundService.setWakeListenerPaused(false);
+                    }
+                }
+
+                ViLuongBridgePlugin.emitLockScreenWakeEvent(
+                    false,
+                    true,
+                    prefilledQuery,
+                    "system_assist"
+                );
+            }
         }
 
         // Close the empty VoiceInteractionSession scrim so the bubble or MainActivity receives all touches.

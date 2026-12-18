@@ -41,7 +41,8 @@ import {
 } from '../services/mediaPlayerStore';
 import { openMediaExternalOption } from '../services/mediaSearchService';
 import { showFloatingToast } from '../services/toastBus';
-import { openDeepLink } from '../utils/assistantEngine';
+import { openDeepLink, resolvePlaceCardImage } from '../utils/assistantEngine';
+import { sanitizePhoneForDial } from '../utils/capacitorBridge';
 import { registerBackModalHandler } from '../utils/backNavigation';
 import {
   AssistantMiniBrowser,
@@ -75,6 +76,7 @@ interface TabWebProps {
   miniBrowserRef: React.RefObject<AssistantMiniBrowserHandle | null>;
   activeEmbed: ActiveEmbedState | null;
   onSetActiveEmbed: React.Dispatch<React.SetStateAction<ActiveEmbedState | null>>;
+  onWakeWordToAssistant?: (remainder?: string) => void;
 }
 
 const AUTO_HIDE_AFTER_END_MS = 10_000;
@@ -87,6 +89,7 @@ export const TabWeb: React.FC<TabWebProps> = ({
   miniBrowserRef,
   activeEmbed,
   onSetActiveEmbed,
+  onWakeWordToAssistant,
 }) => {
   const [playerState, setPlayerState] = useState<MediaPlayerState>(() =>
     getMediaPlayerState()
@@ -373,8 +376,9 @@ export const TabWeb: React.FC<TabWebProps> = ({
     };
   }, [playerState.video.currentTrack?.id]);
 
-  // Poll playback position & duration for Video seek bar
+  // Poll playback position & duration for Video seek bar ONLY while actively playing
   useEffect(() => {
+    if (!playerState.video.isPlaying || !playerState.video.currentTrack) return;
     const timer = window.setInterval(() => {
       const track = activeVideoTrackRef.current;
       if (!track || !videoYtPlayerRef.current || !videoYtReadyRef.current) return;
@@ -392,7 +396,7 @@ export const TabWeb: React.FC<TabWebProps> = ({
       }
     }, 450);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [playerState.video.isPlaying, playerState.video.currentTrack?.id]);
 
   // Subscribe to Video channel commands ONLY
   useEffect(() => {
@@ -864,11 +868,20 @@ export const TabWeb: React.FC<TabWebProps> = ({
       {/* ======================== 3. BẢN ĐỒ TÌM ĐƯỜNG GOOGLE MAPS VỚI GPS THỰC ======================== */}
       {activeEmbed && (
         <div
-          className={`app-card overflow-hidden flex flex-col transition-all duration-300 ${
-            activeEmbed.expanded ? 'min-h-[calc(100dvh-180px)]' : 'min-h-[320px]'
+          className={`app-card overflow-hidden flex flex-col ${
+            activeEmbed.expanded && isTabActive
+              ? 'fixed inset-x-0 top-0 bottom-[calc(82px+env(safe-area-inset-bottom,0px))] lg:bottom-0 z-[37] rounded-none border-x-0'
+              : activeEmbed.expanded
+                ? 'min-h-[calc(100dvh-180px)]'
+                : 'min-h-[320px]'
           }`}
+          style={
+            activeEmbed.expanded && isTabActive
+              ? { paddingTop: 'max(0.45rem, env(safe-area-inset-top, 0px))' }
+              : undefined
+          }
         >
-          <div className="px-4 py-2.5 border-b border-white/40 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="px-3.5 py-2 border-b border-white/40 flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <Icon3D
                 name={activeEmbed.type === 'youtube' ? 'music' : 'address'}
@@ -896,13 +909,13 @@ export const TabWeb: React.FC<TabWebProps> = ({
                     activeEmbed.externalUrl
                   )
                 }
-                className="btn-glass-3d min-h-[34px] px-3 text-[11px] font-extrabold flex items-center gap-1 cursor-pointer"
+                className="btn-glass-3d min-h-[34px] px-2.5 text-[11px] font-extrabold flex items-center gap-1 cursor-pointer"
               >
                 <MapPin className="w-3.5 h-3.5" />
                 <span>
                   {activeEmbed.type === 'youtube'
-                    ? 'Mở bằng app YouTube'
-                    : 'Mở app Google Maps'}
+                    ? 'Mở app YouTube'
+                    : 'Mở Google Maps'}
                 </span>
               </button>
               <button
@@ -912,9 +925,15 @@ export const TabWeb: React.FC<TabWebProps> = ({
                     prev ? { ...prev, expanded: !prev.expanded } : null
                   )
                 }
-                className="btn-glass-secondary min-h-[34px] px-2.5 text-[11px] font-bold cursor-pointer"
+                aria-label={activeEmbed.expanded ? 'Thu gọn bản đồ' : 'Mở rộng bản đồ toàn màn hình'}
+                className="btn-glass-secondary min-h-[34px] px-2.5 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
               >
-                {activeEmbed.expanded ? 'Thu gọn' : 'Toàn màn hình'}
+                {activeEmbed.expanded ? (
+                  <Minimize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5" />
+                )}
+                <span>{activeEmbed.expanded ? 'Thu gọn' : 'Toàn màn hình'}</span>
               </button>
               <button
                 type="button"
@@ -935,7 +954,7 @@ export const TabWeb: React.FC<TabWebProps> = ({
                 allowFullScreen
                 className={`w-full border-0 bg-white ${
                   activeEmbed.placeCards
-                    ? 'h-64 sm:h-72 shrink-0'
+                    ? 'h-56 sm:h-64 shrink-0'
                     : activeEmbed.expanded
                       ? 'flex-1 min-h-[60vh]'
                       : 'h-64'
@@ -945,15 +964,32 @@ export const TabWeb: React.FC<TabWebProps> = ({
 
             {activeEmbed.placeCards && activeEmbed.placeCards.length > 0 && (
               <div className="p-3 space-y-2.5 overflow-y-auto">
-                {activeEmbed.placeCards.map((place, idx) => (
+                {activeEmbed.placeCards.map((place, idx) => {
+                  const fallbackPlaceImg = resolvePlaceCardImage(
+                    place.name,
+                    activeEmbed.title,
+                    idx
+                  );
+                  const placeThumbSrc =
+                    place.image && !place.image.includes('vl_business_logo')
+                      ? place.image
+                      : fallbackPlaceImg;
+
+                  return (
                   <div
                     key={idx}
                     className="app-card-muted p-3 flex flex-col sm:flex-row gap-3"
                   >
                     <img
-                      src={place.image}
+                      src={placeThumbSrc}
                       alt={place.name}
-                      className="w-full sm:w-24 h-28 sm:h-24 rounded-2xl object-cover shrink-0 border border-white/70"
+                      onError={(e) => {
+                        const img = e.currentTarget;
+                        if (img.dataset.fallbackApplied === '1') return;
+                        img.dataset.fallbackApplied = '1';
+                        img.src = fallbackPlaceImg;
+                      }}
+                      className="w-full sm:w-24 h-28 sm:h-24 rounded-2xl object-cover shrink-0 border border-white/70 bg-slate-100 dark:bg-slate-800"
                     />
                     <div className="flex-1 min-w-0 space-y-1">
                       <p className="text-sm font-extrabold truncate">{place.name}</p>
@@ -977,9 +1013,18 @@ export const TabWeb: React.FC<TabWebProps> = ({
                         {place.phone && (
                           <button
                             type="button"
-                            onClick={() =>
-                              openDeepLink(`tel:${place.phone}`, `tel:${place.phone}`)
-                            }
+                            onClick={() => {
+                              const dial = sanitizePhoneForDial(place.phone || '');
+                              if (!dial) {
+                                showFloatingToast({
+                                  severity: 'warning',
+                                  title: 'Thiếu số điện thoại hợp lệ',
+                                  message: `Địa điểm "${place.name}" chưa có số điện thoại hợp lệ để gọi.`,
+                                });
+                                return;
+                              }
+                              openDeepLink(`tel:${dial}`, `tel:${dial}`);
+                            }}
                             className="btn-glass-secondary min-h-[30px] px-2.5 text-[11px] font-bold cursor-pointer"
                           >
                             Gọi
@@ -988,10 +1033,10 @@ export const TabWeb: React.FC<TabWebProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            const lat = activeEmbed.gpsCoords?.lat ?? 10.7626;
-                            const lon = activeEmbed.gpsCoords?.lon ?? 106.6022;
-                            const pad = 0.035;
-                            const dirUrl = `https://www.openstreetmap.org/export/embed.html?bbox=${(lon - pad).toFixed(4)}%2C${(lat - pad).toFixed(4)}%2C${(lon + pad).toFixed(4)}%2C${(lat + pad).toFixed(4)}&layer=mapnik&marker=${lat.toFixed(4)}%2C${lon.toFixed(4)}`;
+                            const originStr = activeEmbed.gpsCoords
+                              ? `${activeEmbed.gpsCoords.lat},${activeEmbed.gpsCoords.lon}`
+                              : 'Current+Location';
+                            const dirUrl = `https://maps.google.com/maps?saddr=${originStr}&daddr=${encodeURIComponent(place.directionsQuery)}&output=embed`;
                             onSetActiveEmbed({
                               type: 'maps_directions',
                               title: `Chỉ đường tới ${place.name}`,
@@ -1043,7 +1088,8 @@ export const TabWeb: React.FC<TabWebProps> = ({
                       </div>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1056,6 +1102,13 @@ export const TabWeb: React.FC<TabWebProps> = ({
         open={showMiniBrowser}
         isTabActive={isTabActive}
         fullScreenMode
+        hasBlockingOverlay={Boolean(activeEmbed)}
+        onBeforeManualSearch={() => {
+          stopMusic(true);
+          stopVideo(true);
+          onSetActiveEmbed(null);
+        }}
+        onWakeWordToAssistant={onWakeWordToAssistant}
         onClose={onCloseMiniBrowser}
         onStatusToast={(msg) =>
           showFloatingToast({

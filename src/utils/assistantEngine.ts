@@ -11,11 +11,12 @@ import {
   searchMachineCatalog,
   suggestMachineComboOffline,
 } from '../data/machineCatalog';
-import { getBridge, isNativeAndroid } from './capacitorBridge';
+import { getBridge, isNativeAndroid, nativeFetchLottery, nativeWebSearch } from './capacitorBridge';
 import { formatVND } from './format';
 import { osmReverseGeocode } from './osmRouting';
 import { loadServiceApiKeys } from '../services/serviceKeys';
 import { getApiBaseUrl, resolveApiUrl } from './aiDiagnostics';
+import { recordDiagnosticEvent } from '../services/systemDiagnostics';
 
 const ONLINE_API_TIMEOUT_MS = 15000;
 
@@ -726,32 +727,14 @@ function buildSoftTingWavUrl(): string {
 }
 
 let lastTingPlayedAtMs = 0;
+let globalTingEnabled = true;
 
-interface GlobalTingGuardState {
-  tingEnabled: boolean;
-  assistantEnabled: boolean;
-  micPaused: boolean;
-  pocketPaused: boolean;
+export function setGlobalTingEnabled(enabled: boolean): void {
+  globalTingEnabled = enabled !== false;
 }
 
-const globalTingGuardState: GlobalTingGuardState = {
-  tingEnabled: true,
-  assistantEnabled: true,
-  micPaused: false,
-  pocketPaused: false,
-};
-
-export function setGlobalTingGuardState(patch: Partial<GlobalTingGuardState>): void {
-  Object.assign(globalTingGuardState, patch);
-}
-
-export function canPlayAnyTingNow(): boolean {
-  return (
-    globalTingGuardState.tingEnabled &&
-    globalTingGuardState.assistantEnabled &&
-    !globalTingGuardState.micPaused &&
-    !globalTingGuardState.pocketPaused
-  );
+export function getGlobalTingEnabled(): boolean {
+  return globalTingEnabled;
 }
 
 export function playTingSound(
@@ -759,16 +742,43 @@ export function playTingSound(
   volumePercent = 70,
   reason = 'bắt đầu nghe'
 ): void {
-  if (!enabled || volumePercent <= 0) return;
-  if (!canPlayAnyTingNow()) return;
-  if (globalSelfAudioState.isSpeakingOutput) return;
+  if (!enabled || !globalTingEnabled || volumePercent <= 0) {
+    recordDiagnosticEvent({
+      module: 'audio_ting',
+      severity: 'debug',
+      code: 'TING_SUPPRESSED_OFF',
+      message: `Đã chặn tiếng Ting (${reason}) vì người dùng đang tắt hoặc âm lượng 0%.`,
+    });
+    return;
+  }
+  if (globalSelfAudioState.isSpeakingOutput) {
+    recordDiagnosticEvent({
+      module: 'audio_ting',
+      severity: 'debug',
+      code: 'TING_SUPPRESSED_TTS_ACTIVE',
+      message: `Bỏ qua tiếng Ting (${reason}) vì TTS đang phát.`,
+    });
+    return;
+  }
   const now = Date.now();
   if (now - lastTingPlayedAtMs < 2000) {
+    recordDiagnosticEvent({
+      module: 'audio_ting',
+      severity: 'debug',
+      code: 'TING_DEBOUNCED',
+      message: `Chống lặp tiếng Ting (${reason}) trong vòng 2 giây.`,
+    });
     return;
   }
   lastTingPlayedAtMs = now;
   try {
     console.log(`TING - ${reason}`);
+    recordDiagnosticEvent({
+      module: 'audio_ting',
+      severity: 'info',
+      code: 'TING_PLAYED',
+      message: `Phát tiếng Ting: ${reason}`,
+    });
     const audio = new Audio(buildSoftTingWavUrl());
     audio.volume = Math.max(0.01, Math.min(0.28, (volumePercent / 100) * 0.28));
     audio.play().catch(() => {});
@@ -856,6 +866,15 @@ export function buildShoppingItemsForProduct(productQuery: string): AssistantSho
       fallbackWeb: `https://www.tiktok.com/search?q=${q}`,
       badgeColor: '#111827',
     },
+    {
+      store: 'Sendo',
+      title: `${clean} — Sendo Shop Uy Tín`,
+      price: `Tham khảo từ ${refLow} — Mã giảm giá`,
+      image: '/src/assets/images/machine_postbed_sewing_1796673001911.jpg',
+      deepLink: `sendo://search?q=${q}`,
+      fallbackWeb: `https://www.sendo.vn/tim-kiem?q=${q}`,
+      badgeColor: '#E5101D',
+    },
   ];
 }
 
@@ -917,9 +936,16 @@ export function detectLocalIntent(
   if (
     lower.includes('mo tab') ||
     lower.includes('chuyen sang tab') ||
+    lower.includes('chuyen ve tab') ||
+    lower.includes('quay ve tab') ||
+    lower.includes('ve tab') ||
     lower.includes('vao tab') ||
     lower.includes('xem tab')
   ) {
+    if (lower.includes('web') || lower.includes('trinh duyet'))
+      return { kind: 'navigate_tab', tab: 'web', label: 'Web' };
+    if (lower.includes('tro ly') || lower.includes('assistant'))
+      return { kind: 'navigate_tab', tab: 'assistant', label: 'Trợ lý AI' };
     if (lower.includes('kho')) return { kind: 'navigate_tab', tab: 'inventory', label: 'Kho máy' };
     if (lower.includes('don')) return { kind: 'navigate_tab', tab: 'orders', label: 'Đơn hàng' };
     if (lower.includes('khach')) return { kind: 'navigate_tab', tab: 'customers', label: 'Khách hàng' };
@@ -995,7 +1021,7 @@ export function detectLocalIntent(
     return {
       kind: 'maps_directions',
       destination,
-      embedUrl: `https://www.openstreetmap.org/export/embed.html?bbox=106.565%2C10.725%2C106.645%2C10.805&layer=mapnik&marker=10.7626%2C106.6022`,
+      embedUrl: `https://maps.google.com/maps?saddr=Current+Location&daddr=${encodeURIComponent(destination)}&output=embed`,
       mapsUrl: `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(destination)}`,
     };
   }
@@ -1837,34 +1863,49 @@ function trySolveOfflineMath(rawText: string): string | null {
 
 export function detectSemanticShoppingOffline(rawText: string): string | null {
   const lower = stripAccentsLower(rawText);
-  if (
+  const isInternalShopMachine =
     lower.includes('tao don') ||
     lower.includes('bang gia may') ||
-    lower.includes('giay da') ||
-    lower.includes('day nit') ||
-    lower.includes('ba lo') ||
     lower.includes('in nhiet') ||
     lower.includes('may chat') ||
-    lower.includes('may dap')
-  ) {
+    lower.includes('may dap') ||
+    lower.includes('may ep') ||
+    lower.includes('may lam giay');
+
+  const hasExplicitMarketplace =
+    lower.includes('shopee') ||
+    lower.includes('lazada') ||
+    lower.includes('tiki') ||
+    lower.includes('tiktok shop') ||
+    lower.includes('sendo');
+
+  if (isInternalShopMachine && !hasExplicitMarketplace) {
     return null;
   }
+
   const hasShopCue =
     lower.includes('tim mua') ||
     lower.includes('muon mua') ||
     lower.includes('can mua') ||
     lower.includes('mua o dau') ||
+    lower.includes('ban o dau') ||
     lower.includes('cho nao ban') ||
-    lower.includes('shopee') ||
-    lower.includes('lazada') ||
-    lower.includes('tiki') ||
-    lower.includes('tiktok shop') ||
+    lower.includes('goi y noi ban') ||
+    lower.includes('noi ban') ||
+    lower.includes('cho ban') ||
+    lower.includes('cua hang ban') ||
+    lower.includes('shop ban') ||
+    lower.includes('goi y mua') ||
+    hasExplicitMarketplace ||
     /^mua\s+/i.test(lower);
   if (!hasShopCue) return null;
 
   return (
     rawText
-      .replace(/^(?:tìm mua|muốn mua|cần mua|chỗ nào bán|mua|tìm|gợi ý mua)\s*/i, '')
+      .replace(
+        /^(?:ok\s+trợ\s+lý[,\s]+|hey\s+vĩ\s+lương[,\s]+)?(?:hãy\s+|cho\s+tôi\s+|giúp\s+tôi\s+)?(?:gợi\s+ý\s+nơi\s+bán|gợi\s+ý\s+mua|nơi\s+bán|chỗ\s+nào\s+bán|chỗ\s+bán|cửa\s+hàng\s+bán|shop\s+bán|tìm\s+mua|muốn\s+mua|cần\s+mua|mua|tìm)\s*/i,
+        ''
+      )
       .replace(/\s*(?:trên|ở|giá rẻ|giá bao nhiêu|ở đâu).*$/i, '')
       .replace(/[?？]+$/, '')
       .trim() || 'Sản phẩm đang tìm'
@@ -2075,6 +2116,58 @@ export function generateOfflineAssistantReply(
   );
 }
 
+const PLACE_THUMBNAIL_BY_CATEGORY = {
+  seafood: '/assets/places/place_seafood.svg',
+  goatBbq: '/assets/places/place_goat_bbq.svg',
+  hotpot: '/assets/places/place_hotpot.svg',
+  cafe: '/assets/places/place_cafe.svg',
+  noodles: '/assets/places/place_noodles.svg',
+  shop: '/assets/places/place_shop.svg',
+} as const;
+
+const PLACE_THUMBNAIL_POOL: string[] = [
+  PLACE_THUMBNAIL_BY_CATEGORY.seafood,
+  PLACE_THUMBNAIL_BY_CATEGORY.goatBbq,
+  PLACE_THUMBNAIL_BY_CATEGORY.hotpot,
+  PLACE_THUMBNAIL_BY_CATEGORY.cafe,
+  PLACE_THUMBNAIL_BY_CATEGORY.noodles,
+  PLACE_THUMBNAIL_BY_CATEGORY.shop,
+];
+
+export function resolvePlaceCardImage(
+  placeName: string,
+  query = '',
+  index = 0
+): string {
+  const matchByText = (text: string): string | null => {
+    const lower = stripAccentsLower(text);
+    if (!lower) return null;
+    if (/(\boc\b|hai san|so huyet|cua|tom|muc|nhau binh dan)/.test(lower)) {
+      return PLACE_THUMBNAIL_BY_CATEGORY.seafood;
+    }
+    if (/(\blau\b|lau bo|lau thai|lau ca|buffet|ten lua)/.test(lower)) {
+      return PLACE_THUMBNAIL_BY_CATEGORY.hotpot;
+    }
+    if (/(\bde\b|de tuoi|nuong|bbq|thit nuong|suon|bo ne|binh long)/.test(lower)) {
+      return PLACE_THUMBNAIL_BY_CATEGORY.goatBbq;
+    }
+    if (/(ca phe|cafe|coffee|tra sua|tra chanh|sinh to|nuoc ep|quan nuoc)/.test(lower)) {
+      return PLACE_THUMBNAIL_BY_CATEGORY.cafe;
+    }
+    if (/(\bpho\b|\bbun\b|hu tieu|mi quang|banh canh|\bcom\b|banh mi|xoi|chao)/.test(lower)) {
+      return PLACE_THUMBNAIL_BY_CATEGORY.noodles;
+    }
+    return null;
+  };
+
+  const fromName = matchByText(placeName);
+  if (fromName) return fromName;
+  const fromQuery = matchByText(query);
+  if (fromQuery) return fromQuery;
+  const safeIdx = Math.abs(index) % PLACE_THUMBNAIL_POOL.length;
+  return PLACE_THUMBNAIL_POOL[safeIdx] || PLACE_THUMBNAIL_BY_CATEGORY.shop;
+}
+
 export function buildPlaceCardsFromQuery(
   query: string,
   places?: Array<{ title: string; uri: string }>
@@ -2088,7 +2181,7 @@ export function buildPlaceCardsFromQuery(
       address: query.toLowerCase().includes('bình tân')
         ? 'Quận Bình Tân, TP. Hồ Chí Minh'
         : 'TP. Hồ Chí Minh',
-      image: '/src/assets/images/vl_business_logo_1796476701706.jpg',
+      image: resolvePlaceCardImage(p.title, query, idx),
       phone: '0909123456',
       website: p.uri,
       directionsQuery: `${p.title} ${query}`,
@@ -2102,7 +2195,7 @@ export function buildPlaceCardsFromQuery(
       reviews: '428 đánh giá',
       status: 'Đang mở cửa · Tới 00:00',
       address: 'Đường Tên Lửa, Bình Trị Đông B, Bình Tân, TP.HCM',
-      image: '/src/assets/images/vl_business_logo_1796476701706.jpg',
+      image: resolvePlaceCardImage('Quán Ốc Gió', query, 0),
       phone: '0908334455',
       website: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent('Ốc Gió Bình Tân')}`,
       directionsQuery: 'Ốc Gió Bình Tân TP.HCM',
@@ -2113,7 +2206,7 @@ export function buildPlaceCardsFromQuery(
       reviews: '312 đánh giá',
       status: 'Đang mở cửa · Tới 23:30',
       address: '215 Bình Long, Bình Hưng Hòa A, Bình Tân, TP.HCM',
-      image: '/src/assets/images/vl_business_logo_1796476701706.jpg',
+      image: resolvePlaceCardImage('Dê Tươi Bình Long', query, 1),
       phone: '0909778899',
       website: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent('Dê Tươi Bình Long Bình Tân')}`,
       directionsQuery: 'Dê Tươi Bình Long Bình Tân TP.HCM',
@@ -2124,10 +2217,530 @@ export function buildPlaceCardsFromQuery(
       reviews: '264 đánh giá',
       status: 'Đang mở cửa · Tới 23:00',
       address: '88 Đường số 7, Bình Trị Đông B, Bình Tân, TP.HCM',
-      image: '/src/assets/images/vl_business_logo_1796476701706.jpg',
+      image: resolvePlaceCardImage('Lẩu & Nướng Tên Lửa', query, 2),
       phone: '0918445566',
       website: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`,
       directionsQuery: `Lẩu Nướng Đường số 7 Bình Tân`,
     },
   ];
 }
+
+interface LotteryProvinceDef {
+  name: string;
+  region: 'mb' | 'mt' | 'mn';
+  aliases: string[];
+}
+
+const LOTTERY_PROVINCES: LotteryProvinceDef[] = [
+  // Miền Bắc
+  { name: 'Miền Bắc', region: 'mb', aliases: ['mien bac', 'xsmb', 'thu do', 'ha noi', 'bac ninh', 'hai phong', 'quang ninh', 'nam dinh', 'thai binh'] },
+  // Miền Nam
+  { name: 'TP.HCM', region: 'mn', aliases: ['tp hcm', 'tphcm', 'ho chi minh', 'sai gon', 'xshcm'] },
+  { name: 'Đồng Nai', region: 'mn', aliases: ['dong nai', 'xsdn', 'bien hoa'] },
+  { name: 'Cần Thơ', region: 'mn', aliases: ['can tho', 'xsct'] },
+  { name: 'Sóc Trăng', region: 'mn', aliases: ['soc trang', 'xsst'] },
+  { name: 'An Giang', region: 'mn', aliases: ['an giang', 'xsag'] },
+  { name: 'Tây Ninh', region: 'mn', aliases: ['tay ninh', 'xstn'] },
+  { name: 'Bình Thuận', region: 'mn', aliases: ['binh thuan', 'xsbt', 'phan thiet'] },
+  { name: 'Vĩnh Long', region: 'mn', aliases: ['vinh long', 'xsvl'] },
+  { name: 'Bình Dương', region: 'mn', aliases: ['binh duong', 'xsbd', 'thu dau mot'] },
+  { name: 'Trà Vinh', region: 'mn', aliases: ['tra vinh', 'xstv'] },
+  { name: 'Long An', region: 'mn', aliases: ['long an', 'xsla'] },
+  { name: 'Bình Phước', region: 'mn', aliases: ['binh phuoc', 'xsbp'] },
+  { name: 'Hậu Giang', region: 'mn', aliases: ['hau giang', 'xshg'] },
+  { name: 'Tiền Giang', region: 'mn', aliases: ['tien giang', 'xstg', 'my tho'] },
+  { name: 'Kiên Giang', region: 'mn', aliases: ['kien giang', 'xskg', 'rach gia', 'phu quoc'] },
+  { name: 'Đà Lạt', region: 'mn', aliases: ['da lat', 'lam dong', 'xsdl'] },
+  { name: 'Đồng Tháp', region: 'mn', aliases: ['dong thap', 'xsdt', 'cao lanh'] },
+  { name: 'Cà Mau', region: 'mn', aliases: ['ca mau', 'xscm'] },
+  { name: 'Bến Tre', region: 'mn', aliases: ['ben tre', 'xsbtr'] },
+  { name: 'Vũng Tàu', region: 'mn', aliases: ['vung tau', 'ba ria', 'xsvt'] },
+  { name: 'Bạc Liêu', region: 'mn', aliases: ['bac lieu', 'xsbl'] },
+  // Miền Trung
+  { name: 'Đà Nẵng', region: 'mt', aliases: ['da nang', 'xsdng'] },
+  { name: 'Khánh Hòa', region: 'mt', aliases: ['khanh hoa', 'nha trang', 'xskh'] },
+  { name: 'Thừa Thiên Huế', region: 'mt', aliases: ['hue', 'thua thien hue', 'xstth'] },
+  { name: 'Phú Yên', region: 'mt', aliases: ['phu yen', 'tuy hoa', 'xspy'] },
+  { name: 'Đắk Lắk', region: 'mt', aliases: ['dak lak', 'dac lac', 'buon ma thuot', 'xsdlk'] },
+  { name: 'Quảng Nam', region: 'mt', aliases: ['quang nam', 'tam ky', 'xsqnm'] },
+  { name: 'Bình Định', region: 'mt', aliases: ['binh dinh', 'quy nhon', 'xsbdi'] },
+  { name: 'Quảng Trị', region: 'mt', aliases: ['quang tri', 'xsqt'] },
+  { name: 'Quảng Bình', region: 'mt', aliases: ['quang binh', 'xsqb'] },
+  { name: 'Gia Lai', region: 'mt', aliases: ['gia lai', 'pleiku', 'xsgl'] },
+  { name: 'Ninh Thuận', region: 'mt', aliases: ['ninh thuan', 'phan rang', 'xsnt'] },
+  { name: 'Quảng Ngãi', region: 'mt', aliases: ['quang ngai', 'xsqng'] },
+  { name: 'Đắk Nông', region: 'mt', aliases: ['dak nong', 'dac nong', 'xsdno'] },
+  { name: 'Kon Tum', region: 'mt', aliases: ['kon tum', 'xskt'] },
+];
+
+export function detectLotteryProvince(rawText: string): LotteryProvinceDef | null {
+  const norm = stripAccentsLower(rawText);
+  for (const prov of LOTTERY_PROVINCES) {
+    if (prov.aliases.some((alias) => norm.includes(alias))) {
+      return prov;
+    }
+  }
+  return null;
+}
+
+export function detectLotteryRegion(rawText: string): 'mb' | 'mt' | 'mn' {
+  const matched = detectLotteryProvince(rawText);
+  if (matched) return matched.region;
+  const norm = stripAccentsLower(rawText);
+  if (norm.includes('mien trung') || norm.includes('xsmt')) return 'mt';
+  if (norm.includes('mien bac') || norm.includes('xsmb')) return 'mb';
+  return 'mn';
+}
+
+export function isLotteryQuery(rawText: string): boolean {
+  const norm = stripAccentsLower(rawText);
+  if (
+    norm.includes('xo so') ||
+    norm.includes('ket qua xo so') ||
+    norm.includes('kqxs') ||
+    norm.includes('xsmb') ||
+    norm.includes('xsmn') ||
+    norm.includes('xsmt') ||
+    norm.includes('ve so') ||
+    norm.includes('so xo') ||
+    norm.includes('giai dac biet')
+  ) {
+    return true;
+  }
+  return (norm.includes('dai ') || norm.includes('ket qua')) && Boolean(detectLotteryProvince(rawText));
+}
+
+function resolveLotteryTargetDateHint(rawText: string): { day: number; month: number } | null {
+  const norm = stripAccentsLower(rawText);
+  const now = new Date();
+  if (norm.includes('hom qua')) {
+    const d = new Date(now.getTime() - 86400000);
+    return { day: d.getDate(), month: d.getMonth() + 1 };
+  }
+  if (norm.includes('hom kia') || norm.includes('2 ngay truoc')) {
+    const d = new Date(now.getTime() - 2 * 86400000);
+    return { day: d.getDate(), month: d.getMonth() + 1 };
+  }
+  const dateM = norm.match(/\b(\d{1,2})[/.-](\d{1,2})(?:[/.-]\d{2,4})?\b/);
+  if (dateM) {
+    return { day: Number(dateM[1]), month: Number(dateM[2]) };
+  }
+  return null;
+}
+
+function itemMatchesDateHint(
+  item: { title: string; pubDate?: string; description: string },
+  hint: { day: number; month: number }
+): boolean {
+  const hay = `${item.title} ${item.pubDate || ''}`;
+  const dPad = String(hint.day).padStart(2, '0');
+  const mPad = String(hint.month).padStart(2, '0');
+  const candidates = [
+    `${hint.day}/${hint.month}`,
+    `${dPad}/${mPad}`,
+    `${hint.day}-${hint.month}`,
+    `${dPad}-${mPad}`,
+  ];
+  return candidates.some((c) => hay.includes(c));
+}
+
+function splitLotteryProvinceBlocks(description: string): Array<{ province: string; body: string }> {
+  const raw = (description || '').trim();
+  if (!raw) return [];
+  const text = raw.replace(/\s+/g, ' ').trim();
+  // xskt.com.vn RSS separates provinces with [Tên Tỉnh] or Tên Tỉnh: ĐB: ...
+  const bracketMatches = Array.from(text.matchAll(/\[([^\]]{2,30})\]/g));
+  if (bracketMatches.length > 0) {
+    const blocks: Array<{ province: string; body: string }> = [];
+    for (let i = 0; i < bracketMatches.length; i++) {
+      const m = bracketMatches[i];
+      const start = (m.index || 0) + m[0].length;
+      const end = i + 1 < bracketMatches.length ? (bracketMatches[i + 1].index || text.length) : text.length;
+      blocks.push({ province: m[1].trim(), body: text.slice(start, end).trim() });
+    }
+    return blocks;
+  }
+
+  // Fallback for "Bến Tre: DB: 123 - G8: 88 | Vũng Tàu: DB: 999 - G8: 09" or newline-delimited province blocks
+  const colonMatches = Array.from(
+    text.matchAll(/(?:^|\|\s*)([A-ZÀ-Ỹa-zà-ỹ0-9.\- ]{2,32}?)\s*:\s*(?=(?:ĐB|DB|Giải\s*ĐB|G?1|G?8)\s*:)/gi)
+  );
+  if (colonMatches.length > 0) {
+    const blocks: Array<{ province: string; body: string }> = [];
+    for (let i = 0; i < colonMatches.length; i++) {
+      const m = colonMatches[i];
+      const start = (m.index || 0) + m[0].length;
+      const end =
+        i + 1 < colonMatches.length ? (colonMatches[i + 1].index || text.length) : text.length;
+      const body = text.slice(start, end).replace(/\|\s*$/, '').trim();
+      const province = (m[1] || '').trim();
+      if (province && body) {
+        blocks.push({ province, body });
+      }
+    }
+    if (blocks.length > 0) return blocks;
+  }
+
+  return [];
+}
+
+export function formatLotteryPrizesForSpeechAndDisplay(
+  stationTitle: string,
+  rawBody: string
+): { displayBody: string; speechText: string } {
+  let clean = (rawBody || '').replace(/\s+/g, ' ').trim();
+  // Expand shorthand lottery prize prefixes clearly with pause punctuation
+  const expandPrizeLabels = (src: string, forSpeech: boolean): string => {
+    const sep = forSpeech ? ', ' : ' · ';
+    return src
+      .replace(/(?:^|\s)(?:ĐB|DB|Giải ĐB)\s*:/gi, `${forSpeech ? '. ' : '\n'}Giải đặc biệt: `)
+      .replace(/(?:^|\s)(?:G?1|Giải 1)\s*:/gi, `${sep}Giải nhất: `)
+      .replace(/(?:^|\s)(?:G?2|Giải 2)\s*:/gi, `${sep}Giải nhì: `)
+      .replace(/(?:^|\s)(?:G?3|Giải 3)\s*:/gi, `${sep}Giải ba: `)
+      .replace(/(?:^|\s)(?:G?4|Giải 4)\s*:/gi, `${sep}Giải tư: `)
+      .replace(/(?:^|\s)(?:G?5|Giải 5)\s*:/gi, `${sep}Giải năm: `)
+      .replace(/(?:^|\s)(?:G?6|Giải 6)\s*:/gi, `${sep}Giải sáu: `)
+      .replace(/(?:^|\s)(?:G?7|Giải 7)\s*:/gi, `${sep}Giải bảy: `)
+      .replace(/(?:^|\s)(?:G?8|Giải 8)\s*:/gi, `${sep}Giải tám: `)
+      .replace(/\s-\s/g, forSpeech ? ', ' : ' - ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  };
+
+  const displayBody = expandPrizeLabels(clean, false);
+  const spokenCore = expandPrizeLabels(clean, true)
+    .replace(/:\s*/g, ': ')
+    .replace(/\s*,\s*/g, ', ');
+  const speechText = `${stationTitle}. ${spokenCore}.`.replace(/\.\s*\./g, '.');
+  return { displayBody, speechText };
+}
+
+export function selectSingleStationLotteryResult(
+  rawText: string,
+  region: 'mb' | 'mt' | 'mn',
+  items: Array<{ title: string; description: string; link: string; pubDate?: string }>
+): {
+  title: string;
+  provinceName: string;
+  summary: string;
+  speechText: string;
+  webUrl: string;
+  selectedItems: Array<{ title: string; description: string; link: string; pubDate?: string }>;
+} {
+  const regionLabel =
+    region === 'mb' ? 'Miền Bắc (XSMB)' : region === 'mt' ? 'Miền Trung (XSMT)' : 'Miền Nam (XSMN)';
+  const requestedProv = detectLotteryProvince(rawText);
+  const dateHint = resolveLotteryTargetDateHint(rawText);
+
+  let chosenItem = items[0];
+  if (dateHint) {
+    const byDate = items.find((it) => itemMatchesDateHint(it, dateHint));
+    if (byDate) chosenItem = byDate;
+  }
+  if (requestedProv) {
+    const candidates = dateHint
+      ? items.filter((it) => itemMatchesDateHint(it, dateHint))
+      : items;
+    const pool = candidates.length > 0 ? candidates : items;
+    const byProv = pool.find((it) => {
+      const hay = stripAccentsLower(`${it.title} ${it.description}`);
+      return requestedProv.aliases.some((alias) => hay.includes(alias));
+    });
+    if (byProv) chosenItem = byProv;
+  }
+
+  let stationTitle = chosenItem.title || `Xổ số ${requestedProv?.name || regionLabel}`;
+  let stationBody = chosenItem.description || '';
+  const blocks = splitLotteryProvinceBlocks(chosenItem.description);
+
+  if (blocks.length > 0) {
+    if (requestedProv) {
+      const matchedBlock = blocks.find((b) => {
+        const bNorm = stripAccentsLower(b.province);
+        return requestedProv.aliases.some((alias) => bNorm.includes(alias));
+      });
+      if (matchedBlock) {
+        stationTitle = `Kết quả Xổ số ${matchedBlock.province} (${chosenItem.title})`;
+        stationBody = matchedBlock.body;
+      }
+    } else if (region !== 'mb' && blocks.length === 1) {
+      stationTitle = `${blocks[0].province} — ${chosenItem.title}`;
+      stationBody = blocks[0].body;
+    }
+  }
+
+  const { displayBody, speechText } = formatLotteryPrizesForSpeechAndDisplay(stationTitle, stationBody);
+  const provinceName = requestedProv?.name || regionLabel;
+
+  return {
+    title: stationTitle,
+    provinceName,
+    summary: `[Kết quả 1 đài · 1 ngày · ${provinceName}]\n• ${stationTitle}\n${displayBody}`,
+    speechText,
+    webUrl: chosenItem.link || `https://xskt.com.vn/xs${region}/`,
+    selectedItems: [chosenItem],
+  };
+}
+
+export async function fetchLotteryDirect(rawText: string): Promise<{
+  ok: boolean;
+  region: 'mb' | 'mt' | 'mn';
+  provinceName: string;
+  title: string;
+  summary: string;
+  speechText: string;
+  webUrl: string;
+  items: Array<{ title: string; description: string; link: string; pubDate?: string }>;
+}> {
+  const region = detectLotteryRegion(rawText);
+  const requestedProv = detectLotteryProvince(rawText);
+  const regionLabel =
+    region === 'mb' ? 'Miền Bắc (XSMB)' : region === 'mt' ? 'Miền Trung (XSMT)' : 'Miền Nam (XSMN)';
+  const webUrl = `https://xskt.com.vn/xs${region}/`;
+
+  if (isNativeAndroid()) {
+    try {
+      const nativeRes = await nativeFetchLottery(region);
+      if (nativeRes?.ok && Array.isArray(nativeRes.items) && nativeRes.items.length > 0) {
+        const single = selectSingleStationLotteryResult(rawText, region, nativeRes.items);
+        return {
+          ok: true,
+          region,
+          provinceName: single.provinceName,
+          title: single.title,
+          summary: single.summary,
+          speechText: single.speechText,
+          webUrl: single.webUrl,
+          items: single.selectedItems,
+        };
+      }
+    } catch {
+      // fallback to server endpoint
+    }
+  }
+
+  try {
+    const res = await fetchWithTimeout(resolveApiUrl(`/api/lottery?region=${region}`), {}, 10000);
+    if (res.ok) {
+      const data = (await res.json()) as {
+        ok?: boolean;
+        title?: string;
+        items?: Array<{ title: string; description: string; link: string; pubDate?: string }>;
+      };
+      if (data?.ok && Array.isArray(data.items) && data.items.length > 0) {
+        const single = selectSingleStationLotteryResult(rawText, region, data.items);
+        return {
+          ok: true,
+          region,
+          provinceName: single.provinceName,
+          title: single.title,
+          summary: single.summary,
+          speechText: single.speechText,
+          webUrl: single.webUrl,
+          items: single.selectedItems,
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const fallbackMsg = `[Luồng xổ số · Dự phòng] Chưa tải được bảng kết quả trực tiếp cho ${requestedProv?.name || regionLabel} lúc này. Anh Lương bấm mở trang XSKT bên dưới để xem bảng dò số mới nhất nhé.`;
+  return {
+    ok: false,
+    region,
+    provinceName: requestedProv?.name || regionLabel,
+    title: `Xổ số ${requestedProv?.name || regionLabel}`,
+    summary: fallbackMsg,
+    speechText: fallbackMsg,
+    webUrl,
+    items: [],
+  };
+}
+
+export function isExplicitWebOrPlaceQuery(rawText: string): boolean {
+  const norm = stripAccentsLower(rawText || '');
+  if (!norm) return false;
+  return (
+    /\b(mo web|mo trang web|vao trang web|vao web|truy cap|tren web|tren google|tra web|mo trinh duyet|website|https?:\/\/)\b/.test(
+      norm
+    ) ||
+    /\b(quan an|quan nhau|nha hang|ca phe|tra sua|khach san|benh vien|sieu thi|cho |cua hang|dia diem|ban do|chi duong|dan duong|gan day|quanh day|goi y quan|goi y dia diem|goi y cho)\b/.test(
+      norm
+    ) ||
+    Boolean(detectSemanticShoppingOffline(rawText))
+  );
+}
+
+export function isProductLookupQuery(rawText: string): boolean {
+  const norm = stripAccentsLower(rawText);
+  if (norm.includes('tao don') || norm.includes('in don') || norm.includes('xoa don')) {
+    return false;
+  }
+  const hasExplicitPlatform =
+    norm.includes('shopee') ||
+    norm.includes('tiktok') ||
+    norm.includes('lazada') ||
+    norm.includes('tiki') ||
+    norm.includes('sendo');
+
+  const isInternalShopQuestion =
+    (norm.includes('cua shop') ||
+      norm.includes('ben minh') ||
+      norm.includes('may chat') ||
+      norm.includes('may dap') ||
+      norm.includes('may ep') ||
+      norm.includes('may in nhiet') ||
+      norm.includes('bang gia may')) &&
+    !hasExplicitPlatform;
+
+  if (isInternalShopQuestion) return false;
+
+  return (
+    hasExplicitPlatform ||
+    norm.includes('check gia') ||
+    norm.includes('kiem tra gia') ||
+    norm.includes('tim san pham') ||
+    Boolean(detectSemanticShoppingOffline(rawText))
+  );
+}
+
+export async function fetchProductSearchDirect(rawText: string): Promise<{
+  ok: boolean;
+  query: string;
+  summary: string;
+  shoppingItems: AssistantShoppingItem[];
+  webResults: Array<{ title: string; url: string; domain: string; snippet?: string }>;
+}> {
+  const cleaned =
+    rawText
+      .replace(/^(?:tìm mua|muốn mua|cần mua|chỗ nào bán|tìm sản phẩm|check giá|kiểm tra giá|tra giá|tìm|mua)\s*/i, '')
+      .replace(/\s*(?:trên shopee|trên lazada|trên tiki|trên tiktok|trên sendo|giá bao nhiêu)\s*/gi, ' ')
+      .replace(/[?？]+$/, '')
+      .trim() || rawText.trim();
+
+  const shoppingItems = buildShoppingItemsForProduct(cleaned);
+  let webResults: Array<{ title: string; url: string; domain: string; snippet?: string }> = [];
+  let webSummary = '';
+
+  if (isNativeAndroid()) {
+    try {
+      const nativeRes = await nativeWebSearch(`${cleaned} giá bán shopee lazada tiki`, 6);
+      if (nativeRes?.ok && Array.isArray(nativeRes.results)) {
+        webResults = nativeRes.results.slice(0, 5);
+        webSummary = nativeRes.summary || '';
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (webResults.length === 0) {
+    try {
+      const res = await fetchWithTimeout(
+        resolveApiUrl(`/api/products/search?q=${encodeURIComponent(cleaned)}`),
+        {},
+        10000
+      );
+      if (res.ok) {
+        const data = (await res.json()) as {
+          webSummary?: string;
+          results?: Array<{ title: string; url: string; domain: string; snippet?: string }>;
+          marketplaces?: Array<{ store: string; url: string }>;
+        };
+        if (Array.isArray(data.results)) {
+          webResults = data.results.slice(0, 5);
+        }
+        webSummary = data.webSummary || '';
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const lines = webResults
+    .slice(0, 3)
+    .map((r) => `• ${r.title} (${r.domain})${r.snippet ? `: ${r.snippet}` : ''}`)
+    .join('\n');
+
+  const summary = lines
+    ? `[Luồng sản phẩm] Kết quả tìm "${cleaned}" trên Shopee, TikTok Shop, Lazada, Tiki, Sendo:\n${lines}`
+    : webSummary
+      ? `[Luồng sản phẩm] ${webSummary}`
+      : `[Luồng sản phẩm] Em đã tạo liên kết tìm nhanh "${cleaned}" trên cả 5 sàn Shopee, TikTok Shop, Lazada, Tiki, Sendo bên dưới để anh mở xem giá trực tiếp (không cần API Key AI).`;
+
+  return {
+    ok: webResults.length > 0 || shoppingItems.length > 0,
+    query: cleaned,
+    summary,
+    shoppingItems,
+    webResults,
+  };
+}
+
+export async function fetchGeneralWebFallback(rawText: string): Promise<{
+  ok: boolean;
+  summary: string;
+  results: Array<{ title: string; url: string; domain: string; snippet?: string }>;
+  fallbackUrl: string;
+}> {
+  const clean = rawText.trim();
+  const fallbackUrl = `https://www.google.com/search?q=${encodeURIComponent(clean)}`;
+
+  if (isNativeAndroid()) {
+    try {
+      const nativeRes = await nativeWebSearch(clean, 6);
+      if (nativeRes?.ok && Array.isArray(nativeRes.results) && nativeRes.results.length > 0) {
+        const topLines = nativeRes.results
+          .slice(0, 3)
+          .map((r) => `• ${r.title}${r.snippet ? `: ${r.snippet}` : ''}`)
+          .join('\n');
+        return {
+          ok: true,
+          summary: `[Dự phòng · Tra cứu trực tiếp]\n${nativeRes.summary || topLines}`,
+          results: nativeRes.results.slice(0, 5),
+          fallbackUrl: nativeRes.results[0]?.url || fallbackUrl,
+        };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  try {
+    const res = await fetchWithTimeout(
+      resolveApiUrl(`/api/browser/search?q=${encodeURIComponent(clean)}`),
+      {},
+      10000
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        webSummary?: string;
+        webResults?: Array<{ title: string; url: string; domain: string; snippet?: string }>;
+      };
+      const items = Array.isArray(data.webResults) ? data.webResults.slice(0, 5) : [];
+      if (data.webSummary || items.length > 0) {
+        const topLines = items
+          .slice(0, 3)
+          .map((r) => `• ${r.title}${r.snippet ? `: ${r.snippet}` : ''}`)
+          .join('\n');
+        return {
+          ok: true,
+          summary: `[Dự phòng · Tra cứu trực tiếp]\n${data.webSummary || topLines}`,
+          results: items,
+          fallbackUrl: items[0]?.url || fallbackUrl,
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return {
+    ok: false,
+    summary: `[Dự phòng] Hiện chưa lấy được tóm tắt nhanh. Anh bấm mở trang web trực tiếp bên dưới để xem ngay kết quả cho "${clean}".`,
+    results: [],
+    fallbackUrl,
+  };
+}
+

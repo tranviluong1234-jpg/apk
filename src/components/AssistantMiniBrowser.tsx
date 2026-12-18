@@ -72,6 +72,7 @@ import {
   createUnifiedSpeechRecCtor,
   EmbeddedBrowserEventPayload,
   getBridge,
+  isNativeAndroid,
   nativeCloseEmbeddedBrowser,
   nativeGoBackEmbeddedBrowser,
   nativeGoForwardEmbeddedBrowser,
@@ -81,11 +82,14 @@ import {
   nativePauseEmbeddedBrowserMedia,
   nativeReloadEmbeddedBrowser,
   nativeSetEmbeddedBrowserBounds,
+  nativeWebSearch,
   supportsNativeEmbeddedBrowser,
 } from '../utils/capacitorBridge';
 import { pauseMusicForExternalWebMedia } from '../services/mediaPlayerStore';
+import { searchLegalMedia } from '../services/mediaSearchService';
 import { registerBackModalHandler } from '../utils/backNavigation';
 import { showFloatingToast } from '../services/toastBus';
+import { extractAfterWakeWord, isExactWakeWord } from '../utils/assistantEngine';
 
 export interface MiniBrowserContextSnapshot {
   isOpen: boolean;
@@ -101,12 +105,16 @@ export interface AssistantMiniBrowserHandle {
     message?: string;
   };
   getContext: () => MiniBrowserContextSnapshot;
+  setExpanded: (val: boolean) => void;
 }
 
 interface AssistantMiniBrowserProps {
   open: boolean;
   isTabActive?: boolean;
   fullScreenMode?: boolean;
+  hasBlockingOverlay?: boolean;
+  onBeforeManualSearch?: () => void;
+  onWakeWordToAssistant?: (remainder?: string) => void;
   onClose: () => void;
   onStatusToast?: (msg: string) => void;
 }
@@ -198,7 +206,20 @@ function isDirectWebViewSource(source: BrowserSourceId): boolean {
 export const AssistantMiniBrowser = forwardRef<
   AssistantMiniBrowserHandle,
   AssistantMiniBrowserProps
->(({ open, isTabActive = true, fullScreenMode = false, onClose, onStatusToast }, ref) => {
+>(
+  (
+    {
+      open,
+      isTabActive = true,
+      fullScreenMode = false,
+      hasBlockingOverlay = false,
+      onBeforeManualSearch,
+      onWakeWordToAssistant,
+      onClose,
+      onStatusToast,
+    },
+    ref
+  ) => {
   const [tabs, setTabs] = useState<BrowserTabState[]>(() => [createEmptyTab('all')]);
   const [activeTabId, setActiveTabId] = useState<string>(() => tabs[0].id);
   const [expanded, setExpanded] = useState(true);
@@ -417,13 +438,67 @@ export const AssistantMiniBrowser = forwardRef<
         }
       } catch (err) {
         if (ctrl.signal.aborted) return;
+        const aborted = err instanceof Error && err.name === 'AbortError';
+        if (!aborted) {
+          try {
+            const [nativeRes, mediaFallback] = await Promise.all([
+              apiSource === 'youtube' || !isNativeAndroid()
+                ? Promise.resolve(null)
+                : nativeWebSearch(effectiveQ, 8),
+              apiSource === 'web'
+                ? Promise.resolve(null)
+                : searchLegalMedia(cleanQ, 'music', 6),
+            ]);
+            if (ctrl.signal.aborted) return;
+            const mappedWeb: RealWebSearchResult[] =
+              nativeRes?.ok && Array.isArray(nativeRes.results)
+                ? nativeRes.results.map((r) => ({
+                    title: r.title,
+                    url: r.url,
+                    domain: r.domain,
+                    snippet: r.snippet,
+                    sourcePlatform: r.sourcePlatform || 'web',
+                  }))
+                : [];
+            const mappedYt: RealYouTubeVideoResult[] = (mediaFallback?.playableItems || [])
+              .filter((m) => Boolean(m.youtubeVideoId))
+              .map((m) => ({
+                videoId: m.youtubeVideoId!,
+                title: m.title,
+                channel: m.artist,
+                channelTitle: m.artist,
+                thumbnailUrl: m.thumbnailUrl || '',
+                watchUrl: m.externalUrl,
+              }));
+
+            if (mappedWeb.length > 0 || mappedYt.length > 0 || nativeRes?.summary) {
+              updateTab(tabId, (prev) => ({
+                ...prev,
+                loadingSearch: false,
+                searchError: null,
+                webStatus:
+                  apiSource === 'youtube'
+                    ? prev.webStatus
+                    : mappedWeb.length > 0 || nativeRes?.summary
+                      ? 'live'
+                      : 'unavailable',
+                webSummary: apiSource === 'youtube' ? prev.webSummary : nativeRes?.summary,
+                webNotice: undefined,
+                webResults: apiSource === 'youtube' ? prev.webResults : mappedWeb,
+                youtubeResults: apiSource === 'web' ? prev.youtubeResults : mappedYt,
+              }));
+              return;
+            }
+          } catch {
+            // Fall through to honest error state below
+          }
+        }
         updateTab(tabId, (prev) => ({
           ...prev,
           loadingSearch: false,
-          searchError:
-            err instanceof Error && err.name === 'AbortError'
-              ? null
-              : 'Chưa kết nối được máy chủ tìm kiếm trực tuyến. Bạn vẫn có thể mở trực tiếp trang tìm kiếm công khai của từng nền tảng bên dưới.',
+          searchError: aborted
+            ? null
+            : 'Chưa kết nối được máy chủ tìm kiếm trực tuyến. Bạn vẫn có thể mở trực tiếp trang tìm kiếm công khai của từng nền tảng bên dưới.',
         }));
       }
     },
@@ -461,6 +536,7 @@ export const AssistantMiniBrowser = forwardRef<
         tabId?: string;
         compareMode?: boolean;
         autoSpeak?: boolean;
+        fromUserInput?: boolean;
       }
     ) => {
       const tab =
@@ -468,6 +544,10 @@ export const AssistantMiniBrowser = forwardRef<
         tabsRef.current[0];
       if (!tab) return;
       const trimmed = rawInput.trim();
+      if (opts?.fromUserInput && trimmed) {
+        onBeforeManualSearch?.();
+        setExpanded(true);
+      }
       setShowHistory(false);
       setNativeAlert(null);
 
@@ -574,7 +654,7 @@ export const AssistantMiniBrowser = forwardRef<
         }
       }
     },
-    [fetchLiveAggregatedResults, pushSnapshot, updateTab, useNativeWv]
+    [fetchLiveAggregatedResults, onBeforeManualSearch, pushSnapshot, updateTab, useNativeWv]
   );
 
   const openPageInternally = useCallback(
@@ -644,6 +724,33 @@ export const AssistantMiniBrowser = forwardRef<
 
       const q = tab.query.trim();
       if (!q) {
+        if (isDirectWebViewSource(source)) {
+          const homeUrl = buildPlatformSearchUrl(
+            source,
+            '',
+            tab.filters,
+            customSourcesRef.current
+          );
+          const sourceLabel = getSourceLabel(source, customSourcesRef.current);
+          const snap: NavSnapshot = {
+            source,
+            query: '',
+            pageUrl: homeUrl,
+            pageTitle: sourceLabel,
+            videoId: null,
+            compareMode: false,
+          };
+          const nav = pushSnapshot(tab, snap);
+          setIframeLoading(!useNativeWv && !isKnownIframeBlockedUrl(homeUrl));
+          updateTab(tab.id, (prev) => ({
+            ...prev,
+            ...snap,
+            label: sourceLabel.slice(0, 22),
+            reloadNonce: prev.reloadNonce + 1,
+            ...nav,
+          }));
+          return;
+        }
         const snap: NavSnapshot = {
           source,
           query: '',
@@ -903,8 +1010,18 @@ export const AssistantMiniBrowser = forwardRef<
       rec.onend = () => {
         setVoiceListening(false);
         voiceRecRef.current = null;
-        if (latest.trim()) {
-          runSearch(latest.trim());
+        const spoken = latest.trim();
+        if (spoken) {
+          if (isExactWakeWord(spoken) && onWakeWordToAssistant) {
+            const cur = activeTabRef.current;
+            if (cur) {
+              updateTab(cur.id, (prev) => ({ ...prev, inputValue: prev.query }));
+            }
+            const rem = extractAfterWakeWord(spoken).trim();
+            onWakeWordToAssistant(rem || undefined);
+            return;
+          }
+          runSearch(spoken, { fromUserInput: true });
         }
       };
       voiceRecRef.current = rec;
@@ -913,7 +1030,7 @@ export const AssistantMiniBrowser = forwardRef<
     } catch {
       setVoiceListening(false);
     }
-  }, [runSearch, updateTab, voiceListening]);
+  }, [onWakeWordToAssistant, runSearch, updateTab, voiceListening]);
 
   // Stop voice mic when closed or unmounted
   useEffect(() => {
@@ -932,6 +1049,7 @@ export const AssistantMiniBrowser = forwardRef<
   const shouldDisplayNativeWebView =
     open &&
     isTabActive &&
+    !hasBlockingOverlay &&
     useNativeWv &&
     isOnline &&
     Boolean(activeTab?.pageUrl) &&
@@ -966,6 +1084,7 @@ export const AssistantMiniBrowser = forwardRef<
     };
 
     const rafId = window.requestAnimationFrame(() => syncRect(true));
+    const snapTimer = window.setTimeout(() => syncRect(false), 60);
     const el = viewportRef.current;
     const ro = el && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncRect(false)) : null;
     if (el && ro) ro.observe(el);
@@ -974,11 +1093,12 @@ export const AssistantMiniBrowser = forwardRef<
     window.addEventListener('resize', onScrollOrResize);
     return () => {
       window.cancelAnimationFrame(rafId);
+      window.clearTimeout(snapTimer);
       ro?.disconnect();
       window.removeEventListener('scroll', onScrollOrResize, true);
       window.removeEventListener('resize', onScrollOrResize);
     };
-  }, [shouldDisplayNativeWebView, activeTab?.pageUrl, activeTab?.reloadNonce, expanded, useNativeWv]);
+  }, [shouldDisplayNativeWebView, activeTab?.pageUrl, activeTab?.reloadNonce, expanded, isTabActive, useNativeWv]);
 
   useEffect(() => {
     return () => {
@@ -1031,12 +1151,18 @@ export const AssistantMiniBrowser = forwardRef<
         customSources: customSourcesRef.current,
         activeUrl: activeTabRef.current?.pageUrl || null,
       }),
+      setExpanded: (val: boolean) => {
+        setExpanded(Boolean(val));
+      },
       dispatchAction: (action: BrowserAction) => {
         const cur = activeTabRef.current;
         if (!cur) return { ok: false };
 
         switch (action.type) {
           case 'search':
+            setShowHistory(false);
+            setNativeAlert(null);
+            setExpanded(true);
             runSearch(action.query, {
               source: action.source || (isInformationalWebQuery(action.query) ? 'web' : 'all'),
               filters: action.filters,
@@ -1044,6 +1170,9 @@ export const AssistantMiniBrowser = forwardRef<
             });
             return { ok: true };
           case 'switch_source':
+            setShowHistory(false);
+            setNativeAlert(null);
+            setExpanded(true);
             if (action.source.startsWith('custom:')) {
               setCustomSources((prev) => {
                 const updated = prev.map((c) =>
@@ -1066,6 +1195,9 @@ export const AssistantMiniBrowser = forwardRef<
             applyFilters({ mallOnly: action.mallOnly });
             return { ok: true };
           case 'compare_platforms': {
+            setShowHistory(false);
+            setNativeAlert(null);
+            setExpanded(true);
             const q = (action.query || cur.query || '').trim();
             if (!q) {
               handleSelectSource('all');
@@ -1099,6 +1231,9 @@ export const AssistantMiniBrowser = forwardRef<
             return { ok: false, message: msg };
           }
           case 'open_url':
+            setShowHistory(false);
+            setNativeAlert(null);
+            setExpanded(true);
             openPageInternally(action.url, action.label);
             return { ok: true };
           case 'refine_query': {
@@ -1250,22 +1385,30 @@ export const AssistantMiniBrowser = forwardRef<
     (s) => s.id === activeTab.source && s.isEcommerce
   );
 
+  const isTrueFullscreen = Boolean(fullScreenMode && expanded && isTabActive);
+  const compactFullscreenPageChrome = Boolean(isTrueFullscreen && activeTab.pageUrl && !showHistory);
+
   return (
     <section
       aria-label="Trình duyệt web và tìm kiếm đa sàn"
       data-no-tab-swipe="true"
-      className={`app-card overflow-hidden flex flex-col border border-white/60 shadow-[0_18px_48px_rgba(37,99,235,0.18)] transition-all duration-300 ${
+      className={`app-card overflow-hidden flex flex-col border border-white/60 shadow-[0_18px_48px_rgba(37,99,235,0.18)] ${
         fullScreenMode
-          ? expanded
-            ? 'min-h-[calc(100dvh-158px)]'
-            : 'min-h-[420px]'
+          ? isTrueFullscreen
+            ? 'fixed inset-x-0 top-0 bottom-[calc(82px+env(safe-area-inset-bottom,0px))] lg:bottom-0 z-[36] rounded-none border-x-0 border-t-0'
+            : 'h-[calc(100dvh-108px)] min-h-[480px]'
           : expanded
             ? 'min-h-[66vh] max-h-[80vh]'
             : 'min-h-[380px] max-h-[54vh]'
       }`}
+      style={
+        isTrueFullscreen
+          ? { paddingTop: 'max(0.35rem, env(safe-area-inset-top, 0px))' }
+          : undefined
+      }
     >
       {/* 1. Multi-tab strip + Window actions */}
-      <div className="px-2.5 pt-2 pb-1.5 bg-gradient-to-r from-sky-500/20 via-indigo-500/15 to-violet-500/20 border-b border-white/35 flex items-center gap-1.5 shrink-0">
+      <div className="px-2.5 pt-1.5 pb-1.5 bg-gradient-to-r from-sky-500/20 via-indigo-500/15 to-violet-500/20 border-b border-white/35 flex items-center gap-1.5 shrink-0">
         <div className="flex items-center gap-1 overflow-x-auto no-scrollbar flex-1 min-w-0">
           {tabs.map((t) => {
             const isActive = t.id === activeTab.id;
@@ -1319,10 +1462,15 @@ export const AssistantMiniBrowser = forwardRef<
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
-            aria-label={expanded ? 'Thu gọn trình duyệt' : 'Mở rộng trình duyệt'}
-            className="p-1.5 rounded-xl bg-white/45 hover:bg-white/75 dark:bg-slate-800/60 border border-white/40 cursor-pointer"
+            aria-label={expanded ? 'Thu gọn trình duyệt' : 'Mở rộng trình duyệt toàn màn hình'}
+            className={`px-2 py-1.5 rounded-xl border text-[11px] font-extrabold flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+              expanded
+                ? 'bg-sky-600 text-white border-sky-400 shadow-sm'
+                : 'bg-white/60 hover:bg-white/85 dark:bg-slate-800/70 border-white/50'
+            }`}
           >
             {expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            <span>{expanded ? 'Thu gọn' : 'Toàn màn hình'}</span>
           </button>
           {!fullScreenMode && (
             <button
@@ -1342,11 +1490,12 @@ export const AssistantMiniBrowser = forwardRef<
         </div>
       </div>
 
-      {/* 2. Search input bar with Voice Mic */}
+      {/* 2. Search input bar with Voice Mic (hidden in compact fullscreen webpage view) */}
+      {!compactFullscreenPageChrome && (
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          runSearch(activeTab.inputValue);
+          runSearch(activeTab.inputValue, { fromUserInput: true });
         }}
         className="px-2.5 pt-2 pb-1.5 flex items-center gap-1.5 shrink-0"
       >
@@ -1391,6 +1540,7 @@ export const AssistantMiniBrowser = forwardRef<
           Tìm
         </button>
       </form>
+      )}
 
       {/* 3. Navigation bar + Address indicator + External app/browser actions */}
       <div className="px-2.5 pb-1.5 flex items-center justify-between gap-1.5 border-b border-white/30 shrink-0">
@@ -1549,9 +1699,9 @@ export const AssistantMiniBrowser = forwardRef<
         </button>
       </div>
 
-      {/* Dedicated Open App button for active E-Commerce platform */}
-      {activeEcommerceMeta && (
-        <div className="px-2.5 py-1.5 bg-white/35 dark:bg-slate-900/40 border-b border-white/25 flex items-center justify-between gap-2 shrink-0">
+      {/* Dedicated Open App button for active E-Commerce platform (hidden when already expanded in webpage view) */}
+      {activeEcommerceMeta && !compactFullscreenPageChrome && (
+        <div className="px-2.5 py-1 bg-white/35 dark:bg-slate-900/40 border-b border-white/25 flex items-center justify-between gap-2 shrink-0">
           <span className="text-[11px] font-bold truncate">
             Sàn {activeEcommerceMeta.label}
             {activeTab.query ? `: "${activeTab.query}"` : ''}
@@ -1569,7 +1719,7 @@ export const AssistantMiniBrowser = forwardRef<
                 activeEcommerceMeta.packageName
               )
             }
-            className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold text-white bg-gradient-to-r ${activeEcommerceMeta.accentClass} shadow-sm flex items-center gap-1.5 shrink-0 cursor-pointer`}
+            className={`px-2.5 py-1 rounded-xl text-[11px] font-extrabold text-white bg-gradient-to-r ${activeEcommerceMeta.accentClass} shadow-sm flex items-center gap-1 shrink-0 cursor-pointer`}
           >
             <Smartphone className="w-3.5 h-3.5" />
             <span>Mở app {activeEcommerceMeta.label}</span>
@@ -1578,7 +1728,7 @@ export const AssistantMiniBrowser = forwardRef<
       )}
 
       {/* 5. Quick filter bar when a search query is active */}
-      {activeTab.query && activeTab.source !== 'more' && activeTab.source !== 'youtube' && !showHistory && (
+      {activeTab.query && !compactFullscreenPageChrome && activeTab.source !== 'more' && activeTab.source !== 'youtube' && !showHistory && (
         <div className="px-2.5 py-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar border-b border-white/25 text-[10px] shrink-0">
           {sortOptions.map((opt) => (
             <button
@@ -1996,19 +2146,10 @@ export const AssistantMiniBrowser = forwardRef<
         ) : activeTab.pageUrl ? (
           /* Embedded Webpage View (Native Android WebView slot OR Web preview iframe / honest fallback) */
           <div className="flex flex-col h-full min-h-[340px]">
-            {isDirectWebViewSource(activeTab.source) && (
-              <div className="px-3 py-1.5 bg-sky-500/12 border-b border-sky-300/35 text-[10px] font-semibold flex flex-wrap items-center justify-between gap-1.5 shrink-0">
-                <span>
-                  Đang mở <strong>trang tìm kiếm công khai</strong> của{' '}
-                  {getSourceLabel(activeTab.source, customSources)} (chưa kết nối API sản phẩm trực
-                  tiếp nên không tự tạo giá/ảnh giả).
-                </span>
-              </div>
-            )}
             {useNativeWv ? (
               <div
                 ref={viewportRef}
-                className="flex-1 min-h-[320px] w-full bg-white flex items-center justify-center"
+                className="flex-1 min-h-0 w-full bg-white flex items-center justify-center"
               >
                 <p className="text-xs text-slate-500 font-semibold">
                   Đang tải {extractDomainFromUrl(activeTab.pageUrl)}...
@@ -2132,15 +2273,21 @@ export const AssistantMiniBrowser = forwardRef<
               <p className="text-[11px] font-extrabold uppercase tracking-wide opacity-75">
                 Mở nhanh sàn chính thức
               </p>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                {visiblePlatformShortcuts.map((p) => {
+              <div className="grid grid-cols-6 sm:grid-cols-5 gap-2">
+                {visiblePlatformShortcuts.map((p, idx) => {
                   const homeUrl = buildPlatformSearchUrl(p.id, '', DEFAULT_BROWSER_FILTERS, customSources);
+                  const spanCls =
+                    visiblePlatformShortcuts.length === 5
+                      ? idx < 2
+                        ? 'col-span-3 sm:col-span-1'
+                        : 'col-span-2 sm:col-span-1'
+                      : 'col-span-3 sm:col-span-1';
                   return (
                     <button
                       key={p.id}
                       type="button"
                       onClick={() => openPageInternally(homeUrl, p.name, p.id)}
-                      className={`rounded-2xl p-2.5 text-left text-white bg-gradient-to-br ${p.accentClass} shadow-md hover:brightness-105 transition cursor-pointer`}
+                      className={`${spanCls} rounded-2xl p-2.5 text-left text-white bg-gradient-to-br ${p.accentClass} shadow-md hover:brightness-105 transition cursor-pointer`}
                     >
                       <p className="text-xs font-extrabold truncate">{p.name}</p>
                       <p className="text-[10px] opacity-85 truncate">{p.domain}</p>
@@ -2272,41 +2419,117 @@ export const AssistantMiniBrowser = forwardRef<
               </div>
             )}
 
-            {/* Quick e-commerce source switchers in Tab Tất cả */}
+            {/* Clean grouped Marketplace frames in Tab Tất cả */}
             {activeTab.source === 'all' && !activeTab.compareMode && (
-              <div className="space-y-1.5">
+              <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <p className="text-[11px] font-extrabold uppercase tracking-wide opacity-80">
-                    Mở tìm kiếm trực tiếp trên sàn
+                  <p className="text-[11px] font-extrabold uppercase tracking-wide opacity-80 flex items-center gap-1">
+                    <Store className="w-3.5 h-3.5 text-sky-600" />
+                    <span>Khung sàn mua sắm cho &ldquo;{activeTab.query}&rdquo;</span>
                   </p>
-                  <span className="text-[10px] app-text-muted">Liên kết công khai</span>
+                  <span className="text-[10px] app-text-muted">Chạm sàn để xem ngay</span>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  {visiblePlatformShortcuts.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => handleSelectSource(p.id)}
-                      className={`rounded-2xl p-2.5 text-left text-white bg-gradient-to-br ${p.accentClass} shadow-md hover:brightness-105 transition cursor-pointer`}
-                    >
-                      <p className="text-xs font-extrabold truncate">{p.name}</p>
-                      <p className="text-[10px] opacity-90 truncate">
-                        Tìm &ldquo;{activeTab.query}&rdquo;
-                      </p>
-                    </button>
-                  ))}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {visiblePlatformShortcuts.map((p) => {
+                    const platformUrl = buildPlatformSearchUrl(
+                      p.id,
+                      activeTab.query,
+                      activeTab.filters,
+                      customSources
+                    );
+                    const platformItems = activeTab.webResults.filter(
+                      (r) => r.sourcePlatform === p.id
+                    );
+                    return (
+                      <div
+                        key={p.id}
+                        className="rounded-2xl overflow-hidden border border-white/60 bg-white/55 dark:bg-slate-900/55 shadow-sm flex flex-col"
+                      >
+                        <div
+                          className={`px-3 py-2 text-white bg-gradient-to-r ${p.accentClass} flex items-center justify-between gap-2`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleSelectSource(p.id)}
+                            className="text-left min-w-0 flex-1 cursor-pointer"
+                          >
+                            <p className="text-xs font-extrabold truncate">{p.name}</p>
+                            <p className="text-[10px] opacity-90 truncate">
+                              Tìm &ldquo;{activeTab.query}&rdquo;
+                              {platformItems.length > 0 ? ` · ${platformItems.length} kết quả` : ''}
+                            </p>
+                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleSelectSource(p.id)}
+                              className="px-2 py-1 rounded-lg bg-white/25 hover:bg-white/35 text-[10px] font-extrabold cursor-pointer"
+                            >
+                              Mở sàn
+                            </button>
+                            {p.packageName && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void nativeOpenOfficialAppOrWeb(platformUrl, p.packageName)
+                                }
+                                aria-label={`Mở app ${p.name}`}
+                                className="p-1.5 rounded-lg bg-white/20 hover:bg-white/30 cursor-pointer"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {platformItems.length > 0 ? (
+                          <div className="p-2 space-y-1.5">
+                            {platformItems.slice(0, 3).map((item, idx) => (
+                              <button
+                                key={`${item.url}-${idx}`}
+                                type="button"
+                                onClick={() => openPageInternally(item.url, item.title, p.id)}
+                                className="w-full text-left px-2.5 py-1.5 rounded-xl bg-white/75 dark:bg-slate-800/75 hover:bg-white dark:hover:bg-slate-800 border border-white/60 transition cursor-pointer"
+                              >
+                                <p className="text-[11px] font-bold text-sky-800 dark:text-sky-200 line-clamp-1">
+                                  {item.title}
+                                </p>
+                                {item.snippet && (
+                                  <p className="text-[10px] app-text-muted line-clamp-1">
+                                    {item.snippet}
+                                  </p>
+                                )}
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleSelectSource(p.id)}
+                            className="px-3 py-2 text-left text-[11px] app-text-muted hover:text-sky-700 dark:hover:text-sky-300 transition cursor-pointer"
+                          >
+                            Mở trang tìm kiếm trực tiếp trên {p.name} cho &ldquo;{activeTab.query}&rdquo;
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
 
-            {/* Web results (for Tab Tất cả and Tab Web) */}
+            {/* Web results (non-marketplace websites in Tab Tất cả, full list in Tab Web) */}
             {(activeTab.source === 'all' || activeTab.source === 'web') && (
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-[11px] font-extrabold uppercase tracking-wide opacity-80 flex items-center gap-1">
                     <Globe className="w-3.5 h-3.5 text-sky-600" />
-                    Kết quả Web thực tế
-                    {activeTab.webResults.length > 0 ? ` (${activeTab.webResults.length})` : ''}
+                    {activeTab.source === 'all'
+                      ? 'Website & cửa hàng gợi ý'
+                      : 'Kết quả Web thực tế'}
+                    {activeTab.webResults.length > 0 && activeTab.source === 'web'
+                      ? ` (${activeTab.webResults.length})`
+                      : ''}
                   </p>
                   <button
                     type="button"
@@ -2360,38 +2583,37 @@ export const AssistantMiniBrowser = forwardRef<
                 )}
 
                 {activeTab.source === 'all'
-                  ? groupedWebByPlatform.map((group) => (
-                      <div key={group.key} className="space-y-1.5">
-                        <p className="text-[10px] font-extrabold uppercase opacity-65">
-                          {group.label} ({group.items.length})
-                        </p>
-                        {group.items.map((item, idx) => (
-                          <div
-                            key={`${item.url}-${idx}`}
-                            className="app-card-muted px-3 py-2 flex items-center justify-between gap-2 hover:bg-white/75 dark:hover:bg-slate-800/70 transition"
-                          >
-                            <button
-                              type="button"
-                              onClick={() => openPageInternally(item.url, item.title, activeTab.source)}
-                              className="text-left min-w-0 flex-1 cursor-pointer"
+                  ? groupedWebByPlatform
+                      .filter((group) => group.key === 'web')
+                      .map((group) => (
+                        <div key={group.key} className="space-y-1.5">
+                          {group.items.map((item, idx) => (
+                            <div
+                              key={`${item.url}-${idx}`}
+                              className="app-card-muted px-3 py-2 flex items-center justify-between gap-2 hover:bg-white/75 dark:hover:bg-slate-800/70 transition"
                             >
-                              <p className="text-xs font-extrabold text-sky-800 dark:text-sky-200 line-clamp-1">
-                                {item.title}
-                              </p>
-                              <p className="text-[10px] app-text-muted truncate">{item.domain}</p>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void nativeOpenExternalUrl(item.url)}
-                              aria-label={`Mở ngoài ${item.title}`}
-                              className="p-1.5 rounded-lg hover:bg-white/60 shrink-0 cursor-pointer"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5 opacity-70" />
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    ))
+                              <button
+                                type="button"
+                                onClick={() => openPageInternally(item.url, item.title, activeTab.source)}
+                                className="text-left min-w-0 flex-1 cursor-pointer"
+                              >
+                                <p className="text-xs font-extrabold text-sky-800 dark:text-sky-200 line-clamp-1">
+                                  {item.title}
+                                </p>
+                                <p className="text-[10px] app-text-muted truncate">{item.domain}</p>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void nativeOpenExternalUrl(item.url)}
+                                aria-label={`Mở ngoài ${item.title}`}
+                                className="p-1.5 rounded-lg hover:bg-white/60 shrink-0 cursor-pointer"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5 opacity-70" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      ))
                   : activeTab.webResults.map((item, idx) => (
                       <div
                         key={`${item.url}-${idx}`}

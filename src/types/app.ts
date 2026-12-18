@@ -36,6 +36,7 @@ export interface InventoryItem {
   name: string;
   price: number;
   stock: number;
+  lowStockThreshold?: number;
   imageUrl?: string;
   condition?: string;
   createdAt: string;
@@ -53,6 +54,8 @@ export interface Order {
   depositAmount: number;
   depositMethod: PaymentMethod;
   shippingFee: number;
+  shippingPayer?: 'customer' | 'owner';
+  shippingPaymentMethod?: PaymentMethod;
   remainingAmount: number;
   remainingMethod: RemainingMethod;
   deliveryDate: string;
@@ -62,6 +65,7 @@ export interface Order {
   bankAccountOwner?: string;
   paymentDeposit?: PaymentDetail;
   paymentRemaining?: PaymentDetail;
+  paymentShipping?: PaymentDetail;
   warranty?: string;
   notes?: string;
   createdAt: string;
@@ -197,6 +201,8 @@ export interface ParsedTransferAlert {
   productHint?: string;
   noteContent: string;
   notificationId: string;
+  receivedAtMs?: number;
+  paymentVerified?: boolean;
 }
 
 export interface ChatMessage {
@@ -204,6 +210,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   text: string;
   timestamp: string;
+  speakerLabel?: 'Chủ nhân' | 'Người khác' | 'Chưa xác định';
   music?: {
     title: string;
     artist: string;
@@ -248,89 +255,6 @@ export interface ChatMessage {
   };
   webQuery?: string;
   actionSummary?: string;
-  lotteryStations?: Array<{
-    id: string;
-    name: string;
-    region?: string;
-    regionLabel?: string;
-    drawTime?: string;
-  }>;
-  lotteryResult?: LotteryResultPayload;
-}
-
-export type InvoiceTemplateId =
-  | 'standard'
-  | 'classic_table'
-  | 'thermal_k80'
-  | 'warranty_handover'
-  | 'minimal_vip'
-  | 'thermal_k58'
-  | 'corporate_vat'
-  | 'a5_compact'
-  | 'shipping_cod_label'
-  | 'deposit_receipt'
-  | 'installment_ledger'
-  | 'tech_service_ticket'
-  | 'showroom_luxury'
-  | 'modern_gradient'
-  | 'factory_wholesale'
-  | 'qr_banking_focus'
-  | 'two_copy_carbon'
-  | 'dark_monochrome'
-  | 'gift_vip_care'
-  | 'bilingual_en_vi';
-
-export interface WifiPrinterDevice {
-  name: string;
-  ip: string;
-  port: number;
-  serviceType?: string;
-}
-
-export interface SavedWifiPrinter {
-  id: string;
-  name: string;
-  ip: string;
-  port: number;
-  paperSize?: 'A4' | 'A5' | '58mm' | '80mm';
-  mode?: 'escpos_tcp' | 'android_print_manager';
-  isDefault?: boolean;
-  lastTestedAt?: string;
-  lastConnectedAt?: string;
-}
-
-export interface PocketDetectionState {
-  supported: boolean;
-  enabled: boolean;
-  inPocket: boolean;
-}
-
-export interface LotteryPrizeEntry {
-  label: string;
-  numbers: string[];
-}
-
-export interface LotteryResultPayload {
-  ok?: boolean;
-  status: 'available' | 'not_drawn_yet' | 'source_unavailable' | 'station_not_found';
-  isTodayResult?: boolean;
-  station?: {
-    id: string;
-    name: string;
-    region?: string;
-    regionLabel?: string;
-    drawTime?: string;
-  };
-  stationName?: string;
-  region?: string;
-  drawDate?: string;
-  displayDate?: string;
-  weekdayLabel?: string;
-  latestAvailableDate?: string;
-  prizes?: LotteryPrizeEntry[];
-  sourceName?: string;
-  sourceUrl?: string;
-  message: string;
 }
 
 export interface WeatherState {
@@ -463,7 +387,7 @@ export interface AppSettings {
   shakeAndPowerFallbackEnabled?: boolean;
   lockScreenPermissionsDone?: boolean;
   tingSoundEnabled?: boolean;
-  pocketDetectionEnabled?: boolean;
+  pocketSensorEnabled?: boolean;
   antiSelfAudioEnabled?: boolean;
   assistantVolume: number;
   mediaVolume: number;
@@ -471,6 +395,7 @@ export interface AppSettings {
   speechRate?: number;
   shareSpeechRateWithNotifications?: boolean;
   readNotificationsDuringDnd?: boolean;
+  voiceProfileEnabled?: boolean;
   manualWeatherLocation?: string;
   downloadedVoices: VoicePersonaId[];
   hourlyAnnouncementHours: number[];
@@ -478,9 +403,6 @@ export interface AppSettings {
   weatherRepeatMinutes: 15 | 30;
   businessLogoUrl: string;
   signatureImageUrl: string;
-  defaultInvoiceTemplate?: InvoiceTemplateId;
-  defaultWifiPrinter?: SavedWifiPrinter | null;
-  wifiPrinters?: SavedWifiPrinter[];
   permissions: {
     notifications: boolean;
     microphone: boolean;

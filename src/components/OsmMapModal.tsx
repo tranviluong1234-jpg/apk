@@ -9,7 +9,11 @@ import {
   Crosshair,
   ExternalLink,
   MapPin,
+  Maximize2,
+  Minimize2,
+  Minus,
   Navigation,
+  Plus,
   Search,
   Volume2,
   VolumeX,
@@ -33,6 +37,7 @@ import { speakVietnamese, stopAllSpeech } from '../utils/tts';
 
 export interface OsmMapModalProps {
   isOpen: boolean;
+  isActive?: boolean;
   destinationAddress: string;
   destinationLabel?: string;
   customerPhone?: string;
@@ -157,6 +162,7 @@ function getBrowserPosition(options: PositionOptions): Promise<GeolocationPositi
 
 export const OsmMapModal: React.FC<OsmMapModalProps> = ({
   isOpen,
+  isActive = true,
   destinationAddress,
   destinationLabel = 'Điểm giao máy',
   customerPhone,
@@ -197,7 +203,21 @@ export const OsmMapModal: React.FC<OsmMapModalProps> = ({
   const [statusNote, setStatusNote] = useState('');
   const [showSteps, setShowSteps] = useState(false);
   const [showSearchBar, setShowSearchBar] = useState(false);
+  const [mapExpanded, setMapExpanded] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(loadMapVoiceEnabled);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setMapExpanded(false);
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (isOpen && !isActive) {
+      stopAllSpeech();
+      onClose();
+    }
+  }, [isOpen, isActive, onClose]);
 
   const speakMapPrompt = useCallback(
     (text: string, forceSpeak = false) => {
@@ -447,7 +467,6 @@ export const OsmMapModal: React.FC<OsmMapModalProps> = ({
       zoomControl: false,
     });
 
-    L.control.zoom({ position: 'topright' }).addTo(map);
     const layerGroup = L.layerGroup().addTo(map);
     mapRef.current = map;
     routeLayerRef.current = layerGroup;
@@ -484,14 +503,14 @@ export const OsmMapModal: React.FC<OsmMapModalProps> = ({
     };
   }, [isOpen]);
 
-  // Recalculate Leaflet size when drawer/search bar changes viewport height
+  // Recalculate Leaflet size when drawer/search bar/fullscreen changes viewport height
   useEffect(() => {
     if (!isOpen || !mapRef.current) return;
     const t = window.setTimeout(() => {
       mapRef.current?.invalidateSize();
-    }, 180);
+    }, 120);
     return () => window.clearTimeout(t);
-  }, [isOpen, showSteps, showSearchBar, Boolean(route)]);
+  }, [isOpen, showSteps, showSearchBar, mapExpanded, Boolean(route)]);
 
   // Switch OSM tile layer (Standard OSM vs Esri Satellite)
   useEffect(() => {
@@ -921,191 +940,214 @@ export const OsmMapModal: React.FC<OsmMapModalProps> = ({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[105] w-full h-[100dvh] bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden"
+      className="fixed inset-x-0 top-0 bottom-[calc(82px+env(safe-area-inset-bottom,0px))] lg:bottom-0 z-[36] w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden"
       role="dialog"
       aria-modal="true"
       aria-label={destinationLabel}
     >
       {/* Compact High-Contrast Top Header anchored safely below Android status bar */}
       <header
-        className="shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 sm:px-4 pb-2 space-y-2 shadow-sm"
-        style={{ paddingTop: 'max(0.65rem, env(safe-area-inset-top, 0px))' }}
+        className={`shrink-0 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 sm:px-4 ${
+          mapExpanded ? 'pb-1.5 space-y-1.5' : 'pb-2 space-y-2'
+        } shadow-sm`}
+        style={{ paddingTop: 'max(0.55rem, env(safe-area-inset-top, 0px))' }}
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-1.5">
           <button
             type="button"
             onClick={() => {
               stopAllSpeech();
               onClose();
             }}
-            className="min-h-[42px] px-3 rounded-xl bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap shadow-sm"
+            className="min-h-[38px] px-2.5 rounded-xl bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 text-white text-xs font-extrabold flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap shadow-sm"
           >
             <ArrowLeft className="w-4 h-4" />
             <span>Quay lại</span>
           </button>
 
           <div className="min-w-0 flex-1 text-center px-1">
-            <h2 className="text-sm sm:text-base font-extrabold truncate">
+            <h2 className="text-xs sm:text-sm font-extrabold truncate">
               {destinationLabel}
             </h2>
-            <p className="text-[11px] text-slate-600 dark:text-slate-400 truncate">
-              {destPoint?.label || queryAddress || 'Đang tìm điểm đến...'}
-            </p>
+            {!mapExpanded && (
+              <p className="text-[11px] text-slate-600 dark:text-slate-400 truncate">
+                {destPoint?.label || queryAddress || 'Đang tìm điểm đến...'}
+              </p>
+            )}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              onClick={() => setShowSearchBar((v) => !v)}
-              aria-label="Tìm địa chỉ khác"
-              className={`min-h-[42px] min-w-[42px] px-2.5 rounded-xl border text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
-                showSearchBar
-                  ? 'bg-blue-600 text-white border-blue-600'
+              onClick={() => setMapExpanded((v) => !v)}
+              aria-label={mapExpanded ? 'Thu gọn bản đồ' : 'Mở rộng bản đồ toàn màn hình'}
+              className={`min-h-[38px] px-2.5 rounded-xl border text-[11px] font-extrabold flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
+                mapExpanded
+                  ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
                   : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
               }`}
             >
-              <Search className="w-4 h-4" />
+              {mapExpanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              <span className="hidden sm:inline">{mapExpanded ? 'Thu gọn' : 'Toàn màn hình'}</span>
             </button>
+
+            {!mapExpanded && (
+              <button
+                type="button"
+                onClick={() => setShowSearchBar((v) => !v)}
+                aria-label="Tìm địa chỉ khác"
+                className={`min-h-[38px] min-w-[38px] px-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                  showSearchBar
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
+                }`}
+              >
+                <Search className="w-4 h-4" />
+              </button>
+            )}
 
             <button
               type="button"
               onClick={toggleVoiceGuidance}
-              className={`min-h-[42px] px-3 rounded-xl border text-xs font-extrabold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
+              aria-label={voiceEnabled ? 'Tắt giọng đọc chỉ đường' : 'Bật giọng đọc chỉ đường'}
+              className={`min-h-[38px] px-2.5 rounded-xl border text-[11px] font-extrabold flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
                 voiceEnabled
                   ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
                   : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
               }`}
             >
-              {voiceEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-              <span>{voiceEnabled ? 'Âm: BẬT' : 'Âm: TẮT'}</span>
+              {voiceEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+              <span className="hidden sm:inline">{voiceEnabled ? 'Âm: BẬT' : 'Âm: TẮT'}</span>
             </button>
           </div>
         </div>
 
         {/* Collapsible Address Search Bar */}
-        {showSearchBar && (
+        {showSearchBar && !mapExpanded && (
           <form onSubmit={handleSearchDestination} className="flex items-center gap-2 pt-0.5">
             <input
               type="text"
               value={queryAddress}
               onChange={(e) => setQueryAddress(e.target.value)}
               placeholder="Nhập địa chỉ giao máy để tìm đường..."
-              className="flex-1 min-h-[42px] px-3.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-sm font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="flex-1 min-h-[40px] px-3.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-sm font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
             <button
               type="submit"
               disabled={loadingGeo || !queryAddress.trim()}
-              className="min-h-[42px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              className="min-h-[40px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
               {loadingGeo ? 'Đang tìm...' : 'Tìm'}
             </button>
           </form>
         )}
 
-        {/* Single Horizontal Row of Clean Controls */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
-          <button
-            type="button"
-            onClick={() => void detectCurrentGps()}
-            disabled={gpsLoading}
-            className={`min-h-[36px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
-              originMode === 'gps'
-                ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-200 dark:border-slate-700'
-            }`}
-          >
-            <MapPin className="w-3.5 h-3.5" />
-            <span>{gpsLoading ? 'Đang định vị...' : 'GPS của tôi'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleUseShopOrigin()}
-            className={`min-h-[36px] px-3 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
-              originMode === 'shop'
-                ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-200 dark:border-slate-700'
-            }`}
-          >
-            Từ cửa hàng
-          </button>
-
-          <span className="text-slate-300 dark:text-slate-700 px-0.5" aria-hidden="true">
-            |
-          </span>
-
-          <button
-            type="button"
-            onClick={() => {
-              setProfile('driving');
-              void launchExternalGoogleMaps('driving');
-            }}
-            className={`min-h-[36px] px-3 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
-              profile === 'driving'
-                ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-            }`}
-          >
-            Xe máy
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setProfile('driving');
-              void launchExternalGoogleMaps('driving');
-            }}
-            className={`min-h-[36px] px-3 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
-              profile === 'driving'
-                ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-            }`}
-          >
-            Ô tô
-          </button>
-
-          {(
-            [
-              { id: 'bike', label: 'Xe đạp' },
-              { id: 'foot', label: 'Đi bộ' },
-            ] as Array<{ id: TravelProfile; label: string }>
-          ).map((m) => (
+        {/* Single Horizontal Row of Clean Controls (collapsed when fullscreen map is toggled) */}
+        {!mapExpanded && (
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
             <button
-              key={m.id}
               type="button"
-              onClick={() => setProfile(m.id)}
-              className={`min-h-[36px] px-3 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
-                profile === m.id
+              onClick={() => void detectCurrentGps()}
+              disabled={gpsLoading}
+              className={`min-h-[34px] px-2.5 rounded-lg text-xs font-bold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
+                originMode === 'gps'
+                  ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <MapPin className="w-3.5 h-3.5" />
+              <span>{gpsLoading ? 'Đang định vị...' : 'GPS của tôi'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleUseShopOrigin()}
+              className={`min-h-[34px] px-2.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
+                originMode === 'shop'
+                  ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              Từ cửa hàng
+            </button>
+
+            <span className="text-slate-300 dark:text-slate-700 px-0.5" aria-hidden="true">
+              |
+            </span>
+
+            <button
+              type="button"
+              onClick={() => {
+                setProfile('driving');
+                void launchExternalGoogleMaps('driving');
+              }}
+              className={`min-h-[34px] px-2.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
+                profile === 'driving'
                   ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white'
                   : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
               }`}
             >
-              {m.label}
+              Xe máy
             </button>
-          ))}
 
-          <button
-            type="button"
-            onClick={() =>
-              setTileMode((prev) =>
-                prev === 'osm' ? 'satellite' : prev === 'satellite' && hasGoogleMapsKey ? 'google' : 'osm'
-              )
-            }
-            className={`min-h-[36px] px-3 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
-              tileMode !== 'osm'
-                ? 'bg-indigo-600 text-white border-indigo-600'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-            }`}
-          >
-            {tileMode === 'osm'
-              ? 'Vệ tinh'
-              : tileMode === 'satellite'
-                ? hasGoogleMapsKey
-                  ? 'Google Maps'
-                  : 'Bản đồ OSM'
-                : 'Bản đồ OSM'}
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={() => {
+                setProfile('driving');
+                void launchExternalGoogleMaps('driving');
+              }}
+              className={`min-h-[34px] px-2.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
+                profile === 'driving'
+                  ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              Ô tô
+            </button>
+
+            {(
+              [
+                { id: 'bike', label: 'Xe đạp' },
+                { id: 'foot', label: 'Đi bộ' },
+              ] as Array<{ id: TravelProfile; label: string }>
+            ).map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setProfile(m.id)}
+                className={`min-h-[34px] px-2.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
+                  profile === m.id
+                    ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+
+            <button
+              type="button"
+              onClick={() =>
+                setTileMode((prev) =>
+                  prev === 'osm' ? 'satellite' : prev === 'satellite' && hasGoogleMapsKey ? 'google' : 'osm'
+                )
+              }
+              className={`min-h-[34px] px-2.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
+                tileMode !== 'osm'
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              {tileMode === 'osm'
+                ? 'Vệ tinh'
+                : tileMode === 'satellite'
+                  ? hasGoogleMapsKey
+                    ? 'Google Maps'
+                    : 'Bản đồ OSM'
+                  : 'Bản đồ OSM'}
+            </button>
+          </div>
+        )}
       </header>
 
       {/* Full-Bleed Map Canvas */}
@@ -1118,10 +1160,10 @@ export const OsmMapModal: React.FC<OsmMapModalProps> = ({
           <div ref={googleMapHostRef} className="w-full h-full z-0" />
         )}
 
-        {/* Floating Map Status Banner + Quick GPS Enable CTA */}
-        {statusNote && (
-          <div className="absolute top-3 left-3 right-14 z-[400] flex flex-wrap items-center gap-2 pointer-events-auto">
-            <div className="inline-flex flex-wrap items-center gap-2 max-w-full bg-white/95 dark:bg-slate-900/95 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold shadow-md backdrop-blur-sm">
+        {/* Compact Map Status Banner (non-blocking top-left) */}
+        {statusNote && !mapExpanded && (
+          <div className="absolute top-2.5 left-2.5 right-14 z-[400] flex flex-wrap items-center gap-1.5 pointer-events-none">
+            <div className="inline-flex flex-wrap items-center gap-2 max-w-full bg-white/92 dark:bg-slate-900/92 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold shadow-sm backdrop-blur-sm pointer-events-auto">
               <span>{statusNote}</span>
               {gpsDisabled && (
                 <button
@@ -1129,167 +1171,215 @@ export const OsmMapModal: React.FC<OsmMapModalProps> = ({
                   onClick={() => {
                     void nativeOpenLocationSettings();
                   }}
-                  className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-extrabold cursor-pointer whitespace-nowrap"
+                  className="px-2 py-0.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-extrabold cursor-pointer whitespace-nowrap"
                 >
-                  Bật GPS / Vị trí
+                  Bật GPS
                 </button>
               )}
             </div>
           </div>
         )}
 
-        {/* Floating Re-center & GPS Controls in Bottom-Right */}
-        <div className="absolute bottom-4 right-3 z-[400] flex flex-col gap-2">
+        {/* Single Slim Floating Corner Control Stack (zoom + locate + fit route; no directional arrows) */}
+        <div className="absolute bottom-3 right-2.5 z-[400] flex flex-col rounded-xl overflow-hidden bg-white/95 dark:bg-slate-900/95 border border-slate-300/80 dark:border-slate-700 shadow-lg divide-y divide-slate-200 dark:divide-slate-800">
+          {tileMode !== 'google' && (
+            <>
+              <button
+                type="button"
+                onClick={() => mapRef.current?.zoomIn()}
+                aria-label="Phóng to bản đồ"
+                title="Phóng to"
+                className="w-9 h-9 flex items-center justify-center text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => mapRef.current?.zoomOut()}
+                aria-label="Thu nhỏ bản đồ"
+                title="Thu nhỏ"
+                className="w-9 h-9 flex items-center justify-center text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition cursor-pointer"
+              >
+                <Minus className="w-4 h-4" />
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={() => void detectCurrentGps()}
-            title="Định vị GPS của tôi"
-            className="min-h-[44px] px-3.5 rounded-xl bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 border border-slate-300 dark:border-slate-700 shadow-lg text-xs font-extrabold flex items-center gap-1.5 cursor-pointer active:scale-95 transition-transform"
+            aria-label="Định vị GPS của tôi"
+            title="Vị trí của tôi"
+            className="w-9 h-9 flex items-center justify-center text-blue-600 dark:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition cursor-pointer"
           >
-            <Crosshair className="w-4 h-4" />
-            <span>{gpsLoading ? 'Đang dò...' : 'Vị trí tôi'}</span>
+            <Crosshair className={`w-4 h-4 ${gpsLoading ? 'animate-spin' : ''}`} />
           </button>
-
           <button
             type="button"
-            onClick={() => {
-              fitFullRoute();
-              void launchExternalGoogleMaps(profile);
-            }}
-            title="Canh lộ trình & mở Google Maps"
-            className="min-h-[44px] px-3.5 rounded-xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 shadow-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer active:scale-95 transition-transform"
+            onClick={() => fitFullRoute()}
+            aria-label="Canh vừa lộ trình"
+            title="Canh lộ trình"
+            className="w-9 h-9 flex items-center justify-center text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition cursor-pointer"
           >
             <Navigation className="w-4 h-4" />
-            <span>Canh lộ trình</span>
           </button>
         </div>
       </div>
 
-      {/* High-Contrast Bottom Sheet Controls & Turn-by-Turn Drawer */}
-      <section
-        className="shrink-0 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 px-4 pt-3 rounded-t-2xl shadow-[0_-8px_24px_rgba(15,23,42,0.12)] space-y-3"
-        style={{ paddingBottom: 'max(1rem, env(safe-area-inset-bottom, 0px))' }}
-      >
-        {/* Route Metric Summary Row */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0">
+      {/* High-Contrast Bottom Sheet Controls & Turn-by-Turn Drawer (ultra-compact in fullscreen mode) */}
+      {mapExpanded ? (
+        <section className="shrink-0 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 px-3 py-2 flex items-center justify-between gap-2 shadow-sm">
+          <div className="min-w-0 flex items-center gap-2">
             {route ? (
-              <div className="flex items-baseline gap-2.5 flex-wrap">
-                <span className="text-xl font-extrabold font-mono tabular-nums text-blue-700 dark:text-blue-400">
-                  {formatDistanceLabel(route.distanceMeters)}
-                </span>
-                <span className="text-base font-extrabold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                  · {formatDurationLabel(route.durationSeconds)}
-                </span>
-                {originMode === 'gps' && gpsAccuracy && (
-                  <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-                    GPS ±{gpsAccuracy}m
-                  </span>
-                )}
-              </div>
+              <span className="text-sm font-extrabold font-mono tabular-nums text-blue-700 dark:text-blue-400 truncate">
+                {formatDistanceLabel(route.distanceMeters)} · {formatDurationLabel(route.durationSeconds)}
+              </span>
             ) : (
-              <p className="text-sm font-bold text-slate-700 dark:text-slate-300">
-                {loadingGeo
-                  ? 'Đang tự động ghim điểm giao hàng...'
-                  : loadingRoute
-                    ? 'Đang vẽ tuyến đường ngắn nhất...'
-                    : 'Đang chuẩn bị lộ trình chỉ đường...'}
+              <span className="text-xs font-bold text-slate-700 dark:text-slate-300 truncate">
+                {destinationLabel}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => void launchExternalGoogleMaps(profile)}
+              className="min-h-[36px] px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Mở Google Maps</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMapExpanded(false)}
+              className="min-h-[36px] px-3 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs font-bold cursor-pointer whitespace-nowrap"
+            >
+              Thu gọn
+            </button>
+          </div>
+        </section>
+      ) : (
+        <section className="shrink-0 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 px-3.5 py-2.5 rounded-t-2xl shadow-[0_-8px_24px_rgba(15,23,42,0.12)] space-y-2.5">
+          {/* Route Metric Summary Row */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              {route ? (
+                <div className="flex items-baseline gap-2.5 flex-wrap">
+                  <span className="text-lg font-extrabold font-mono tabular-nums text-blue-700 dark:text-blue-400">
+                    {formatDistanceLabel(route.distanceMeters)}
+                  </span>
+                  <span className="text-sm font-extrabold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                    · {formatDurationLabel(route.durationSeconds)}
+                  </span>
+                  {originMode === 'gps' && gpsAccuracy && (
+                    <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">
+                      GPS ±{gpsAccuracy}m
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-300">
+                  {loadingGeo
+                    ? 'Đang tự động ghim điểm giao hàng...'
+                    : loadingRoute
+                      ? 'Đang vẽ tuyến đường ngắn nhất...'
+                      : 'Đang chuẩn bị lộ trình chỉ đường...'}
+                </p>
+              )}
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                {originMode === 'gps' ? originPoint.label : `Từ ${shopAddress}`}
               </p>
-            )}
-            <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-              {originMode === 'gps' ? originPoint.label : `Từ ${shopAddress}`}
-            </p>
-          </div>
+            </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            {route && (
-              <button
-                type="button"
-                onClick={handleSpeakFullRoute}
-                className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              >
-                <Volume2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                <span>Đọc đường</span>
-              </button>
-            )}
-
-            {route && route.steps.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowSteps((v) => !v)}
-                className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <span>{showSteps ? 'Ẩn chặng' : `Chi tiết (${route.steps.length})`}</span>
-                {showSteps ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Expandable High-Contrast Turn-by-Turn List */}
-        {showSteps && route && route.steps.length > 0 && (
-          <ol className="max-h-44 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border-t border-slate-200 dark:border-slate-800 pt-1">
-            {route.steps.map((st, idx) => (
-              <li key={idx}>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {route && (
                 <button
                   type="button"
-                  onClick={() =>
-                    speakMapPrompt(
-                      `${st.instruction}, khoảng ${formatDistanceLabel(st.distanceMeters)}`,
-                      true
-                    )
-                  }
-                  className="w-full py-2.5 px-1 text-left flex items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-lg cursor-pointer"
+                  onClick={handleSpeakFullRoute}
+                  className="min-h-[36px] px-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
-                  <span className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    {idx + 1}. {st.instruction}
-                  </span>
-                  <span className="font-mono tabular-nums text-xs font-bold text-slate-500 dark:text-slate-400 shrink-0">
-                    {formatDistanceLabel(st.distanceMeters)}
-                  </span>
+                  <Volume2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  <span>Đọc đường</span>
                 </button>
-              </li>
-            ))}
-          </ol>
-        )}
+              )}
 
-        {/* Primary Thumb-Zone CTA Row */}
-        <div className="flex flex-wrap items-center gap-2 pt-0.5">
-          <button
-            type="button"
-            onClick={() => void launchExternalGoogleMaps(profile)}
-            className="flex-1 min-h-[46px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-[0.99] text-white text-sm font-extrabold flex items-center justify-center gap-2 shadow-md cursor-pointer whitespace-nowrap"
-          >
-            <ExternalLink className="w-4 h-4" />
-            <span>Mở Google Maps ngoài</span>
-          </button>
+              {route && route.steps.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowSteps((v) => !v)}
+                  className="min-h-[36px] px-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 text-xs font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <span>{showSteps ? 'Ẩn chặng' : `Chi tiết (${route.steps.length})`}</span>
+                  {showSteps ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
+                </button>
+              )}
+            </div>
+          </div>
 
-          {onSelectAddress && queryAddress.trim() && (
+          {/* Expandable High-Contrast Turn-by-Turn List */}
+          {showSteps && route && route.steps.length > 0 && (
+            <ol className="max-h-40 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border-t border-slate-200 dark:border-slate-800 pt-1">
+              {route.steps.map((st, idx) => (
+                <li key={idx}>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      speakMapPrompt(
+                        `${st.instruction}, khoảng ${formatDistanceLabel(st.distanceMeters)}`,
+                        true
+                      )
+                    }
+                    className="w-full py-2 px-1 text-left flex items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-lg cursor-pointer"
+                  >
+                    <span className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {idx + 1}. {st.instruction}
+                    </span>
+                    <span className="font-mono tabular-nums text-xs font-bold text-slate-500 dark:text-slate-400 shrink-0">
+                      {formatDistanceLabel(st.distanceMeters)}
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ol>
+          )}
+
+          {/* Primary Thumb-Zone CTA Row */}
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <button
+              type="button"
+              onClick={() => void launchExternalGoogleMaps(profile)}
+              className="flex-1 min-h-[42px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-[0.99] text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 shadow-md cursor-pointer whitespace-nowrap"
+            >
+              <ExternalLink className="w-4 h-4" />
+              <span>Mở Google Maps ngoài</span>
+            </button>
+
+            {onSelectAddress && queryAddress.trim() && (
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectAddress(queryAddress.trim());
+                  speakMapPrompt('Đã cập nhật địa chỉ giao máy vào đơn hàng');
+                  onClose();
+                }}
+                className="min-h-[42px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-extrabold cursor-pointer whitespace-nowrap"
+              >
+                Dùng địa chỉ này
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {
-                onSelectAddress(queryAddress.trim());
-                speakMapPrompt('Đã cập nhật địa chỉ giao máy vào đơn hàng');
+                stopAllSpeech();
                 onClose();
               }}
-              className="min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-extrabold cursor-pointer whitespace-nowrap"
+              className="min-h-[42px] px-3.5 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 text-xs sm:text-sm font-bold cursor-pointer whitespace-nowrap"
             >
-              Dùng địa chỉ này
+              Xong
             </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              stopAllSpeech();
-              onClose();
-            }}
-            className="min-h-[46px] px-4 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 text-xs sm:text-sm font-bold cursor-pointer whitespace-nowrap"
-          >
-            Xong
-          </button>
-        </div>
-      </section>
+          </div>
+        </section>
+      )}
     </div>,
     document.body
   );

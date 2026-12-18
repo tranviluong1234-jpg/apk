@@ -183,11 +183,12 @@ public final class EmbeddedBrowserManager {
         wv.setVerticalScrollBarEnabled(true);
         wv.setHorizontalScrollBarEnabled(false);
         wv.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        wv.setLayerType(View.LAYER_TYPE_HARDWARE, null);
 
         WebSettings settings = wv.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
-        settings.setDatabaseEnabled(false);
+        settings.setDatabaseEnabled(true);
         settings.setSupportMultipleWindows(false);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
         settings.setLoadWithOverviewMode(true);
@@ -478,6 +479,7 @@ public final class EmbeddedBrowserManager {
             lp.width = Math.max(1, boundWidth);
             lp.height = Math.max(1, boundHeight);
             webView.setLayoutParams(lp);
+            webView.requestLayout();
         }
         if (boundWidth < 40 || boundHeight < 40) {
             webView.setVisibility(View.GONE);

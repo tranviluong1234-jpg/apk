@@ -1,16 +1,15 @@
-import { InvoiceTemplateId, Order, SavedWifiPrinter } from '../types/app';
+import { Order } from '../types/app';
 import {
   getBridge,
   isNativeAndroid,
   nativeGetBluetoothStatus,
+  nativePrintWifiEscPos,
   nativeRequestEnableBluetooth,
 } from './capacitorBridge';
 import { formatVND } from './format';
 
-export type { InvoiceTemplateId };
-
 export const SAVED_BT_PRINTER_KEY = 'vl_saved_bt_printer';
-export const SAVED_WIFI_PRINTER_KEY = 'vl_saved_wifi_printer_v1';
+export const SAVED_WIFI_PRINTER_KEY = 'vl_saved_wifi_printer';
 export const INVOICE_TEMPLATE_STORAGE_KEY = 'vl_invoice_template_v1';
 export const INVOICE_FIELDS_STORAGE_KEY = 'vl_invoice_fields_v1';
 
@@ -60,15 +59,24 @@ export function savePrintFields(fields: PrintFieldsSelection): void {
   }
 }
 
+export type InvoiceTemplateId =
+  | 'standard'
+  | 'classic_table'
+  | 'thermal_k80'
+  | 'warranty_handover'
+  | 'minimal_vip'
+  | 'red_vat'
+  | 'warranty_gold'
+  | 'cod_shipping'
+  | 'compact_k58'
+  | 'modern_qr';
+
 export interface InvoiceTemplateMeta {
   id: InvoiceTemplateId;
   name: string;
   shortLabel: string;
   description: string;
   accentHex: string;
-  paperBadge: 'A4' | 'A5' | 'K80' | 'K58' | '100x150mm';
-  category: 'Phổ thông' | 'Nhiệt K58/K80' | 'Vận chuyển & Cọc' | 'Doanh nghiệp & VIP';
-  headingText: string;
 }
 
 export const INVOICE_TEMPLATES: InvoiceTemplateMeta[] = [
@@ -78,9 +86,6 @@ export const INVOICE_TEMPLATES: InvoiceTemplateMeta[] = [
     shortLabel: 'Chuẩn Vĩ Lương',
     description: 'Bố cục hiện đại quen thuộc, rõ nét, chữ ký góc phải',
     accentHex: '#7c3aed',
-    paperBadge: 'A4',
-    category: 'Phổ thông',
-    headingText: 'PHIẾU BÁN HÀNG — VĨ LƯƠNG BUSINESS',
   },
   {
     id: 'classic_table',
@@ -88,19 +93,13 @@ export const INVOICE_TEMPLATES: InvoiceTemplateMeta[] = [
     shortLabel: 'Bảng Đóng Khung',
     description: 'Bảng kẻ ô trang trọng, 2 cột chữ ký Khách & Người bán',
     accentHex: '#1d4ed8',
-    paperBadge: 'A4',
-    category: 'Phổ thông',
-    headingText: 'HÓA ĐƠN BÁN HÀNG',
   },
   {
     id: 'thermal_k80',
     name: 'Mẫu 3 · Bill Khổ Nhiệt K80',
     shortLabel: 'Bill Nhiệt K80',
-    description: 'Biên nhận thu gọn nét đứt, tối ưu in nhanh khổ 80mm',
+    description: 'Biên nhận thu gọn nét đứt, tối ưu in nhanh & gửi gọn',
     accentHex: '#0f172a',
-    paperBadge: 'K80',
-    category: 'Nhiệt K58/K80',
-    headingText: 'BIÊN NHẬN BÁN HÀNG K80',
   },
   {
     id: 'warranty_handover',
@@ -108,9 +107,6 @@ export const INVOICE_TEMPLATES: InvoiceTemplateMeta[] = [
     shortLabel: 'Phiếu Bảo Hành',
     description: 'Nhấn mạnh thông số máy, bảo hành & điều khoản kiểm tra',
     accentHex: '#0d9488',
-    paperBadge: 'A4',
-    category: 'Phổ thông',
-    headingText: 'PHIẾU BÀN GIAO & BẢO HÀNH MÁY',
   },
   {
     id: 'minimal_vip',
@@ -118,163 +114,45 @@ export const INVOICE_TEMPLATES: InvoiceTemplateMeta[] = [
     shortLabel: 'Tối Giản VIP',
     description: 'Phong cách studio sang trọng, chia 2 cột thanh lịch',
     accentHex: '#be185d',
-    paperBadge: 'A4',
-    category: 'Doanh nghiệp & VIP',
-    headingText: 'PHIẾU XÁC NHẬN ĐƠN HÀNG VIP',
   },
   {
-    id: 'thermal_k58',
-    name: 'Mẫu 6 · Bill Nhiệt Mini K58',
-    shortLabel: 'Bill Mini K58',
-    description: 'Siêu gọn 32 ký tự/dòng cho máy in cầm tay K58',
-    accentHex: '#334155',
-    paperBadge: 'K58',
-    category: 'Nhiệt K58/K80',
-    headingText: 'BIÊN NHẬN MINI K58',
+    id: 'red_vat',
+    name: 'Mẫu 6 · Hóa Đơn Đỏ / Công Ty',
+    shortLabel: 'Hóa Đơn Đỏ',
+    description: 'Khung đỏ trang trọng, phù hợp xuất giao công ty & xưởng',
+    accentHex: '#dc2626',
   },
   {
-    id: 'corporate_vat',
-    name: 'Mẫu 7 · Doanh Nghiệp / Chứng Từ',
-    shortLabel: 'Doanh Nghiệp VAT',
-    description: 'Bố cục hành chính chuẩn kế toán, cột mã & thành tiền rõ ràng',
-    accentHex: '#1e3a8a',
-    paperBadge: 'A4',
-    category: 'Doanh nghiệp & VIP',
-    headingText: 'CHỨNG TỪ GIAO DỊCH BÁN MÁY',
-  },
-  {
-    id: 'a5_compact',
-    name: 'Mẫu 8 · Phiếu A5 Nửa Tờ',
-    shortLabel: 'Phiếu A5 Gọn',
-    description: 'Khổ A5 tiết kiệm giấy, đầy đủ mục khách hàng & thanh toán',
-    accentHex: '#0369a1',
-    paperBadge: 'A5',
-    category: 'Phổ thông',
-    headingText: 'PHIẾU XUẤT BÁN HÀNG (KHỔ A5)',
-  },
-  {
-    id: 'shipping_cod_label',
-    name: 'Mẫu 9 · Tem Giao Hàng COD',
-    shortLabel: 'Tem Giao COD',
-    description: 'Nhãn dán kiện hàng 100x150mm, tô đậm tên, SĐT & tiền thu hộ',
+    id: 'warranty_gold',
+    name: 'Mẫu 7 · Bảo Hành Vàng VIP',
+    shortLabel: 'Bảo Hành Vàng',
+    description: 'Viền vàng đồng cao cấp, nổi bật cam kết bảo hành máy',
     accentHex: '#b45309',
-    paperBadge: '100x150mm',
-    category: 'Vận chuyển & Cọc',
-    headingText: 'PHIẾU GỬI HÀNG & THU HỘ COD',
   },
   {
-    id: 'deposit_receipt',
-    name: 'Mẫu 10 · Biên Nhận Đặt Cọc',
-    shortLabel: 'Biên Nhận Cọc',
-    description: 'Tập trung xác nhận số tiền đã đặt cọc và hẹn ngày giao máy',
-    accentHex: '#047857',
-    paperBadge: 'A5',
-    category: 'Vận chuyển & Cọc',
-    headingText: 'BIÊN NHẬN ĐẶT CỌC GIỮ MÁY',
+    id: 'cod_shipping',
+    name: 'Mẫu 8 · Phiếu Giao Hàng & COD',
+    shortLabel: 'Phiếu Giao COD',
+    description: 'Nổi bật địa chỉ nhận, số thu hộ COD & phí ship rõ ràng',
+    accentHex: '#ea580c',
   },
   {
-    id: 'installment_ledger',
-    name: 'Mẫu 11 · Sổ Công Nợ & Trả Góp',
-    shortLabel: 'Công Nợ / Góp',
-    description: 'Bảng theo dõi tổng tiền, đã thanh toán & dư nợ còn phải thu',
-    accentHex: '#c2410c',
-    paperBadge: 'A4',
-    category: 'Vận chuyển & Cọc',
-    headingText: 'PHIẾU ĐỐI SOÁT CÔNG NỢ ĐƠN HÀNG',
+    id: 'compact_k58',
+    name: 'Mẫu 9 · Bill Siêu Gọn K58',
+    shortLabel: 'Siêu Gọn K58',
+    description: 'Khổ chữ hẹp tiết kiệm giấy, tối ưu máy in mini 58mm',
+    accentHex: '#334155',
   },
   {
-    id: 'tech_service_ticket',
-    name: 'Mẫu 12 · Phiếu Kỹ Thuật & Bảo Trì',
-    shortLabel: 'Kỹ Thuật / Sửa',
-    description: 'Ghi chú tình trạng vận hành, kiểm tra phụ kiện & thời hạn BH',
-    accentHex: '#4338ca',
-    paperBadge: 'A5',
-    category: 'Phổ thông',
-    headingText: 'PHIẾU BÀN GIAO KỸ THUẬT & BẢO TRÌ',
-  },
-  {
-    id: 'showroom_luxury',
-    name: 'Mẫu 13 · Showroom Sang Trọng',
-    shortLabel: 'Showroom Gold',
-    description: 'Viền vàng đồng cổ điển kết hợp xanh than đẳng cấp',
-    accentHex: '#92400e',
-    paperBadge: 'A4',
-    category: 'Doanh nghiệp & VIP',
-    headingText: 'GIẤY CHỨNG NHẬN BÀN GIAO THIẾT BỊ',
-  },
-  {
-    id: 'modern_gradient',
-    name: 'Mẫu 14 · Hiện Đại Sapphire',
-    shortLabel: 'Hiện Đại 3D',
-    description: 'Header chuyển sắc xanh lam tím hiện đại, nổi bật con số',
-    accentHex: '#2563eb',
-    paperBadge: 'A4',
-    category: 'Phổ thông',
-    headingText: 'PHIẾU ĐƠN HÀNG ĐIỆN TỬ',
-  },
-  {
-    id: 'factory_wholesale',
-    name: 'Mẫu 15 · Xuất Xưởng Giá Sỉ',
-    shortLabel: 'Xuất Xưởng Sỉ',
-    description: 'Dành cho đơn giao xưởng, liệt kê rõ quy cách & vận chuyển',
-    accentHex: '#374151',
-    paperBadge: 'A4',
-    category: 'Doanh nghiệp & VIP',
-    headingText: 'PHIẾU XUẤT KHO XƯỞNG MÁY MAY',
-  },
-  {
-    id: 'qr_banking_focus',
-    name: 'Mẫu 16 · Chuyển Khoản Ngân Hàng',
-    shortLabel: 'Nổi Bật STK',
-    description: 'Phóng to khung tài khoản ngân hàng giúp khách chuyển khoản nhanh',
+    id: 'modern_qr',
+    name: 'Mẫu 10 · Hiện Đại Kèm QR',
+    shortLabel: 'Hiện Đại QR',
+    description: 'Kèm khung quét mã thanh toán chuyển khoản & mã đơn',
     accentHex: '#0284c7',
-    paperBadge: 'A5',
-    category: 'Vận chuyển & Cọc',
-    headingText: 'PHIẾU THANH TOÁN CHUYỂN KHOẢN',
-  },
-  {
-    id: 'two_copy_carbon',
-    name: 'Mẫu 17 · Hóa Đơn 2 Liên (Giao / Lưu)',
-    shortLabel: 'Hóa Đơn 2 Liên',
-    description: 'Chia rõ Liên 1 giao khách & Liên 2 cửa hàng lưu trên 1 trang',
-    accentHex: '#7c2d12',
-    paperBadge: 'A4',
-    category: 'Phổ thông',
-    headingText: 'PHIẾU BÁN HÀNG 2 LIÊN',
-  },
-  {
-    id: 'dark_monochrome',
-    name: 'Mẫu 18 · Đen Trắng Tương Phản Cao',
-    shortLabel: 'Đen Trắng Đậm',
-    description: 'Nét in đen đậm siêu rõ cho mọi máy in laser & nhiệt',
-    accentHex: '#111827',
-    paperBadge: 'A4',
-    category: 'Nhiệt K58/K80',
-    headingText: 'HÓA ĐƠN BÁN HÀNG ĐẬM NÉT',
-  },
-  {
-    id: 'gift_vip_care',
-    name: 'Mẫu 19 · Tri Ân Khách Thân Thiết',
-    shortLabel: 'Tri Ân VIP',
-    description: 'Kèm lời cảm ơn trang trọng & ưu đãi hỗ trợ kỹ thuật dài hạn',
-    accentHex: '#9f1239',
-    paperBadge: 'A4',
-    category: 'Doanh nghiệp & VIP',
-    headingText: 'PHIẾU TRI ÂN & BẢO HÀNH KHÁCH VIP',
-  },
-  {
-    id: 'bilingual_en_vi',
-    name: 'Mẫu 20 · Song Ngữ Việt - Anh',
-    shortLabel: 'Việt - Anh',
-    description: 'Bilingual Sales Invoice (VI/EN) cho khách hàng & đối tác quốc tế',
-    accentHex: '#0f766e',
-    paperBadge: 'A4',
-    category: 'Doanh nghiệp & VIP',
-    headingText: 'HÓA ĐƠN BÁN HÀNG / SALES INVOICE',
   },
 ];
 
-export function getSavedInvoiceTemplateId(fallback?: InvoiceTemplateId): InvoiceTemplateId {
+export function getSavedInvoiceTemplateId(): InvoiceTemplateId {
   try {
     const raw = localStorage.getItem(INVOICE_TEMPLATE_STORAGE_KEY) as InvoiceTemplateId | null;
     if (raw && INVOICE_TEMPLATES.some((t) => t.id === raw)) {
@@ -282,9 +160,6 @@ export function getSavedInvoiceTemplateId(fallback?: InvoiceTemplateId): Invoice
     }
   } catch {
     // Ignore storage unavailability
-  }
-  if (fallback && INVOICE_TEMPLATES.some((t) => t.id === fallback)) {
-    return fallback;
   }
   return 'standard';
 }
@@ -304,31 +179,6 @@ export interface SavedBluetoothPrinter {
   source: 'capacitor' | 'web_bluetooth';
   signal?: number;
   connectedAt: string;
-}
-
-export function getSavedWifiPrinter(): SavedWifiPrinter | null {
-  try {
-    const raw = localStorage.getItem(SAVED_WIFI_PRINTER_KEY);
-    return raw ? (JSON.parse(raw) as SavedWifiPrinter) : null;
-  } catch {
-    return null;
-  }
-}
-
-export function saveWifiPrinter(printer: SavedWifiPrinter): void {
-  try {
-    localStorage.setItem(SAVED_WIFI_PRINTER_KEY, JSON.stringify(printer));
-  } catch {
-    // Ignore storage error
-  }
-}
-
-export function clearSavedWifiPrinter(): void {
-  try {
-    localStorage.removeItem(SAVED_WIFI_PRINTER_KEY);
-  } catch {
-    // Ignore storage error
-  }
 }
 
 export interface PrintOptionsConfig {
@@ -413,6 +263,38 @@ export function saveBluetoothPrinter(printer: SavedBluetoothPrinter): void {
 export function clearSavedBluetoothPrinter(): void {
   localStorage.removeItem(SAVED_BT_PRINTER_KEY);
   activeWebBluetoothDevice = null;
+}
+
+export interface SavedWifiPrinter {
+  name: string;
+  host: string;
+  port: number;
+  connectedAt: string;
+}
+
+export function getSavedWifiPrinter(): SavedWifiPrinter | null {
+  try {
+    const raw = localStorage.getItem(SAVED_WIFI_PRINTER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedWifiPrinter;
+    if (!parsed?.host) return null;
+    return {
+      name: parsed.name || `Máy in Wi-Fi (${parsed.host})`,
+      host: parsed.host,
+      port: Number(parsed.port) || 9100,
+      connectedAt: parsed.connectedAt || new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveWifiPrinter(printer: SavedWifiPrinter): void {
+  localStorage.setItem(SAVED_WIFI_PRINTER_KEY, JSON.stringify(printer));
+}
+
+export function clearSavedWifiPrinter(): void {
+  localStorage.removeItem(SAVED_WIFI_PRINTER_KEY);
 }
 
 export function isWebBluetoothSupported(): boolean {
@@ -579,7 +461,7 @@ export function openSystemBluetoothSettings(): void {
   }
 }
 
-export function stripVietnameseForThermal(str: string): string {
+function stripVietnameseForThermal(str: string): string {
   return str
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -592,55 +474,67 @@ export function buildOrderLinesForEscPos(
   ownerName: string,
   options: PrintOptionsConfig
 ): string[] {
-  const tplId: InvoiceTemplateId = options.templateId || 'standard';
   const lineWidth =
-    tplId === 'thermal_k58' || options.paperSize === '58mm'
+    options.paperSize === '58mm' || options.templateId === 'compact_k58'
       ? 32
-      : options.paperSize === '80mm' || tplId === 'thermal_k80'
+      : options.paperSize === '80mm' || options.templateId === 'thermal_k80'
         ? 48
         : options.paperSize === 'custom' && options.customWidthMm < 68
           ? 32
           : 48;
   const divider =
-    tplId === 'classic_table' ||
-    tplId === 'corporate_vat' ||
-    tplId === 'dark_monochrome' ||
-    tplId === 'shipping_cod_label'
+    options.templateId === 'classic_table' || options.templateId === 'red_vat'
       ? '='.repeat(lineWidth)
       : '-'.repeat(lineWidth);
   const fields: PrintFieldsSelection = { ...DEFAULT_PRINT_FIELDS, ...(options.fields || {}) };
-  const tplMeta = INVOICE_TEMPLATES.find((t) => t.id === tplId);
   const lines: string[] = [];
 
   if (fields.showSalesHeader) {
-    lines.push((tplMeta?.headingText || 'PHIEU BAN HANG').toUpperCase());
-    lines.push('VI LUONG BUSINESS');
+    if (options.templateId === 'warranty_handover' || options.templateId === 'warranty_gold') {
+      lines.push('PHIEU BAN GIAO & BAO HANH MAY');
+      lines.push('VI LUONG BUSINESS');
+    } else if (options.templateId === 'classic_table' || options.templateId === 'red_vat') {
+      lines.push('HOA DON BAN HANG');
+      lines.push('VI LUONG BUSINESS');
+    } else if (options.templateId === 'thermal_k80' || options.templateId === 'compact_k58') {
+      lines.push('BIEN NHAN BAN HANG');
+      lines.push('VI LUONG BUSINESS');
+    } else if (options.templateId === 'cod_shipping') {
+      lines.push('PHIEU GIAO HANG & THU HO COD');
+      lines.push('VI LUONG BUSINESS');
+    } else if (options.templateId === 'minimal_vip') {
+      lines.push('PHIEU XAC NHAN DON HANG VIP');
+      lines.push('VI LUONG BUSINESS');
+    } else if (options.templateId === 'modern_qr') {
+      lines.push('PHIEU THANH TOAN & QR DON HANG');
+      lines.push('VI LUONG BUSINESS');
+    } else {
+      lines.push('PHIEU BAN HANG');
+      lines.push('VI LUONG BUSINESS');
+    }
     lines.push(divider);
   }
 
-  const isEn = tplId === 'bilingual_en_vi';
   const codePart = order.orderCode?.trim()
-    ? `${isEn ? 'Order/Ma' : 'Ma don'}: ${order.orderCode.startsWith('#') ? order.orderCode : '#' + order.orderCode}`
+    ? `Ma don: ${order.orderCode.startsWith('#') ? order.orderCode : '#' + order.orderCode}`
     : '';
-  const datePart = order.deliveryDate?.trim()
-    ? `${isEn ? 'Delivery/Giao' : 'Ngay giao'}: ${order.deliveryDate}`
-    : '';
+  const datePart = order.deliveryDate?.trim() ? `Ngay giao: ${order.deliveryDate}` : '';
   if (codePart && datePart) lines.push(`${codePart} - ${datePart}`);
   else if (codePart) lines.push(codePart);
   else if (datePart) lines.push(datePart);
 
   if (order.customerName?.trim()) {
     const phonePart = order.phone?.trim() ? ` (${order.phone.trim()})` : '';
-    lines.push(`${isEn ? 'Customer/Khach' : 'Khach hang'}: ${order.customerName.trim()}${phonePart}`);
+    lines.push(`Khach hang: ${order.customerName.trim()}${phonePart}`);
   }
   if (order.address?.trim()) {
-    lines.push(`${isEn ? 'Address/Dia chi' : 'Dia chi'}: ${order.address.trim()}`);
+    lines.push(`Dia chi: ${order.address.trim()}`);
   }
   if (order.productName?.trim()) {
-    lines.push(`${isEn ? 'Item/May' : 'May'}: ${order.productName.trim()}`);
+    lines.push(`May: ${order.productName.trim()}`);
   }
   if (fields.showWarranty && order.warranty?.trim()) {
-    lines.push(`${isEn ? 'Warranty/BH' : 'Bao hanh'}: ${order.warranty.trim()}`);
+    lines.push(`Bao hanh: ${order.warranty.trim()}`);
   }
 
   const depositAmt = order.paymentDeposit ? order.paymentDeposit.amount : order.depositAmount;
@@ -656,10 +550,14 @@ export function buildOrderLinesForEscPos(
   }
 
   if (showShippingLine) {
-    lines.push(`${isEn ? 'Shipping/Ship' : 'Phi van chuyen'}: ${formatVND(order.shippingFee).replace('₫', 'd')}`);
+    const payerText = order.shippingPayer === 'owner' ? 'Chu tra' : 'Khach tra';
+    const shipMethod = order.shippingPaymentMethod === 'transfer' ? 'Chuyen khoan' : 'Tien mat';
+    lines.push(
+      `Phi van chuyen: ${formatVND(order.shippingFee).replace('₫', 'd')} (${payerText} - ${shipMethod})`
+    );
   }
   if (showPriceLine) {
-    lines.push(`${isEn ? 'Total/Tong' : 'Tong tien'}: ${formatVND(order.totalPrice).replace('₫', 'd')}`);
+    lines.push(`Tong tien: ${formatVND(order.totalPrice).replace('₫', 'd')}`);
   }
 
   if (showDepositLine) {
@@ -671,11 +569,11 @@ export function buildOrderLinesForEscPos(
       ].filter(Boolean);
       const bankSuffix = bankParts.length > 0 ? ` - ${bankParts.join(' - ')}` : '';
       lines.push(
-        `${isEn ? 'Deposit/Da coc' : 'Da coc'}: ${formatVND(depositAmt).replace('₫', 'd')} (Chuyen khoan${bankSuffix})`
+        `Da coc: ${formatVND(depositAmt).replace('₫', 'd')} (Chuyen khoan${bankSuffix})`
       );
     } else {
       const methodText = order.depositMethod === 'transfer' ? 'Chuyen khoan' : 'Tien mat';
-      lines.push(`${isEn ? 'Deposit/Da coc' : 'Da coc'}: ${formatVND(depositAmt).replace('₫', 'd')} (${methodText})`);
+      lines.push(`Da coc: ${formatVND(depositAmt).replace('₫', 'd')} (${methodText})`);
     }
   }
 
@@ -688,7 +586,7 @@ export function buildOrderLinesForEscPos(
       ].filter(Boolean);
       const bankSuffix = bankParts.length > 0 ? ` - ${bankParts.join(' - ')}` : '';
       lines.push(
-        `${isEn ? 'Balance/Con lai' : 'Con lai'}: ${formatVND(remainingAmt).replace('₫', 'd')} (Chuyen khoan${bankSuffix})`
+        `Con lai: ${formatVND(remainingAmt).replace('₫', 'd')} (Chuyen khoan${bankSuffix})`
       );
     } else {
       const methodText =
@@ -697,29 +595,20 @@ export function buildOrderLinesForEscPos(
           : order.remainingMethod === 'cod'
             ? 'COD'
             : 'Tien mat';
-      lines.push(`${isEn ? 'Balance/Con lai' : 'Con lai'}: ${formatVND(remainingAmt).replace('₫', 'd')} (${methodText})`);
+      lines.push(`Con lai: ${formatVND(remainingAmt).replace('₫', 'd')} (${methodText})`);
     }
   }
 
   lines.push(divider);
-  if (
-    (tplId === 'warranty_handover' || tplId === 'tech_service_ticket') &&
-    fields.showWarranty
-  ) {
+  if (options.templateId === 'warranty_handover' && fields.showWarranty) {
     lines.push('Luu y: Kiem tra may day du truoc khi nhan.');
-    lines.push(divider);
-  }
-  if (tplId === 'shipping_cod_label' && showRemainingLine) {
-    lines.push(`THU HO (COD): ${formatVND(remainingAmt).replace('₫', 'd')}`);
     lines.push(divider);
   }
   if (options.includeSignature) {
     lines.push(
-      tplId === 'classic_table' || tplId === 'two_copy_carbon'
+      options.templateId === 'classic_table'
         ? 'Khach hang ky          Nguoi lap phieu'
-        : isEn
-          ? 'Authorized Signature / Xac nhan'
-          : 'Nguoi lap phieu / Xac nhan'
+        : 'Nguoi lap phieu / Xac nhan'
     );
     lines.push('');
   }
@@ -842,3 +731,45 @@ export async function printOrderViaBluetooth(params: {
     message: 'Chưa kết nối máy in',
   };
 }
+
+export async function printOrderViaWifi(params: {
+  printer: SavedWifiPrinter;
+  order: Order;
+  ownerName: string;
+  options: PrintOptionsConfig;
+}): Promise<{ ok: boolean; message: string }> {
+  const { printer, order, ownerName, options } = params;
+  const host = printer.host?.trim();
+  const port = Number(printer.port) || 9100;
+  if (!host) {
+    return { ok: false, message: 'Anh chưa nhập địa chỉ IP máy in Wi-Fi.' };
+  }
+
+  const lines = buildOrderLinesForEscPos(order, ownerName, options);
+  const singleCopyText = lines.join('\n');
+  const fullPayloadText =
+    options.copies === 2
+      ? `${singleCopyText}\n--- LIEN 2 ---\n${singleCopyText}`
+      : singleCopyText;
+
+  if (isNativeAndroid()) {
+    const res = await nativePrintWifiEscPos({ host, port, text: fullPayloadText });
+    if (res?.printed) {
+      saveWifiPrinter({ ...printer, host, port, connectedAt: new Date().toISOString() });
+      return { ok: true, message: `Đã gửi lệnh in qua Wi-Fi (${host}:${port})` };
+    }
+    return {
+      ok: false,
+      message:
+        res?.error ||
+        `Không kết nối được máy in Wi-Fi tại ${host}:${port}. Anh kiểm tra lại IP hoặc dùng In hệ thống Android.`,
+    };
+  }
+
+  return {
+    ok: false,
+    message:
+      'Trên trình duyệt web không mở socket TCP 9100 trực tiếp được. Anh dùng nút In hệ thống / Trình duyệt bên dưới hoặc chạy trên APK Android.',
+  };
+}
+

@@ -2,12 +2,11 @@ import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Preferences } from '@capacitor/preferences';
 import { AppSettings, Order, VoicePersonaId } from '../types/app';
-import { canPlayAnyTingNow, setGlobalSelfAudioState } from './assistantEngine';
+import { getGlobalTingEnabled, setGlobalSelfAudioState } from './assistantEngine';
 import {
   getBridge,
   isNativeAndroid,
   nativeGetNotificationTtsConfig,
-  nativeSaveBinaryFileToDevice,
   nativeSetJsTtsSpeaking,
   nativeSpeakNativeTts,
   nativeStopAssistantSpeechOnly,
@@ -17,6 +16,7 @@ import {
   nativeUpdateFloatingBubbleState,
 } from './capacitorBridge';
 import { audioTaskManager, classifySpeechError } from '../services/audioTaskManager';
+import { recordDiagnosticEvent } from '../services/systemDiagnostics';
 
 export interface VoicePersonaProfile {
   id: VoicePersonaId;
@@ -1189,6 +1189,13 @@ export function speakVietnamese(
         const errMsg = 'Bộ đọc giọng nói trên thiết bị chưa phản hồi.';
         updateRuntimeState({ isSpeaking: false, lastError: errMsg });
         audioTaskManager.reportError(errMsg);
+        recordDiagnosticEvent({
+          module: channel === 'notification' ? 'notification_tts' : 'tts_playback',
+          severity: 'error',
+          code: 'NATIVE_TTS_UNRESPONSIVE',
+          message: errMsg,
+          detail: cleanText.slice(0, 80),
+        });
         const entry = nativeSpeechCallbacks.get(token);
         if (entry) {
           nativeSpeechCallbacks.delete(token);
@@ -1383,24 +1390,7 @@ export async function downloadAndPlayVoicePersona(
     const buf = await fetchVoiceSampleBuffer(persona);
 
     if (isNativeAndroid()) {
-      const base64 = arrayBufferToBase64(buf);
       if (!Capacitor.isPluginAvailable('Filesystem')) {
-        const nativeSaved = await nativeSaveBinaryFileToDevice({
-          fileName: profile.fileName,
-          base64,
-          mimeType: 'audio/mpeg',
-        });
-        if (nativeSaved.saved) {
-          const blobUrl = URL.createObjectURL(new Blob([buf], { type: 'audio/mpeg' }));
-          const played = await playAudioFileUrl(blobUrl, {
-            volume,
-            onEnd: () => URL.revokeObjectURL(blobUrl),
-          });
-          if (!played) {
-            speakVietnamese(VOICE_PREVIEW_SENTENCE, { volume, persona, enabled: true });
-          }
-          return { ok: true };
-        }
         const blobUrl = URL.createObjectURL(new Blob([buf], { type: 'audio/mpeg' }));
         const played = await playAudioFileUrl(blobUrl, {
           volume,
@@ -1409,8 +1399,9 @@ export async function downloadAndPlayVoicePersona(
         if (!played) {
           speakVietnamese(VOICE_PREVIEW_SENTENCE, { volume, persona, enabled: true });
         }
-        return { ok: false, error: nativeSaved.error || 'Plugin Filesystem chưa sẵn sàng trên thiết bị Android.' };
+        return { ok: false, error: 'Plugin Filesystem chưa sẵn sàng trên thiết bị Android.' };
       }
+      const base64 = arrayBufferToBase64(buf);
       await Filesystem.writeFile({
         path: profile.fileName,
         data: base64,
@@ -1525,7 +1516,7 @@ export async function previewVoicePersona(
 }
 
 export function playTingChime(enabled = true) {
-  if (!enabled || !canPlayAnyTingNow() || typeof window === 'undefined') return;
+  if (!enabled || !getGlobalTingEnabled() || typeof window === 'undefined') return;
   if (!audioTaskManager.canPlayListeningTing('ting_chime')) return;
   try {
     const AudioCtx =
@@ -1591,7 +1582,12 @@ export function buildOrderReadBackSegments(order: Order): string[] {
     );
   }
   if (order.shippingFee > 0) {
-    segments.push(`Phí vận chuyển ${formatVNMoneySpeech(order.shippingFee)}`);
+    const payerText = order.shippingPayer === 'owner' ? 'chủ shop chịu' : 'khách trả';
+    const shipPayText =
+      order.shippingPaymentMethod === 'transfer' ? 'chuyển khoản' : 'tiền mặt';
+    segments.push(
+      `Phí vận chuyển ${formatVNMoneySpeech(order.shippingFee)}, ${payerText}, thanh toán ${shipPayText}`
+    );
   }
   segments.push(
     order.remainingAmount > 0
